@@ -195,6 +195,25 @@ impl LmdbMultiDbStore {
             context: format!("failed to open {label} env {}", root.display()),
             source,
         })?;
+        Self::from_env(env, config.db_names, label)
+    }
+
+    /// Open named databases in a caller-owned environment. The caller sets
+    /// capacity and durability flags before opening the environment and must
+    /// release any outstanding write transaction before calling this method.
+    pub fn from_env(
+        env: heed::Env<heed::WithoutTls>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+        label: impl Into<String>,
+    ) -> Result<Self, LmdbError> {
+        let label = label.into();
+        let root = env.path();
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
+            return Err(LmdbError::Validation(
+                "multi-db store needs at least one named DB".to_string(),
+            ));
+        }
         env.clear_stale_readers()
             .map_err(|source| LmdbError::Heed {
                 context: format!(
@@ -209,7 +228,8 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut dbs = HashMap::new();
-        for db_name in config.db_names {
+        for db_name in names {
+            let db_name = db_name.into();
             if db_name.is_empty() {
                 return Err(LmdbError::Validation(
                     "multi-db store DB name must not be empty".to_string(),
@@ -459,6 +479,7 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
+            env_path: self.env.path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -521,6 +542,7 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
+            env_path: self.env.path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -693,12 +715,23 @@ impl LmdbMultiDbReadTxn<'_> {
 }
 
 pub struct LmdbMultiDbWriteTxn<'a> {
+    env_path: &'a Path,
     label: &'a str,
     dbs: &'a HashMap<String, heed::Database<Bytes, Bytes>>,
     wtxn: heed::RwTxn<'a>,
 }
 
-impl LmdbMultiDbWriteTxn<'_> {
+impl<'env> LmdbMultiDbWriteTxn<'env> {
+    /// Borrow the current write transaction for domain code that uses heed.
+    /// The enclosing multi-database operation owns commit and rollback.
+    /// Returns None if the domain belongs to a different environment.
+    pub fn write_txn_for(
+        &mut self,
+        env: &heed::Env<heed::WithoutTls>,
+    ) -> Option<&mut heed::RwTxn<'env>> {
+        (self.env_path == env.path()).then_some(&mut self.wtxn)
+    }
+
     pub fn get(&self, db_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, LmdbError> {
         let db = self.db(db_name)?;
         db.get(&self.wtxn, key)

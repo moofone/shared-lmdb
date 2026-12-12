@@ -608,3 +608,56 @@ fn read_transaction_walk_starts_at_the_inclusive_start_key_and_stops_at_the_pref
         .expect("read transaction");
     assert_eq!(keys, vec![b"p/2".to_vec(), b"p/3".to_vec()]);
 }
+
+#[test]
+fn domain_and_current_rows_share_commit_and_rollback() {
+    let dir = temp_dir("domain-and-current");
+    // SAFETY: the test owns this directory and opens its environment once.
+    let env = unsafe {
+        shared_lmdb::heed::EnvOpenOptions::new()
+            .read_txn_without_tls()
+            .max_dbs(4)
+            .open(dir.path())
+            .unwrap()
+    };
+    let mut setup = env.write_txn().unwrap();
+    let observations = env
+        .create_database::<shared_lmdb::heed::types::Bytes, shared_lmdb::heed::types::Bytes>(
+            &mut setup,
+            Some("observations"),
+        )
+        .unwrap();
+    setup.commit().unwrap();
+    let store = LmdbMultiDbStore::from_env(env.clone(), ["watermarks"], "history").unwrap();
+    let other_dir = temp_dir("other-domain");
+    let other = open_store(other_dir.path());
+    other
+        .write_transaction(|txn| {
+            assert!(txn.write_txn_for(&env).is_none());
+            Ok(())
+        })
+        .unwrap();
+    for fail in [true, false] {
+        let result = store.write_transaction(|txn| {
+            observations
+                .put(txn.write_txn_for(&env).unwrap(), b"interval", b"candle")
+                .expect("write through borrowed transaction");
+            txn.put("watermarks", b"source", b"position")?;
+            if fail {
+                return Err(LmdbError::Validation("reject batch".into()));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(
+            observations
+                .get(&env.read_txn().unwrap(), b"interval")
+                .unwrap(),
+            (!fail).then_some(b"candle".as_slice())
+        );
+        assert_eq!(
+            store.read("watermarks", b"source").unwrap(),
+            (!fail).then(|| b"position".to_vec())
+        );
+    }
+}
