@@ -195,6 +195,25 @@ impl LmdbMultiDbStore {
             context: format!("failed to open {label} env {}", root.display()),
             source,
         })?;
+        Self::from_env(env, config.db_names, label)
+    }
+
+    /// Open named databases in a caller-owned environment. The caller sets
+    /// capacity and durability flags before opening the environment and must
+    /// release any outstanding write transaction before calling this method.
+    pub fn from_env(
+        env: heed::Env<heed::WithoutTls>,
+        names: impl IntoIterator<Item = impl Into<String>>,
+        label: impl Into<String>,
+    ) -> Result<Self, LmdbError> {
+        let label = label.into();
+        let root = env.path();
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
+            return Err(LmdbError::Validation(
+                "multi-db store needs at least one named DB".to_string(),
+            ));
+        }
         env.clear_stale_readers()
             .map_err(|source| LmdbError::Heed {
                 context: format!(
@@ -209,7 +228,8 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut dbs = HashMap::new();
-        for db_name in config.db_names {
+        for db_name in names {
+            let db_name = db_name.into();
             if db_name.is_empty() {
                 return Err(LmdbError::Validation(
                     "multi-db store DB name must not be empty".to_string(),
@@ -698,7 +718,13 @@ pub struct LmdbMultiDbWriteTxn<'a> {
     wtxn: heed::RwTxn<'a>,
 }
 
-impl LmdbMultiDbWriteTxn<'_> {
+impl<'env> LmdbMultiDbWriteTxn<'env> {
+    /// Borrow the current write transaction for domain code that uses heed.
+    /// The enclosing multi-database operation owns commit and rollback.
+    pub fn as_write_txn(&mut self) -> &mut heed::RwTxn<'env> {
+        &mut self.wtxn
+    }
+
     pub fn get(&self, db_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, LmdbError> {
         let db = self.db(db_name)?;
         db.get(&self.wtxn, key)
