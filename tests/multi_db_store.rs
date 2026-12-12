@@ -629,10 +629,18 @@ fn domain_and_current_rows_share_commit_and_rollback() {
         .unwrap();
     setup.commit().unwrap();
     let store = LmdbMultiDbStore::from_env(env.clone(), ["watermarks"], "history").unwrap();
+    let other_dir = temp_dir("other-domain");
+    let other = open_store(other_dir.path());
+    other
+        .write_transaction(|txn| {
+            assert!(txn.write_txn_for(&env).is_none());
+            Ok(())
+        })
+        .unwrap();
     for fail in [true, false] {
         let result = store.write_transaction(|txn| {
             observations
-                .put(txn.as_write_txn(), b"interval", b"candle")
+                .put(txn.write_txn_for(&env).unwrap(), b"interval", b"candle")
                 .expect("write through borrowed transaction");
             txn.put("watermarks", b"source", b"position")?;
             if fail {

@@ -479,6 +479,7 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
+            env_path: self.env.path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -541,6 +542,7 @@ impl LmdbMultiDbStore {
             source,
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
+            env_path: self.env.path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -713,6 +715,7 @@ impl LmdbMultiDbReadTxn<'_> {
 }
 
 pub struct LmdbMultiDbWriteTxn<'a> {
+    env_path: &'a Path,
     label: &'a str,
     dbs: &'a HashMap<String, heed::Database<Bytes, Bytes>>,
     wtxn: heed::RwTxn<'a>,
@@ -721,8 +724,12 @@ pub struct LmdbMultiDbWriteTxn<'a> {
 impl<'env> LmdbMultiDbWriteTxn<'env> {
     /// Borrow the current write transaction for domain code that uses heed.
     /// The enclosing multi-database operation owns commit and rollback.
-    pub fn as_write_txn(&mut self) -> &mut heed::RwTxn<'env> {
-        &mut self.wtxn
+    /// Returns None if the domain belongs to a different environment.
+    pub fn write_txn_for(
+        &mut self,
+        env: &heed::Env<heed::WithoutTls>,
+    ) -> Option<&mut heed::RwTxn<'env>> {
+        (self.env_path == env.path()).then_some(&mut self.wtxn)
     }
 
     pub fn get(&self, db_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, LmdbError> {
