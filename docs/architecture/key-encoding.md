@@ -1,97 +1,93 @@
 # Key Encoding
 
-Timeseries keys in `LmdbTimeseriesStore` combine a `series_key` string, a 1-byte separator, and an encoded `u64` millisecond timestamp.
+`LmdbTimeseriesStore` exclusively uses **dictionary-interned fixed 16-byte binary keys** — there is no runtime encoding toggle and no string-prefixed payload keys.
 
-In `v0.2.0`, key encoding is configured **at runtime** via `KeyEncoding` and persisted inside `__shared_lmdb_meta` (`META_DB_NAME`). The `binary-keys` Cargo feature is a deprecated additive no-op.
+## Payload Key Layout (`config.db_name`)
 
-## Modes
-
-```rust
-#[non_exhaustive]
-#[repr(u8)]
-pub enum KeyEncoding {
-    AsciiPadded20 = 1, // default
-    BinaryBe64 = 2,
-}
-```
-
-### `KeyEncoding::AsciiPadded20` (default)
+Every row in the timeseries payload database uses a stack-allocated `[u8; 16]` key:
 
 ```text
-"{series_key}:{timestamp_ms:020}"  (UTF-8 bytes)
-Example: b"BTCUSDT:00000000001234567890"
+[series_id: u64 BE][timestamp_ms: u64 BE]
+Bytes 0..8:  series_id.to_be_bytes()     (monotonic u64 >= 1, per DB)
+Bytes 8..16: timestamp_ms.to_be_bytes()  (big-endian u64 milliseconds)
 ```
 
-- Separator: `b':'` (`0x3A`)
-- Timestamp: 20 zero-padded ASCII decimal digits
+Properties of the fixed 16-byte layout:
+- **Zero per-row heap allocations:** `encode_sample_key` returns `[u8; 16]` directly on the stack.
+- **`2.5x–4x` higher B+ tree fanout:** Compact fixed-width keys dramatically increase keys per internal/leaf LMDB page compared to variable-length UTF-8 keys.
+- **Register-width comparisons:** Lexicographic byte order matches numeric `(series_id, timestamp_ms)` order identically.
+- **Zero child-prefix overlap:** Every `series_id` occupies a strictly disjoint `[series_id, 0]..=[series_id, u64::MAX]` slice of keyspace regardless of separators like `:`, `|`, or `/` in `series_key`.
 
-### `KeyEncoding::BinaryBe64`
+## Metadata & Dictionary Layout (`__shared_lmdb_meta`)
 
-```text
-series_key_bytes | 0x7C | timestamp_ms.to_be_bytes()
-Example (ts = 42): b"BTCUSDT|\x00\x00\x00\x00\x00\x00\x00\x2A"
-```
+All schema metadata, ID allocators, bidirectional dictionary mappings, and bounded-retention counters live in `__shared_lmdb_meta` (`META_DB_NAME`):
 
-- Separator: `b'|'` (`0x7C`)
-- Timestamp: 8-byte big-endian `u64`
+| Key Format | Key Size | Value Format | Purpose |
+|---|---|---|---|
+| `b"next_db_id"` | 10 bytes | `u32` LE (`>= 1`) | Monotonic per-environment database ID allocator |
+| `b"sm2:" \|\| db_name` | `4 + len(db_name)` | 20-byte `EnvSchemaMeta` | Per-DB format header & schema epochs |
+| `b"ni2:" \|\| db_id_be32` | 8 bytes | `u64` LE (`>= 1`) | Monotonic per-DB `next_series_id` allocator |
+| `b"s2i:" \|\| db_id_be32 \|\| series_key` | `8 + len(series_key)` (`<= 511`) | `u64` BE `series_id` (`>= 1`) | Forward dictionary (`series_key -> series_id`) |
+| `b"i2s:" \|\| db_id_be32 \|\| series_id_be64` | 16 bytes | UTF-8 `series_key` bytes | Reverse dictionary (`series_id -> series_key`) |
+| `b"sc3:" \|\| db_id_be32 \|\| series_id_be64` | 16 bytes | `u64` LE sample count | Series count for `Circular` & `MaxAgeMs` (deleted at `0`) |
 
-Select with `StoreConfig::new_binary(db_name, policy)` or `StoreConfig::new(db_name, policy).with_key_encoding(KeyEncoding::BinaryBe64)`.
+### In-Memory Caching & Allocation Discipline
 
-## Comparison
+- `LmdbTimeseriesStore` maintains an in-memory `series_cache: Arc<RwLock<HashMap<String, u64>>>` mapping `series_key -> series_id`.
+- New entries are inserted into `series_cache` **strictly after `wtxn.commit()` succeeds** so an aborted or rolled-back write transaction can never poison the cache with an uncommitted `series_id`.
+- Reads (`max_timestamp`, `walk_from`, `load_from`, `load_from_with_limit`), deletes (`delete_range`, `delete_timestamps_batch`), and empty `replace_history` calls on unseen `series_key` values never allocate dictionary entries (`ni2:`, `s2i:`, `i2s:`).
+- Writes insert `s2i:` and `i2s:` with `PutFlags::NO_OVERWRITE` to fail closed on any metadata corruption.
+- Migrations verify full `s2i:` / `i2s:` bijection (matching cardinality, matching reverse entries, valid UTF-8, non-zero IDs, and `series_id < ni2`) via `load_verified_series_dictionary`.
 
-| Property | `AsciiPadded20` | `BinaryBe64` |
-|---|---|---|
-| Discriminant tag | `1` | `2` |
-| Separator byte | `:` (`0x3A`) | `\|` (`0x7C`) |
-| Timestamp width | 20 bytes | 8 bytes |
-| Total key size | `series_key.len() + 21` | `series_key.len() + 9` |
-| Human-readable | Yes | No |
-| Lexicographic == chronological | Yes | Yes |
-| Encode/decode cost | `format!` / `str::parse` | `to_be_bytes` / `from_be_bytes` |
+## `series_key` Validation
 
-## Persistence & Legacy Probing
+`MAX_SERIES_KEY_BYTES` is **`503` bytes** (`LMDB_MAX_KEY_BYTES - 8`, reserving 8 bytes for `b"s2i:" || db_id_be32` within LMDB's 511-byte key limit).
 
-`LmdbTimeseriesStore::open` reads `schema_meta_v1` (`EnvSchemaMeta`, 16 bytes, magic `SLMD`) from `__shared_lmdb_meta`:
+`validate_series_key` rejects:
+- Empty `series_key` (`""`)
+- Any interior NUL byte (`\0`)
+- Lengths exceeding **`503` bytes** (`MAX_SERIES_KEY_BYTES`)
 
-1. **Header exists:** If `on_disk != requested`, `open()` fails closed with `LmdbError::KeyEncodingMismatch`.
-2. **No header (new or `v0.1.0` DB):** If the payload DB is non-empty, `detect_legacy_encoding_in_txn` samples up to 64 keys. If they unambiguously match `AsciiPadded20` or `BinaryBe64` and disagree with the requested encoding, `open()` returns `LmdbError::KeyEncodingMismatch`. Otherwise it initializes `EnvSchemaMeta` with the requested encoding.
+## Per-DB 20-Byte `EnvSchemaMeta` & Fail-Closed Opening
+
+`LmdbTimeseriesStore::open` reads `b"sm2:" || db_name.as_bytes()` from `__shared_lmdb_meta`, storing a 20-byte `EnvSchemaMeta` header:
+
+| Byte Offset | Width | Field | Constraints |
+|---|---|---|---|
+| `0..4` | 4 | magic | `b"SLMD"` |
+| `4..6` | 2 | `format_version` | `u16` LE, must equal `2` (`SCHEMA_FORMAT_VERSION`) |
+| `6..8` | 2 | reserved | must be `[0, 0]` |
+| `8..12` | 4 | `db_id` | `u32` LE, must be `>= 1` and `< next_db_id` |
+| `12..16` | 4 | `schema_epoch` | `u32` LE |
+| `16..20` | 4 | `min_reader_epoch` | `u32` LE, must be `<= schema_epoch` |
+
+Opening rules:
+1. **Header exists:** Any magic/length/version/reserved/`db_id`/`min_reader_epoch` invariant failure returns `LmdbError::Validation`. If `on_disk.min_reader_epoch > supported_schema_epoch`, `open()` fails with `LmdbError::SchemaEpochTooNew`.
+2. **Header missing on non-empty DB:** Fails closed with `LmdbError::Validation` — headerless databases are **never** heuristic-probed.
+3. **Header missing on empty DB:** Allocates the next `db_id` from `next_db_id` (starting at `1`), advances `next_db_id`, and writes the initial `EnvSchemaMeta` (`format_version: 2`, `db_id`, `schema_epoch: 0`, `min_reader_epoch: 0`) under `sm2:{db_name}`.
 
 ## Internal Key Helpers (`src/lib.rs`)
 
 ```rust
-pub(crate) fn encode_key_with(
-    series_key: &str,
-    timestamp_ms: u64,
-    encoding: KeyEncoding,
-) -> Vec<u8>;
+pub(crate) const fn encode_sample_key(series_id: u64, timestamp_ms: u64) -> [u8; 16];
 
-pub(crate) fn series_prefix_with(series_key: &str, encoding: KeyEncoding) -> Vec<u8>;
-
-pub(crate) fn series_bounds_with(
-    series_key: &str,
+pub(crate) const fn series_id_bounds(
+    series_id: u64,
     start_ms: u64,
     end_ms: u64,
-    encoding: KeyEncoding,
-) -> (Vec<u8>, Vec<u8>);
+) -> ([u8; 16], [u8; 16]);
 
-pub(crate) fn parse_timestamp_from_key_with(
+pub(crate) fn decode_sample_key(key: &[u8]) -> Result<(u64, u64), LmdbError>;
+
+pub(crate) fn decode_sample_key_for_series(
     key: &[u8],
-    series_key: &str,
-    encoding: KeyEncoding,
-) -> Result<Option<u64>, LmdbError>;
+    expected_series_id: u64,
+) -> Result<u64, LmdbError>;
 ```
 
-### Key Range Seeking
-
-`series_bounds_with(series_key, start_ms, end_ms, encoding)` constructs exact inclusive bounds `[encode_key_with(series_key, start_ms, encoding)..=encode_key_with(series_key, end_ms, encoding)]`. Full-series scans and `latest_series_timestamp` seek directly within `[encode_key(0)..=encode_key(u64::MAX)]` rather than scanning unrelated keys.
-
-### Safe Parsing (`Result<Option<u64>, LmdbError>`)
-
-`parse_timestamp_from_key_with` returns:
-
-- `Ok(Some(ts))` — key starts with `series_key + separator` and has an exact-width valid timestamp suffix (8 bytes for `BinaryBe64`, 20 ASCII digits for `AsciiPadded20`).
-- `Ok(None)` — key belongs to a different prefix, has the wrong suffix length, or contains non-digit bytes (e.g., `+000...` or child-series keys). Scan loops skip these cleanly instead of failing.
-- `Err(LmdbError::InvalidKey(_))` — unexpected UTF-8 or integer overflow on a 20-digit all-ASCII-digit suffix (e.g. `> u64::MAX`).
+- `series_id_bounds(series_id, start_ms, end_ms)` constructs exact inclusive 16-byte bounds `[encode_sample_key(series_id, start_ms)..=encode_sample_key(series_id, end_ms)]`.
+- `decode_sample_key` rejects any key whose length is not `16` bytes or whose `series_id == 0` with `LmdbError::InvalidKey`.
+- `decode_sample_key_for_series` additionally rejects any key whose `series_id != expected_series_id` with `LmdbError::InvalidKey`.
 
 ### Log Safety
 

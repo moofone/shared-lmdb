@@ -4,92 +4,77 @@ All notable changes to `shared-lmdb` are documented in this file.
 
 ## [0.2.0]
 
-Production-hardening release migrating to Rust 2024 edition / `heed 0.22.1`, eliminating silent key-encoding corruption, adding explicit durability controls, and completing the multi-DB, replication, migration, and PostgreSQL sync subsystems.
+Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte dictionary-interned binary timeseries keys, 20-byte per-database schema metadata (`format_version = 2`), explicit durability controls, `ReplicatedLmdbStore`, two-phase bound replication proofs, journaled shadow-env schema migrations, and single-`RwTxn` atomic PostgreSQL streaming restore.
 
-### Breaking Changes
+### Breaking Changes / Removed Legacy Support
 
-- **Runtime `KeyEncoding` replaces `binary-keys` feature:**
-  - `StoreConfig` now selects encoding via `.with_key_encoding(KeyEncoding::BinaryBe64)` or `StoreConfig::new_binary(...)` (default remains `KeyEncoding::AsciiPadded20`).
-  - `binary-keys` Cargo feature is now a deprecated additive no-op so workspace feature unification can never silently flip on-disk formats.
-- **`LmdbError` and `ReplicationError` are `#[non_exhaustive]`:**
-  - Added `LmdbError::KeyEncodingMismatch` and `LmdbError::SchemaEpochTooNew`.
-  - Added helper predicates `is_map_full()`, `is_readers_full()`, and `is_dbs_full()`.
-- **`KeyEncoding` and `DurabilityMode` are `#[non_exhaustive]`.**
+- **Replaced variable-width key encodings with fixed 16-byte dictionary-interned binary keys:** Removed `KeyEncoding`, `AsciiPadded20`, `BinaryBe64`, `StoreConfig::new_binary`, `StoreConfig::with_key_encoding`, `LmdbTimeseriesStore::key_encoding`, `LmdbError::KeyEncodingMismatch`, and the `binary-keys` Cargo feature. `LmdbTimeseriesStore` now exclusively stores stack-allocated `[series_id: u64 BE][timestamp_ms: u64 BE]` (`[u8; 16]`) keys backed by a per-DB bidirectional dictionary in `__shared_lmdb_meta`.
+- **Removed headerless database auto-probing:** Non-empty timeseries databases missing their per-DB `sm2:{db_name}` metadata header fail closed with `LmdbError::Validation` instead of heuristic-probing raw keys.
+- **Per-database metadata v2 and dictionary-ID rotation counters:** Replaced 16-byte `format_version = 1` headers and hash-based counters with 20-byte `sm2:{db_name}` headers (`format_version = 2`, `db_id: u32` LE), `next_db_id`, `ni2:{db_id_be32}`, `s2i:{db_id_be32}{series_key}`, `i2s:{db_id_be32}{series_id_be64}`, and `sc3:{db_id_be32}{series_id_be64}` counters.
+- **Updated migration consent & policy API:** Removed `RunnerPolicies::target_key_encoding`; `compute_lossy_consent_hash` now takes 7 arguments `(source_epoch, target_epoch, database_name, series_keys, source_fingerprint, codec_in_fingerprint, codec_out_fingerprint)`.
+- **Removed single-step commit & bitmap proof helpers:** Two-phase replication uses `PreparedRecord`, `ReplicaAck`, `CommitProof::from_ack_replicas` / `from_acks` / `from_verified_acks` (`ack_replicas: BTreeSet<ReplicaId>` with `u16` IDs, `(leader_epoch, index, record_hash)` binding, and writer self-ack exclusion).
+- **Removed uncounted migration manifests & legacy checkpoints:** Migration manifests record explicit counts and `checkpoint_v2` tracks `CheckpointPhase::RowsComplete`; `LossyConsentVerifier` is separated from `ManifestAuthenticator`.
+- **`LmdbError`, `ReplicationError`, `ReplicationStoreError`, `MigrationError`, and `DurabilityMode` are `#[non_exhaustive]`.**
 - **`RotationPolicy::Circular { max_count: 0 }` is rejected at `open()`** with `LmdbError::Validation`.
-- **Reserved DB name prefix `__shared_lmdb_`:** User DB names starting with `__shared_lmdb_` (including `__shared_lmdb_meta`) are rejected.
-- **`postgres-sync` preserves `series_key` verbatim** *(no trimming, no ASCII uppercasing)* and defaults `allow_empty_overwrite` to `false`.
-- **`CommitProof` uses `ack_replicas: BTreeSet<ReplicaId>` (`u16`)** as authoritative source of truth; self-acks from `writer_replica_id` are excluded when checking `DurabilityPolicy::RequirePassiveAcks`.
-- **`parse_timestamp_from_key_with` returns `Result<Option<u64>, LmdbError>`** so foreign/child keys with non-matching prefixes, lengths, or non-digit suffixes are skipped (`Ok(None)`) instead of aborting scans.
+- **Reserved DB name prefix `__shared_lmdb_`:** User DB names starting with `__shared_lmdb_` are rejected.
+- **`series_key` validation (`MAX_SERIES_KEY_BYTES = 503`):** Rejects empty keys, interior NUL bytes (`\0`), and keys exceeding `503` UTF-8 bytes across both `LmdbTimeseriesStore` and `postgres_sync`.
+- **`postgres-sync` preserves `series_key` verbatim** *(no trimming, no ASCII uppercasing)* and enforces `allow_empty_overwrite` (default `false`) in **both** sync and restore directions.
+- **Malformed non-16-byte payload keys return `LmdbError::InvalidKey`:** `decode_sample_key` / `decode_sample_key_for_series` validate exact 16-byte length, `series_id != 0`, and expected `series_id` (eliminating prefix-collision ambiguity completely).
 - **MSRV raised to Rust `1.89` (edition `2024`).**
 
 ### Added
 
-- **Metadata & Schema Safety (`__shared_lmdb_meta`):**
-  - Persisted 16-byte `EnvSchemaMeta` header (`key_encoding`, `schema_epoch`, `min_reader_epoch`).
-  - Auto-probing of headerless `v0.1.0` databases on first open (up to 64 keys sampled).
-  - `StoreConfig::with_supported_schema_epoch(u32)` and `StoreConfig::with_max_future_skew_ms(u64)`.
-  - Per-series counters in `__shared_lmdb_meta` (`sc1:` + BLAKE3 hash) making `Circular` trimming `O(log N + excess)`.
+- **Per-DB Metadata v2 & Dictionary Interning (`__shared_lmdb_meta`):**
+  - `next_db_id` -> `u32` LE monotonic per-env database ID allocator (`>= 1`).
+  - Persisted 20-byte `EnvSchemaMeta` header (`SLMD` magic, `format_version = 2`, 2 zero reserved bytes, `db_id: u32` LE, `schema_epoch: u32` LE, `min_reader_epoch: u32` LE) keyed by `sm2:{db_name}`.
+  - Bidirectional per-DB series dictionary: `ni2:{db_id_be32}` (`u64` LE next ID `>= 1`), `s2i:{db_id_be32}{series_key}` (`<= 511` bytes -> `u64` BE `series_id`), and `i2s:{db_id_be32}{series_id_be64}` (16 bytes -> UTF-8 `series_key`).
+  - Post-commit in-memory `series_cache` populated strictly after `wtxn.commit()` succeeds; reads, deletes, and empty `replace_history` on unseen series never allocate dictionary entries.
+  - Fixed 16-byte stack-allocated payload keys (`[series_id: u64 BE][timestamp_ms: u64 BE]`) giving zero per-row heap allocations, `2.5x–4x` higher B+ tree fanout, register-width comparisons, and zero child-prefix range overlap regardless of separators.
+  - `StoreConfig::with_supported_schema_epoch(u32)`, `StoreConfig::with_max_future_skew_ms(u64)`, and `StoreConfig::with_on_disk_map_size()`.
+  - DB- and series-ID-scoped counters in `__shared_lmdb_meta` (`sc3:{db_id_be32}{series_id_be64}`) making `Circular` trimming `O(log N + excess)`; zero-count entries are deleted automatically and `Forever` skips counter I/O on normal writes and deletes.
 - **Durability Controls:**
   - `DurabilityMode::{NoSync, NoMetaSync, Sync}` (default `NoSync` for high throughput).
   - `force_sync()` and `durability()` on both `LmdbTimeseriesStore` and `LmdbMultiDbStore`.
-- **`LmdbTimeseriesStore` additions:**
-  - `load_from_with_limit`, `walk_from`, `max_timestamp`, `delete_range`, `delete_timestamps_batch`, `env`, `env_path`, `key_encoding`, `prepare_for_closing`.
+- **`LmdbTimeseriesStore`:**
+  - `load_from_with_limit`, `walk_from`, `max_timestamp`, `delete_range`, `delete_timestamps_batch`, `env`, `env_path`, `prepare_for_closing`.
+  - Empty-series sorted-adjacent-gap check for `max_future_skew_ms` on batch writes; full restores (`replace_history`, Postgres restore) bypass skew checks.
 - **`LmdbMultiDbStore`:**
-  - `open`, `from_env`, `open_existing_read_only`, `read`, `scan`, `scan_prefix_with_limit`, `delete_keys_batch`.
+  - `open`, `from_env`, `open_existing_read_only`, `env`, `env_path`, `durability`, `force_sync`, `prepare_for_closing`, `MultiDbStoreConfig::with_on_disk_map_size`.
+  - `read`, `scan`, `scan_prefix_with_limit`, `delete_keys_batch`.
   - `read_transaction` (`get_borrowed`, `get`, `walk_prefix`, `walk_prefix_while`).
-  - `write_transaction` (`write_txn_for` with `(dev, ino)` env identity check, `get`, `walk_prefix`, `put`, `delete`, `delete_prefix`, `delete_prefix_with_callback`, `delete_prefix_bounded`).
-  - `install_snapshot_from_db`, `copy_env_image_fast`, `export_snapshot_envelope`, `verify_and_extract_snapshot_envelope` (`SLMBSNP1`, BLAKE3 + endianness + pointer width + page size verification).
+  - `write_transaction` (`write_txn_for` with `(dev, ino)` env identity check on Unix, `get`, `walk_prefix`, `put`, `delete`, `delete_prefix`, `delete_prefix_with_callback`, `delete_prefix_bounded`).
+  - `install_snapshot_from_db` *(write-txn-first)*, `copy_env_image_fast`, `export_snapshot_envelope`, `verify_and_extract_snapshot_envelope` (`SLMBSNP1`, BLAKE3 + endianness + pointer width + page size verification, `0o600` file mode on Unix, `lock.mdb` overwrite protection).
 - **Replication (`src/replication.rs`):**
-  - `FetchOutcome::SnapshotRequired` for compacted logs.
-  - Full `u16` `ReplicaId` ack set with `effective_ack_count_excluding`.
-  - `InMemoryCommittedLog::trim_before` and `fetch_outcome_after`.
+  - Two-phase protocol: `PreparedRecord`, `ReplicaAck`, `AckAuthenticator`, bound `CommitProof`, `ActiveReplicatorState::prepare_payload` / `finalize_prepared`.
+  - `ClusterMembership` validation and `validate_committed_batch_with_membership` / `apply_batch_with_membership`.
+  - RAII `InFlightCommitGuard` returned by `ActiveReplicatorState::begin_commit`.
+  - `FetchOutcome::SnapshotRequired`, `InMemoryCommittedLog::trim_before`, `SafeShutdownPlan`, `TrafficDrain`.
+- **Persisted Replication Store (`src/replication_store.rs`):**
+  - `ReplicatedLmdbStore` wrapping `LmdbMultiDbStore` with reserved internal DBs `__shared_lmdb_repl_meta` and `__shared_lmdb_repl_log`.
+  - Atomic single-`RwTxn` domain + replication metadata/log writes, sticky `PersistedReadiness`, staged proposal recovery, and automatic `force_sync()` under non-`Sync` durability modes.
 - **Migrations (`--features migrations`):**
-  - Shadow-env batch runner with advisory `.migration.lock`, `run_resumable`, `run_closing_store`, `verify_migration_artifacts`, and `require_admin_signature_for_lossy` with `lossy_consent_tag`.
+  - Sibling `.<dir_name>.migration.lock` advisory lock and `.<dir_name>.migration.journal` cutover journal.
+  - `recover_interrupted_migration` returning `CutoverRecoveryOutcome::{NoJournal, RolledForward, RolledBack}`.
+  - Separated `LossyConsentVerifier`, `compute_source_fingerprint`, and domain-separated 7-arg v2 `compute_lossy_consent_hash`.
+  - `checkpoint_v2` with `CheckpointPhase::RowsComplete`, `env.info().last_txn_id` concurrent-write guard, `RunnerPolicies::target_map_size`, and `RunnerPolicies::close_timeout`.
+  - `run_resumable_closing_store` and `run_closing_store` for safe live-handle close before atomic promotion.
 - **PostgreSQL Sync (`--features postgres-sync`):**
-  - Verbatim `series_key` validation, `max_chunk_bytes` streaming (16 MiB default), `allow_empty_overwrite` guard (default `false`), `pg_advisory_xact_lock`, and `restore_series_from_postgres_streaming`.
-- **Platform Reliability:**
+  - Canonical table OID `pg_advisory_xact_lock` (`COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2`).
+  - Single-`RoTxn` `sync_series_to_postgres` preflight + streaming chunks with 16-byte wire framing overhead accounting.
+  - Single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (`NO SCROLL CURSOR`) with `CancelOnDrop` rollback and `force_sync()` when `durability != Sync`.
+  - `allow_empty_overwrite` guard enforced in both sync and restore directions.
+- **Platform & Packaging Reliability:**
   - `heed 0.22.1` with `WithoutTls` reader slots and `clear_stale_readers()` on open.
-  - macOS `posix-sem` feature enabled automatically under `[target.'cfg(target_os = "macos")'.dependencies]` to avoid SysV `ftok` 16-bit inode collisions.
+  - Runtime `host_page_size()` via `sysconf(_SC_PAGESIZE)` on Unix (supports 16 KiB Apple Silicon and 16K/64K Linux `aarch64`).
+  - macOS `posix-sem` feature enabled automatically under `[target.'cfg(target_os = "macos")'.dependencies]`.
   - `INTERNAL_RESERVED_DBS` (`2`) added transparently to `max_dbs`.
-  - Log-injection sanitization (`key_for_log` / `sanitize_for_log`) hex-encoding control characters.
-
-### Changed
-
-- Upgraded `heed` from `0.20` to `0.22.1` (`default-features = false`).
-- `MaxAgeMs` rotation now seeks the series tail in `O(log N)` and deletes expired keys with a bounded forward cursor (`O(log N + expired)`).
-- `series_bounds_with` seeks directly within `[encode_key(0)..=encode_key(u64::MAX)]`.
+  - Log-injection sanitization (`key_for_log` / `sanitize_for_log`).
+  - Executable `README.md` doctests via `#[cfg(doctest)] mod readme_doctests`.
+  - CI hardened with `permissions: contents: read`, MSRV `1.89` check, `windows-latest` check, per-feature `clippy` & `rustdoc`, and `SHARED_LMDB_REQUIRE_POSTGRES=1`.
 
 ### Fixed
 
-- Optional dependencies (`tokio-postgres`, `tokio`) kept in the plain `[dependencies]` table so Linux builds are not silently stripped by `[target.*]` TOML scoping (guarded by `tests/manifest_dependency_layout.rs`).
-- `install_snapshot_from_db` acquires its write transaction **before** capturing the source read snapshot, eliminating lost-update windows.
-- `copy_env_image_fast` and `export_snapshot_envelope` reject symlinks, directories, and live `data.mdb` self-overwrites, and write via sibling `O_EXCL` temp files + `sync_all` + atomic rename + directory `fsync`.
-
----
-
-## Upgrade Guide: `v0.1.0` -> `v0.2.0`
-
-1. **Toolchain & dependency:** Ensure Rust `>= 1.89` and update `Cargo.toml` to `v0.2.0`.
-2. **Replace `binary-keys` feature:**
-   - Remove `"binary-keys"` from `features = [...]`.
-   - For databases previously written with `binary-keys`, switch constructors to:
-     ```rust
-     let config = StoreConfig::new_binary("my_db", rotation_policy);
-     // or: StoreConfig::new("my_db", rotation_policy).with_key_encoding(KeyEncoding::BinaryBe64)
-     ```
-   - For databases written with default ASCII keys, `StoreConfig::new(...)` continues to work.
-   - On first open of a headerless `v0.1.0` DB, `shared-lmdb` auto-probes up to 64 keys and writes `__shared_lmdb_meta`; if your requested encoding disagrees with existing keys, `open()` returns `LmdbError::KeyEncodingMismatch`.
-3. **Review durability expectations:**
-   - Both stores default to `DurabilityMode::NoSync` (`MDB_NOSYNC`). If your application requires per-commit `fsync` (e.g., before acknowledging writes to external clients without calling `force_sync()`), add `.with_durability(DurabilityMode::Sync)`.
-4. **Update exhaustive matches:**
-   - Add wildcard `_ => ...` arms on matches against `LmdbError`, `ReplicationError`, `KeyEncoding`, and `DurabilityMode`.
-5. **Check `Circular` rotation config:**
-   - Replace any `RotationPolicy::Circular { max_count: 0 }` with `max_count >= 1` or `RotationPolicy::Forever`.
-6. **Check `postgres-sync` callers:**
-   - Because `series_key` is no longer trimmed or uppercased, verify callers pass canonical keys matching the exact strings stored in LMDB and PostgreSQL.
-   - Set `allow_empty_overwrite = true` explicitly only when an empty PostgreSQL result is genuinely intended to wipe local LMDB history.
-7. **Check replication callers:**
-   - Populate `CommitProof::from_ack_replicas(...)` (or `from_ack_bitmap(...)`) and verify that `writer_replica_id` is **not** relied upon to satisfy `RequirePassiveAcks`.
-   - Handle `FetchOutcome::SnapshotRequired` in replica catch-up loops by triggering snapshot restore.
-8. **Check DB names:**
-   - Ensure no user-supplied DB name starts with `__shared_lmdb_`.
+- Optional dependencies (`tokio-postgres`, `tokio`) stay `optional = true` in the plain `[dependencies]` table, `binary-keys` stays removed, and Unix target deps stay scoped to `libc` (guarded by `tests/manifest_dependency_layout.rs`).
+- `install_snapshot_from_db` acquires its write transaction before capturing the source read snapshot, eliminating lost-update windows.
+- `copy_env_image_fast` and `export_snapshot_envelope` reject symlinks, directories, and live `data.mdb` / `lock.mdb` self-overwrites, writing via sibling `O_EXCL` temp files (`0o600` on Unix) + `sync_all` + atomic rename + directory `fsync`.
+- `examples/lmdb_batch_bench.rs` handles `-h`/`--help`, rejects invalid counts with exit code 1, and prints `durability={:?}`.

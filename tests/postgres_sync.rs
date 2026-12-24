@@ -1,14 +1,19 @@
 #![cfg(feature = "postgres-sync")]
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use heed::types::Bytes;
 use shared_lmdb::postgres_sync::{
     DEFAULT_POSTGRES_CHUNK_SIZE, DEFAULT_POSTGRES_MAX_CHUNK_BYTES, PostgresTimeseriesConfig,
     ensure_timeseries_schema, restore_series_from_postgres, restore_series_from_postgres_streaming,
     sync_series_to_postgres,
 };
-use shared_lmdb::{DurabilityMode, LmdbError, LmdbTimeseriesStore, RotationPolicy, StoreConfig};
+use shared_lmdb::{
+    DurabilityMode, LmdbError, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME,
+    RotationPolicy, StoreConfig,
+};
 
 static TABLE_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -23,14 +28,17 @@ where
     F: FnOnce(tokio_postgres::Client, PostgresTimeseriesConfig) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let Ok(db_url) = std::env::var("TEST_DATABASE_URL") else {
-        eprintln!("skipping live postgres test '{tag}': TEST_DATABASE_URL not set");
-        return;
+    let require_pg = std::env::var("SHARED_LMDB_REQUIRE_POSTGRES").as_deref() == Ok("1");
+    let db_url = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            if require_pg {
+                panic!("SHARED_LMDB_REQUIRE_POSTGRES=1 requires a non-empty TEST_DATABASE_URL");
+            }
+            eprintln!("skipping live postgres test '{tag}': TEST_DATABASE_URL not set or empty");
+            return;
+        }
     };
-    if db_url.trim().is_empty() {
-        eprintln!("skipping live postgres test '{tag}': TEST_DATABASE_URL is empty");
-        return;
-    }
 
     let table_name = format!(
         "slmdb_t_{tag}_{}_{}",
@@ -44,23 +52,31 @@ where
         .build()
         .expect("build tokio runtime");
 
-    rt.block_on(async move {
-        let (client, connection) = tokio_postgres::connect(db_url.as_str(), tokio_postgres::NoTls)
-            .await
-            .expect("connect to TEST_DATABASE_URL");
-        let conn_task = tokio::spawn(async move {
-            if let Err(err) = connection.await {
-                eprintln!("postgres connection error: {err}");
-            }
+    let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let (client, connection) =
+                tokio_postgres::connect(db_url.as_str(), tokio_postgres::NoTls)
+                    .await
+                    .expect("connect to TEST_DATABASE_URL");
+            let conn_task = tokio::spawn(async move {
+                if let Err(err) = connection.await {
+                    eprintln!("postgres connection error: {err}");
+                }
+            });
+
+            ensure_timeseries_schema(&client, &config)
+                .await
+                .expect("ensure schema");
+
+            f(client, config).await;
+
+            let _ = conn_task.await;
         });
+    }));
 
-        ensure_timeseries_schema(&client, &config)
-            .await
-            .expect("ensure schema");
-
-        f(client, config).await;
-
-        // Reconnect solely for deterministic table cleanup because `f` owns the client.
+    // Reconnect solely for deterministic table cleanup because `f` owns the client
+    // and may have panicked before exiting.
+    rt.block_on(async {
         if let Ok((cleanup_client, cleanup_conn)) =
             tokio_postgres::connect(db_url.as_str(), tokio_postgres::NoTls).await
         {
@@ -72,9 +88,11 @@ where
             drop(cleanup_client);
             let _ = cleanup_task.await;
         }
-
-        let _ = conn_task.await;
     });
+
+    if let Err(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 #[test]
@@ -92,6 +110,146 @@ fn config_defaults_and_builders_work() {
     assert_eq!(updated.chunk_size, 64);
     assert_eq!(updated.max_chunk_bytes, 1024 * 1024);
     assert!(updated.allow_empty_overwrite);
+}
+
+type DictMetaSnapshot = (
+    BTreeMap<String, u64>,
+    BTreeMap<u64, String>,
+    Vec<(u32, u64)>,
+);
+
+fn inspect_meta_dictionary(store: &LmdbTimeseriesStore) -> DictMetaSnapshot {
+    let env = store.env();
+    let rtxn = env.read_txn().expect("meta read txn");
+    let meta_db = env
+        .open_database::<Bytes, Bytes>(&rtxn, Some(META_DB_NAME))
+        .expect("open meta db")
+        .expect("meta db exists");
+    let mut s2i = BTreeMap::new();
+    let mut i2s = BTreeMap::new();
+    let mut ni2 = Vec::new();
+    for entry in meta_db.iter(&rtxn).expect("iter meta db") {
+        let (k, v) = entry.expect("meta entry");
+        if k.starts_with(b"s2i:") {
+            let key = std::str::from_utf8(&k[8..]).expect("utf8 s2i key");
+            let id = u64::from_be_bytes(v.try_into().expect("8-byte s2i value"));
+            assert!(s2i.insert(key.to_string(), id).is_none());
+        } else if k.starts_with(b"i2s:") {
+            let id = u64::from_be_bytes(k[8..16].try_into().expect("8-byte i2s id"));
+            let key = std::str::from_utf8(v).expect("utf8 i2s value");
+            assert!(i2s.insert(id, key.to_string()).is_none());
+        } else if k.starts_with(b"ni2:") {
+            let db_id = u32::from_be_bytes(k[4..8].try_into().expect("4-byte db_id"));
+            let next_id = u64::from_le_bytes(v.try_into().expect("8-byte ni2 value"));
+            ni2.push((db_id, next_id));
+        }
+    }
+    (s2i, i2s, ni2)
+}
+
+#[test]
+fn boundary_series_keys_and_dict_meta_roundtrip_without_postgres() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_test_store(&dir, DurabilityMode::NoSync);
+
+    assert_eq!(MAX_SERIES_KEY_BYTES, 503);
+    let key_503_ascii = "s".repeat(MAX_SERIES_KEY_BYTES);
+    let key_503_utf8 = format!("{}z", "é".repeat(251));
+    assert_eq!(key_503_utf8.len(), MAX_SERIES_KEY_BYTES);
+    let key_504 = "s".repeat(MAX_SERIES_KEY_BYTES + 1);
+
+    let payload = vec![
+        (0_u64, b"zero".to_vec()),
+        (i64::MAX as u64, b"max".to_vec()),
+    ];
+    for key in [
+        key_503_ascii.as_str(),
+        key_503_utf8.as_str(),
+        "  padded  ",
+        "padded",
+    ] {
+        let refs: Vec<(u64, &[u8])> = payload.iter().map(|(t, p)| (*t, p.as_slice())).collect();
+        store.replace_history(key, refs).expect("replace_history");
+    }
+
+    for bad in ["", "\0", "has\0nul", key_504.as_str()] {
+        assert!(matches!(
+            store.upsert_sample(bad, 1, b"nope", |_| Ok(())),
+            Err(LmdbError::Validation(_))
+        ));
+        assert!(matches!(
+            store.load_from(bad, 0),
+            Err(LmdbError::Validation(_))
+        ));
+    }
+
+    // Overflow timestamps are valid u64 inside LMDB and must survive round-trip.
+    let ovf_rows = [
+        (0_u64, b"z".as_slice()),
+        (i64::MAX as u64, b"i64max".as_slice()),
+        ((i64::MAX as u64) + 1, b"i64max+1".as_slice()),
+        (u64::MAX, b"u64max".as_slice()),
+    ];
+    store
+        .replace_history("extreme:ts", ovf_rows)
+        .expect("insert extreme timestamps");
+
+    store.prepare_for_closing().wait();
+    let reopened = open_test_store(&dir, DurabilityMode::Sync);
+    assert_eq!(
+        reopened.load_from(&key_503_ascii, 0).expect("ascii"),
+        payload
+    );
+    assert_eq!(reopened.load_from(&key_503_utf8, 0).expect("utf8"), payload);
+    assert_eq!(
+        reopened.load_from("  padded  ", 0).expect("padded"),
+        payload
+    );
+    assert_eq!(reopened.load_from("padded", 0).expect("trimmed"), payload);
+    assert_eq!(
+        reopened.max_timestamp("extreme:ts").expect("max_ts"),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        reopened.load_from("extreme:ts", 0).expect("extreme"),
+        ovf_rows
+            .iter()
+            .map(|(t, p)| (*t, p.to_vec()))
+            .collect::<Vec<_>>()
+    );
+
+    let (s2i, i2s, ni2) = inspect_meta_dictionary(&reopened);
+    assert_eq!(s2i.len(), 5);
+    assert_eq!(i2s.len(), 5);
+    assert_eq!(ni2.len(), 1);
+    assert_eq!(ni2[0].1, 6);
+    assert_ne!(s2i.get("  padded  "), s2i.get("padded"));
+    for (k, &id) in &s2i {
+        assert_eq!(i2s.get(&id).map(String::as_str), Some(k.as_str()));
+    }
+}
+
+#[test]
+fn zero_ghost_series_on_empty_reads_and_invalid_keys_without_postgres() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open_test_store(&dir, DurabilityMode::NoSync);
+
+    for i in 0..50 {
+        let key = format!("unseen_pg_it_{i:02}");
+        assert!(store.load_from(&key, 0).expect("load_from").is_empty());
+        assert!(
+            store
+                .load_from_with_limit(&key, 0, 10)
+                .expect("load_from_with_limit")
+                .is_empty()
+        );
+        assert_eq!(store.max_timestamp(&key).expect("max_timestamp"), None);
+    }
+
+    let (s2i, i2s, ni2) = inspect_meta_dictionary(&store);
+    assert!(s2i.is_empty(), "unexpected s2i: {s2i:?}");
+    assert!(i2s.is_empty(), "unexpected i2s: {i2s:?}");
+    assert!(ni2.is_empty(), "unexpected ni2: {ni2:?}");
 }
 
 #[test]
@@ -298,11 +456,49 @@ fn live_empty_local_store_overwrite_protection() {
             0
         );
 
-        // Streaming restore from empty remote clears previously populated local store.
+        let expected_local = vec![(10, b"keep-1".to_vec()), (20, b"keep-2".to_vec())];
+
+        // Restore from empty remote with allow_empty_overwrite = false refuses and preserves local rows.
+        let err = restore_series_from_postgres(&populated, &client, key, &base_cfg)
+            .await
+            .expect_err("non-streaming restore empty must refuse without allow_empty_overwrite");
+        assert!(matches!(err, LmdbError::Validation(_)));
         assert_eq!(
-            restore_series_from_postgres_streaming(&populated, &mut client, key, &base_cfg)
+            populated.load_from(key, 0).expect("load intact"),
+            expected_local
+        );
+
+        let err = restore_series_from_postgres_streaming(&populated, &mut client, key, &base_cfg)
+            .await
+            .expect_err("streaming restore empty must refuse without allow_empty_overwrite");
+        assert!(matches!(err, LmdbError::Validation(_)));
+        assert_eq!(
+            populated.load_from(key, 0).expect("load intact"),
+            expected_local
+        );
+
+        // Non-streaming restore from empty remote with allow_empty_overwrite = true clears local store.
+        assert_eq!(
+            restore_series_from_postgres(&populated, &client, key, &allow_cfg)
                 .await
-                .expect("streaming restore empty"),
+                .expect("non-streaming restore empty allowed"),
+            0
+        );
+        assert!(
+            populated
+                .load_from(key, 0)
+                .expect("load cleared")
+                .is_empty()
+        );
+
+        // Re-seed and verify streaming restore from empty remote with allow_empty_overwrite = true clears local store.
+        populated
+            .upsert_batch_refs(key, &[(10, b"keep-1"), (20, b"keep-2")], |_, _, _| Ok(()))
+            .expect("re-seed local");
+        assert_eq!(
+            restore_series_from_postgres_streaming(&populated, &mut client, key, &allow_cfg)
+                .await
+                .expect("streaming restore empty allowed"),
             0
         );
         assert!(
@@ -400,6 +596,143 @@ fn live_validation_rejects_zero_chunk_limits_and_negative_timestamps() {
         assert_eq!(
             store.load_from(key, 0).expect("local untouched"),
             vec![(42, b"keep-local".to_vec())]
+        );
+    });
+}
+
+#[test]
+fn live_streaming_restore_rolls_back_mid_stream_batch2_failure() {
+    run_with_postgres("midrb", |mut client, base_cfg| async move {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_test_store(&dir, DurabilityMode::NoSync);
+        let key = "rollback:batch2";
+        let expected_local = vec![(5, b"orig-1".to_vec()), (15, b"orig-2".to_vec())];
+        store
+            .upsert_batch_refs(key, &[(5, b"orig-1"), (15, b"orig-2")], |_, _, _| Ok(()))
+            .expect("seed local");
+
+        let alter_sql = format!(
+            "ALTER TABLE \"{}\" ALTER COLUMN payload DROP NOT NULL",
+            base_cfg.table_name
+        );
+        client
+            .execute(alter_sql.as_str(), &[])
+            .await
+            .expect("alter");
+
+        let insert_sql = format!(
+            "INSERT INTO \"{}\" (series_key, timestamp_ms, payload) VALUES ($1, $2, $3)",
+            base_cfg.table_name
+        );
+        // Batch 1 (chunk_size = 2) decodes cleanly and enters the uncommitted RwTxn.
+        // Batch 2 fails decoding on NULL payload, so the entire RwTxn must roll back.
+        let p1: Option<&[u8]> = Some(b"ok-1");
+        let p2: Option<&[u8]> = Some(b"ok-2");
+        let p3: Option<&[u8]> = None;
+        client
+            .execute(insert_sql.as_str(), &[&key, &10_i64, &p1])
+            .await
+            .expect("insert 10");
+        client
+            .execute(insert_sql.as_str(), &[&key, &20_i64, &p2])
+            .await
+            .expect("insert 20");
+        client
+            .execute(insert_sql.as_str(), &[&key, &30_i64, &p3])
+            .await
+            .expect("insert 30 NULL");
+
+        let cfg = base_cfg.clone().with_chunk_size(2);
+        let err = restore_series_from_postgres_streaming(&store, &mut client, key, &cfg)
+            .await
+            .expect_err("batch-2 decode error must fail streaming restore");
+        assert!(matches!(err, LmdbError::Postgres { .. }));
+        assert_eq!(
+            store.load_from(key, 0).expect("local rows untouched"),
+            expected_local
+        );
+
+        // Negative timestamp row also fails cleanly without touching local history.
+        let neg_payload: Option<&[u8]> = Some(b"bad");
+        client
+            .execute(insert_sql.as_str(), &[&key, &(-1_i64), &neg_payload])
+            .await
+            .expect("insert -1");
+        let err = restore_series_from_postgres_streaming(&store, &mut client, key, &cfg)
+            .await
+            .expect_err("negative timestamp must fail streaming restore");
+        assert!(matches!(err, LmdbError::Validation(_)));
+        assert_eq!(
+            store.load_from(key, 0).expect("local rows untouched"),
+            expected_local
+        );
+    });
+}
+
+#[test]
+fn live_qualified_and_unqualified_table_roundtrip_and_advisory_lock() {
+    run_with_postgres("qual", |mut client, base_cfg| async move {
+        let src_dir = tempfile::tempdir().expect("src tempdir");
+        let dst_dir = tempfile::tempdir().expect("dst tempdir");
+        let stream_dir = tempfile::tempdir().expect("stream tempdir");
+        let src = open_test_store(&src_dir, DurabilityMode::NoSync);
+        let dst = open_test_store(&dst_dir, DurabilityMode::NoSync);
+        let stream_dst = open_test_store(&stream_dir, DurabilityMode::NoSync);
+
+        let key = "lock:series";
+        let expected = vec![(100, b"one".to_vec()), (200, b"two".to_vec())];
+        src.upsert_batch_refs(key, &[(100, b"one"), (200, b"two")], |_, _, _| Ok(()))
+            .expect("seed src");
+
+        let unqualified_quoted = format!("\"{}\"", base_cfg.table_name);
+        let qualified_quoted = format!("\"public\".\"{}\"", base_cfg.table_name);
+        let lock_sql =
+            "SELECT hashtextextended(COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2, 0)";
+        let lock_unqual: i64 = client
+            .query_one(lock_sql, &[&unqualified_quoted, &key])
+            .await
+            .expect("unqualified lock hash")
+            .get(0);
+        let lock_qual: i64 = client
+            .query_one(lock_sql, &[&qualified_quoted, &key])
+            .await
+            .expect("qualified lock hash")
+            .get(0);
+        assert_eq!(lock_unqual, lock_qual);
+
+        let qualified_cfg =
+            PostgresTimeseriesConfig::new(format!("public.{}", base_cfg.table_name))
+                .with_chunk_size(1);
+
+        assert_eq!(
+            sync_series_to_postgres(&src, &mut client, key, &base_cfg)
+                .await
+                .expect("sync unqualified"),
+            2
+        );
+        assert_eq!(
+            restore_series_from_postgres(&dst, &client, key, &qualified_cfg)
+                .await
+                .expect("restore qualified"),
+            2
+        );
+        assert_eq!(dst.load_from(key, 0).expect("load dst"), expected);
+
+        assert_eq!(
+            sync_series_to_postgres(&src, &mut client, key, &qualified_cfg)
+                .await
+                .expect("sync qualified"),
+            2
+        );
+        assert_eq!(
+            restore_series_from_postgres_streaming(&stream_dst, &mut client, key, &base_cfg)
+                .await
+                .expect("streaming restore unqualified"),
+            2
+        );
+        assert_eq!(
+            stream_dst.load_from(key, 0).expect("load stream_dst"),
+            expected
         );
     });
 }

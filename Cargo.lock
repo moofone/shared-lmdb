@@ -1082,6 +1082,7 @@ version = "0.2.0"
 dependencies = [
  "blake3",
  "heed",
+ "libc",
  "proptest",
  "tempfile",
  "thiserror",

@@ -139,15 +139,24 @@ fn reader_slot_child() {
     }
 }
 
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn assert_reclaims_killed_readers(root: &Path, kind: &str) {
     for slot in 0..4 {
         let marker = root.join(format!("reader-{kind}-{slot}.ready"));
         let mut command = child_command(root, "hold-read", kind);
         command.env(READY_ENV, &marker);
-        let mut child = command.spawn().expect("spawn reader child");
-        wait_until_ready(&mut child, &marker);
-        child.kill().expect("kill reader child");
-        child.wait().expect("reap reader child");
+        let mut child = ChildGuard(command.spawn().expect("spawn reader child"));
+        wait_until_ready(&mut child.0, &marker);
+        child.0.kill().expect("kill reader child");
+        child.0.wait().expect("reap reader child");
     }
 
     let verified = child_command(root, "verify-open", kind)

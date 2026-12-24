@@ -5,6 +5,9 @@ on:
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,15 +26,31 @@ jobs:
       - name: Clippy across feature matrix
         run: |
           cargo clippy --all-targets --no-default-features -- -D warnings
-          cargo clippy --all-targets --features binary-keys -- -D warnings
           cargo clippy --all-targets --features postgres-sync -- -D warnings
           cargo clippy --all-targets --features migrations -- -D warnings
           cargo clippy --all-targets --features migrations-test -- -D warnings
           cargo clippy --all-targets --all-features -- -D warnings
-      - name: Rustdoc check
+      - name: Rustdoc check across feature matrix
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --all-features
+        run: |
+          cargo doc --no-deps --no-default-features
+          cargo doc --no-deps --features postgres-sync
+          cargo doc --no-deps --features migrations
+          cargo doc --no-deps --features migrations-test
+          cargo doc --no-deps --all-features
+
+  msrv:
+    name: MSRV Check (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV across feature bounds
+        run: |
+          cargo check --all-targets --no-default-features
+          cargo check --all-targets --all-features
 
   test-matrix:
     name: Test (${{ matrix.os }} / ${{ matrix.features || 'default' }})
@@ -40,8 +59,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         features:
+          - "--no-default-features"
           - ""
-          - "--features binary-keys"
           - "--features migrations"
           - "--features migrations-test"
           - "--features postgres-sync"
@@ -55,6 +74,18 @@ jobs:
         run: cargo test ${{ matrix.features }}
       - name: Check examples compile
         run: cargo check --examples ${{ matrix.features }}
+
+  windows-check:
+    name: Windows Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check all targets with all features
+        run: cargo check --all-targets --all-features
+      - name: Run tests with no default features
+        run: cargo test --no-default-features
 
   postgres-integration:
     name: PostgreSQL 16 Integration
@@ -79,5 +110,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run live PostgreSQL sync/restore tests
         env:
+          SHARED_LMDB_REQUIRE_POSTGRES: "1"
           TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/shared_lmdb_test
         run: cargo test --features postgres-sync --test postgres_sync

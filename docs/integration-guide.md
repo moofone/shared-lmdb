@@ -2,21 +2,19 @@
 
 Practical schema patterns for using `shared-lmdb` `v0.2.0` in LLM and AI applications: conversation history, exact-key embedding caches, token usage tracking, and agent memory.
 
-## Configuring Compact Binary Keys (`v0.2.0`)
+## On-Disk Key Layout (`v0.2.0`)
 
-In `v0.2.0`, key encoding is configured **at runtime** instead of via the deprecated `binary-keys` Cargo feature:
+`LmdbTimeseriesStore` exclusively uses **dictionary-interned fixed 16-byte binary keys** — there is no encoding mode flag to configure:
 
 ```toml
 [dependencies]
 shared-lmdb = { git = "https://github.com/moofone/shared-lmdb", tag = "v0.2.0" }
 ```
 
-Use `StoreConfig::new_binary(...)` (or `.with_key_encoding(KeyEncoding::BinaryBe64)`) to store 8-byte big-endian timestamps instead of 20-byte zero-padded ASCII strings:
-
-- `KeyEncoding::AsciiPadded20` *(default)*: `{series_key}:{timestamp_ms:020}`
-- `KeyEncoding::BinaryBe64`: `{series_key}|{timestamp_ms.to_be_bytes()}`
-
-The chosen encoding is persisted in `__shared_lmdb_meta` on open. Reopening with the wrong encoding fails closed with `LmdbError::KeyEncodingMismatch`.
+- Payload keys are fixed `[u8; 16]` values: `[series_id: u64 BE][timestamp_ms: u64 BE]`.
+- `series_key` strings are interned per database in `__shared_lmdb_meta` (`s2i:` / `i2s:` / `ni2:`), with `series_id` cached in memory after `wtxn.commit()` succeeds.
+- Maximum `series_key` length: **`MAX_SERIES_KEY_BYTES` (`503` bytes)** — non-empty UTF-8 with no interior NUL bytes (`\0`).
+- Database metadata is persisted per database in `__shared_lmdb_meta` under `sm2:{db_name}` (`format_version = 2`, 20-byte `EnvSchemaMeta`). Opening a non-empty database missing `sm2:{db_name}` or with a mismatched format/header fails closed with `LmdbError::Validation`.
 
 ## Quick Start
 
@@ -29,7 +27,7 @@ use std::path::Path;
 fn main() -> Result<(), shared_lmdb::LmdbError> {
     let data_dir = resolve_data_dir(Path::new("./data"), "MY_APP_LMDB_DIR");
 
-    let config = StoreConfig::new_binary("chat_history", RotationPolicy::Circular { max_count: 500 })
+    let config = StoreConfig::new("chat_history", RotationPolicy::Circular { max_count: 500 })
         .with_durability(DurabilityMode::NoSync); // call force_sync() before durable external acks
     let store = LmdbTimeseriesStore::open(&data_dir, config, "chat-store")?;
 
@@ -77,7 +75,9 @@ fn load_recent_turns(
 
 Use **`LmdbMultiDbStore`** — not `LmdbTimeseriesStore::load_from` — for embedding caches!
 
-`load_from(series_key, ts)` performs a **`>=` range scan**, which returns the next hash on a cache miss (wrong embedding) and collides on 64-bit `DefaultHasher` values (which are also unstable across Rust versions). Use a collision-resistant hash (such as `blake3`, which `shared-lmdb` already depends on) as an exact key in `LmdbMultiDbStore`:
+`load_from(series_key, ts)` performs a **`>=` range scan**, which returns the next hash on a cache miss (wrong embedding) and collides on 64-bit `DefaultHasher` values (which are also unstable across Rust versions). Use a collision-resistant hash (`blake3`) as an exact key in `LmdbMultiDbStore`.
+
+> **Note:** `shared-lmdb` does not re-export `blake3`. Downstream crates calling `blake3::hash` directly must add `blake3 = "1"` to their own `Cargo.toml`.
 
 ```rust
 use shared_lmdb::{LmdbError, LmdbMultiDbStore, MultiDbStoreConfig};
@@ -165,7 +165,7 @@ fn count_requests_since(
 
 ### 4. Agent Memory (Composite `series_key`)
 
-Partition memory streams with composite `series_key` values (e.g. `"agent-7::episodes"`, `"agent-7::reflections"`, `"agent-7::tool_calls"`):
+Partition memory streams with composite `series_key` values using `::` or `/` as your delimiter (e.g. `"agent-7::episodes"`, `"agent-7/reflections"`, `"agent-7::tool_calls"`):
 
 ```rust
 use shared_lmdb::{LmdbError, LmdbTimeseriesStore};
@@ -194,13 +194,15 @@ fn recall(
 }
 ```
 
-Note: because `parse_timestamp_from_key_with` validates the exact `series_key` prefix, separator, and timestamp suffix, foreign or child keys (e.g. `"agent-7:sub:..."`) are safely skipped during scans.
+**Composite key freedom:** Because `series_key` values are dictionary-interned into monotonic `u64` IDs before encoding `[series_id: u64 BE][timestamp_ms: u64 BE]`, you can freely use `:`, `|`, `/`, or any non-NUL UTF-8 delimiter in `series_key` with **zero** child-prefix range overlap and zero skip overhead during scans.
+
+Remember the `series_key` limit: **`MAX_SERIES_KEY_BYTES` (`503` bytes)**, non-empty UTF-8, no interior NUL bytes (`\0`).
 
 ## Rotation Strategies
 
-- **`RotationPolicy::Circular { max_count }`**: Rolling context window per `series_key` (`max_count >= 1`). Maintained via counters in `__shared_lmdb_meta` (`O(log N + excess)`).
-- **`RotationPolicy::MaxAgeMs { max_age_ms }`**: Evicts samples older than `newest_ts - max_age_ms` per `series_key`. Combine with `StoreConfig::with_max_future_skew_ms(skew_ms)` so a bad future clock jump cannot wipe valid history.
-- **`RotationPolicy::Forever`**: Unlimited retention for audit logs or permanent memory.
+- **`RotationPolicy::Circular { max_count }`**: Rolling context window per `series_key` (`max_count >= 1`). Maintained via `sc3:{db_id_be32}{series_id_be64}` counters in `__shared_lmdb_meta` (`O(log N + excess)`).
+- **`RotationPolicy::MaxAgeMs { max_age_ms }`**: Evicts samples older than `newest_ts - max_age_ms` per `series_key`. Combine with `StoreConfig::with_max_future_skew_ms(skew_ms)` so a bad future clock jump cannot wipe valid history (also checks sorted-adjacent gaps on empty-series batch writes).
+- **`RotationPolicy::Forever`**: Unlimited retention for audit logs or permanent memory (skips counter reads/writes on normal writes and deletes).
 
 ## Batch Ingestion & Conflict Resolution
 
