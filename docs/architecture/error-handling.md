@@ -1,131 +1,67 @@
 # Error Handling
 
-## LmdbError Enum
+All fallible storage and sync operations return `Result<T, LmdbError>`. Replication operations return `Result<T, ReplicationError>`. Both enums are `#[non_exhaustive]` — always include a wildcard arm when matching.
 
-All fallible operations return `Result<T, LmdbError>`.
+## `LmdbError`
 
 ```rust
+#[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum LmdbError {
-    #[error("{context}: {source}")]
-    Io {
-        context: String,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("{context}: {source}")]
-    Heed {
-        context: String,
-        #[source]
-        source: heed::Error,
-    },
-
-    #[error("{0}")]
+    Io { context: String, #[source] source: std::io::Error },
+    Heed { context: String, #[source] source: heed::Error },
     Validation(String),
-
-    #[error("{0}")]
     Conflict(String),
-
-    #[error("{0}")]
     InvalidKey(String),
-
-    #[cfg(feature = "postgres-sync")]
-    #[error("{context}: {source}")]
-    Postgres {
-        context: String,
-        #[source]
-        source: tokio_postgres::Error,
+    KeyEncodingMismatch { path: PathBuf, on_disk: KeyEncoding, requested: KeyEncoding },
+    SchemaEpochTooNew {
+        path: PathBuf,
+        on_disk_epoch: u32,
+        min_reader_epoch: u32,
+        supported_epoch: u32,
     },
-
     #[cfg(feature = "postgres-sync")]
-    #[error("{context}: {source}")]
-    Join {
-        context: String,
-        #[source]
-        source: tokio::task::JoinError,
-    },
+    Postgres { context: String, #[source] source: tokio_postgres::Error },
+    #[cfg(feature = "postgres-sync")]
+    Join { context: String, #[source] source: tokio::task::JoinError },
 }
 ```
 
-## Variant Semantics
+### Variant Semantics
 
-| Variant | Source | When it occurs |
-|---|---|---|
-| `Io` | `std::io::Error` | Directory creation in `open` |
-| `Heed` | `heed::Error` | Any LMDB operation: env open, txn begin/commit, read, write, delete, iterate |
-| `Validation` | (none) | Bad input: empty series_key, negative postgres timestamp, table name validation |
-| `Conflict` | (none) | Conflict callback rejected an upsert |
-| `InvalidKey` | (none) | Key parse failure: wrong prefix, wrong length, non-UTF8, unparseable timestamp |
-| `Postgres` | `tokio_postgres::Error` | Any postgres operation (requires `postgres-sync`) |
-| `Join` | `tokio::task::JoinError` | `spawn_blocking` task panicked or was cancelled (requires `postgres-sync`) |
+| Variant | When it occurs |
+|---|---|
+| `Io` | Filesystem errors (dir creation, temp snapshot files, rename, `fsync`) |
+| `Heed` | LMDB errors (open, txn begin/commit, read, write, delete, `MDB_MAP_FULL`, etc.) |
+| `Validation` | Invalid config/invariants (`max_count == 0`, bad `map_size_bytes` alignment, reserved `__shared_lmdb_` DB name, `max_future_skew_ms` exceeded, snapshot envelope mismatch, `allow_empty_overwrite` rejection) |
+| `Conflict` | Application conflict callback rejected an upsert |
+| `InvalidKey` | Unknown named DB or malformed/overflowing timestamp key |
+| `KeyEncodingMismatch` | On-disk `KeyEncoding` (from `__shared_lmdb_meta` or legacy probe) disagrees with `StoreConfig::key_encoding` |
+| `SchemaEpochTooNew` | On-disk `min_reader_epoch` exceeds `StoreConfig::supported_schema_epoch` |
+| `Postgres` *(feature `postgres-sync`)* | `tokio_postgres::Error` during schema, sync, or restore |
+| `Join` *(feature `postgres-sync`)* | `tokio::task::JoinError` from `spawn_blocking` |
 
-## Context Strings
-
-Every `Io`, `Heed`, `Postgres`, and `Join` error carries a `context: String` field describing the operation that failed. The `#[error("{context}: {source}")]` format produces messages like:
-
-```
-failed to open my_store env /data/store: No such file or directory (os error 2)
-failed committing my_store db init: ...
-postgres batch insert failed: ...
-spawn_blocking load_from join failed: ...
-```
-
-The `label` field on `LmdbTimeseriesStore` is embedded in context strings to distinguish multiple store instances in logs.
-
-## Error Propagation
-
-Errors are propagated with `map_err`, attaching context at the call site:
+### Predicate Helpers
 
 ```rust
-let env = unsafe {
-    heed::EnvOpenOptions::new()
-        .map_size(config.map_size_bytes)
-        .open(root)
+impl LmdbError {
+    pub fn is_map_full(&self) -> bool;     // MDB_MAP_FULL
+    pub fn is_readers_full(&self) -> bool; // MDB_READERS_FULL
+    pub fn is_dbs_full(&self) -> bool;     // MDB_DBS_FULL
 }
-.map_err(|source| LmdbError::Heed {
-    context: format!("failed to open {label} env {}", root.display()),
-    source,
-})?;
 ```
 
-The `#[source]` attribute (from `thiserror`) preserves the original error for downstream inspection via `Error::source()`.
+Use `err.is_map_full()` to detect map exhaustion cleanly without matching `heed::MdbError` directly (see [docs/operations.md](../operations.md) for resize recovery).
 
-## Conflict Validation Callbacks
+## Context & Log Safety
 
-Upsert methods accept caller-provided validation closures that run when a row already exists for the target key. These closures return `Result<(), LmdbError>` -- typically `LmdbError::Conflict`.
+Every `Io`, `Heed`, `Postgres`, and `Join` variant carries a `context` string containing the store `label` and operation name. Keys and `series_key` values included in error messages pass through `key_for_log` / `sanitize_for_log`, which hex-encode control characters and non-UTF-8 bytes.
 
-### Single upsert
+`#[source]` preserves the underlying error chain for `std::error::Error::source()`.
 
-```rust
-pub fn upsert_sample<F>(
-    &self,
-    series_key: &str,
-    timestamp_ms: u64,
-    value: &[u8],
-    validate_existing: F,
-) -> Result<(), LmdbError>
-where
-    F: FnOnce(&[u8]) -> Result<(), LmdbError>,
-```
+## Transaction & Conflict Callback Semantics
 
-Called with the existing payload bytes. If it returns `Err`, the write is aborted and the transaction is not committed.
+All write methods execute inside a single `RwTxn`. Any error — including `Err(...)` returned from an upsert conflict callback or rotation failure — drops the transaction uncommitted, guaranteeing atomic rollback with no partial writes.
 
-### Batch upsert
-
-```rust
-pub fn upsert_batch_refs<F>(
-    &self,
-    series_key: &str,
-    samples: &[(u64, &[u8])],
-    mut validate_existing: F,
-) -> Result<(), LmdbError>
-where
-    F: FnMut(u64, &[u8], &[u8]) -> Result<(), LmdbError>,
-```
-
-Called for each conflicting row with `(timestamp_ms, existing_payload, new_payload)`. A conflict abort from any row rolls back the entire batch.
-
-## Transaction Semantics on Error
-
-All write methods perform their work inside a single `RwTxn`. If any error occurs (including a conflict validation failure), the transaction is dropped without committing -- LMDB discards all pending changes. No partial writes are possible.
+- `upsert_sample`: `FnOnce(&[u8]) -> Result<(), LmdbError>` (receives existing value bytes)
+- `upsert_batch` / `upsert_batch_refs`: `FnMut(u64, &[u8], &[u8]) -> Result<(), LmdbError>` (receives `(timestamp_ms, existing, incoming)`)

@@ -1,33 +1,42 @@
 [package]
 name = "shared-lmdb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.89"
+description = "LMDB-backed timeseries and multi-database storage engine with replication, migrations, and PostgreSQL sync"
+repository = "https://github.com/moofone/shared-lmdb"
+readme = "README.md"
+keywords = ["lmdb", "heed", "timeseries", "storage", "replication"]
+categories = ["database-implementations"]
+publish = false
 
 [features]
 default = []
 postgres-sync = ["dep:tokio-postgres", "dep:tokio"]
+# Deprecated additive no-op kept for workspace compatibility; configure
+# `StoreConfig::with_key_encoding(KeyEncoding::BinaryBe64)` at runtime instead.
 binary-keys = []
-migrations = ["dep:blake3"]
-migrations-test = ["migrations", "dep:proptest"]
+migrations = []
+migrations-test = ["migrations"]
 
 [dependencies]
 heed = { version = "0.22.1", default-features = false }
 thiserror = "2"
+blake3 = { version = "1" }
 # Optional dependencies must stay in this plain table, not below a [target.*]
 # header: TOML keeps every following entry inside that platform table, which
 # silently drops them from Linux builds while `migrations`/`postgres-sync`/
 # `migrations-test` still compile their modules everywhere. See
 # tests/manifest_dependency_layout.rs.
-blake3 = { version = "1", optional = true }
 tokio-postgres = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["rt"], optional = true }
-proptest = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+proptest = { version = "1" }
 
 # Darwin LMDB defaults to SysV semaphores keyed by ftok(lock.mdb), which
 # keeps only 16 bits of the inode. Concurrent envs collide and the next
 # write_txn fails EINVAL. posix-sem names the lock with a 64-bit FNV hash.
 [target.'cfg(target_os = "macos")'.dependencies]
 heed = { version = "0.22.1", default-features = false, features = ["posix-sem"] }
-
-[dev-dependencies]
-tempfile = "3"

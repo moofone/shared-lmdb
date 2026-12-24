@@ -1,22 +1,6 @@
 use std::time::Instant;
 
-use shared_lmdb::{LmdbTimeseriesStore, RotationPolicy, StoreConfig};
-
-fn temp_dir(name: &str) -> std::path::PathBuf {
-    let unique = format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let path = std::env::temp_dir()
-        .join("shared-lmdb-benches")
-        .join(unique);
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    path
-}
+use shared_lmdb::{KeyEncoding, LmdbTimeseriesStore, RotationPolicy, StoreConfig};
 
 fn payload(v: u64) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -29,16 +13,19 @@ fn parse_count() -> u64 {
         .unwrap_or(100_000)
 }
 
-fn main() {
-    let n = parse_count();
-    let dir = temp_dir("shared-lmdb-bench");
-    let cfg = StoreConfig::new(
-        "bench",
-        RotationPolicy::Circular {
-            max_count: n as usize + 8,
-        },
-    );
-    let store = LmdbTimeseriesStore::open(dir.as_path(), cfg, "bench-store").expect("open store");
+fn run_benchmark(encoding: KeyEncoding, n: u64) {
+    let max_count = usize::try_from(n)
+        .ok()
+        .and_then(|count| count.checked_add(8))
+        .unwrap_or_else(|| panic!("benchmark count {n} overflows usize"));
+
+    let dir = tempfile::Builder::new()
+        .prefix("shared-lmdb-bench-")
+        .tempdir()
+        .expect("create temp dir");
+    let cfg = StoreConfig::new("bench", RotationPolicy::Circular { max_count })
+        .with_key_encoding(encoding);
+    let store = LmdbTimeseriesStore::open(dir.path(), cfg, "bench-store").expect("open store");
 
     let rows = (0..n).map(|ts| (ts, payload(ts))).collect::<Vec<_>>();
     let refs = rows
@@ -65,19 +52,28 @@ fn main() {
     let d_single = t_single.elapsed();
 
     let loaded = store.load_from("BTCUSDT", 0).expect("load after single");
+    let batch_refs_per_sec = if d_batch_refs.is_zero() {
+        0.0
+    } else {
+        n as f64 / d_batch_refs.as_secs_f64()
+    };
+    let single_per_sec = if d_single.is_zero() {
+        0.0
+    } else {
+        n as f64 / d_single.as_secs_f64()
+    };
 
     println!(
-        "encoding={} n={} batch_refs_ms={} single_ms={} batch_refs_per_sec={:.0} single_per_sec={:.0} loaded={}",
-        if cfg!(feature = "binary-keys") {
-            "binary"
-        } else {
-            "string"
-        },
-        n,
+        "encoding={encoding:?} n={n} batch_refs_ms={} single_ms={} batch_refs_per_sec={batch_refs_per_sec:.0} single_per_sec={single_per_sec:.0} loaded={}",
         d_batch_refs.as_millis(),
         d_single.as_millis(),
-        n as f64 / d_batch_refs.as_secs_f64(),
-        n as f64 / d_single.as_secs_f64(),
         loaded.len(),
     );
+}
+
+fn main() {
+    let n = parse_count();
+    for encoding in [KeyEncoding::AsciiPadded20, KeyEncoding::BinaryBe64] {
+        run_benchmark(encoding, n);
+    }
 }

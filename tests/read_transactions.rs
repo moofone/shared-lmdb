@@ -102,3 +102,73 @@ fn prefix_seek_stop_and_errors_are_explicit() {
         store.read_transaction(|_| Ok(())).unwrap();
     }
 }
+
+#[test]
+fn empty_prefix_and_start_key_work_on_empty_and_populated_read_txns() {
+    let (_dir, store) = store();
+
+    // Empty database: both walk_prefix_while and walk_prefix succeed with zero visits.
+    store
+        .read_transaction(|tx| {
+            tx.walk_prefix_while("rows", b"", b"", |_, _| {
+                panic!("empty DB must not yield rows in walk_prefix_while")
+            })?;
+            tx.walk_prefix("rows", b"", b"", |_, _| {
+                panic!("empty DB must not yield rows in walk_prefix")
+            })
+        })
+        .unwrap();
+
+    // Populated database: full-DB walk, start_key seek, early Break, and unknown DB error.
+    let expected = vec![
+        (b"a/0".to_vec(), b"v0".to_vec()),
+        (b"b/1".to_vec(), b"v1".to_vec()),
+        (b"c/2".to_vec(), b"v2".to_vec()),
+    ];
+    store
+        .write_transaction(|tx| {
+            for (k, v) in &expected {
+                tx.put("rows", k, v)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    store
+        .read_transaction(|tx| {
+            let mut all_while = Vec::new();
+            tx.walk_prefix_while("rows", b"", b"", |k, v| {
+                all_while.push((k.to_vec(), v.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })?;
+            assert_eq!(all_while, expected);
+
+            let mut seeked = Vec::new();
+            tx.walk_prefix_while("rows", b"", b"b/1", |k, v| {
+                seeked.push((k.to_vec(), v.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })?;
+            assert_eq!(seeked, expected[1..].to_vec());
+
+            let mut stopped = Vec::new();
+            tx.walk_prefix_while("rows", b"", b"", |k, _| {
+                stopped.push(k.to_vec());
+                Ok(ControlFlow::Break(()))
+            })?;
+            assert_eq!(stopped, vec![b"a/0".to_vec()]);
+
+            let mut all_walk = Vec::new();
+            tx.walk_prefix("rows", b"", b"", |k, v| {
+                all_walk.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(all_walk, expected);
+
+            assert!(matches!(
+                tx.walk_prefix("unknown", b"", b"", |_, _| Ok(())),
+                Err(LmdbError::InvalidKey(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+}

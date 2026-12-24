@@ -6,7 +6,8 @@ use std::sync::Mutex;
 use shared_lmdb::migrations::{
     AuthError, Codec, CodecAad, CodecError, ManifestAuthTag, ManifestAuthenticator, Migration,
     MigrationError, MigrationInput, MigrationOutSink, MigrationOutputRecord, MigrationRegistry,
-    MigrationRunner, ProgressEvent, ProgressSink, RunnerPolicies, verify_migration_artifacts,
+    MigrationRunner, ProgressEvent, ProgressSink, RunnerPolicies, compute_lossy_consent_hash,
+    verify_migration_artifacts,
 };
 use shared_lmdb::{LmdbTimeseriesStore, RotationPolicy, StoreConfig};
 
@@ -32,6 +33,8 @@ fn run_policy() -> RunnerPolicies {
         allow_lossy: false,
         require_admin_signature_for_lossy: true,
         validate_with_dry_run_first: false,
+        lossy_consent_tag: None,
+        target_key_encoding: None,
     }
 }
 
@@ -327,7 +330,78 @@ fn lossy_migration_with_required_manifest_auth_drops_records_only_with_lossy_pol
         .add::<V2ToV3>()
         .add::<LossyDrop>();
     let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
 
+    let err = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 4,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: RunnerPolicies {
+            allow_lossy: true,
+            require_admin_signature_for_lossy: true,
+            lossy_consent_tag: None,
+            ..run_policy()
+        },
+    }
+    .dry_run()
+    .expect_err("missing lossy consent tag must fail");
+    assert!(matches!(err, MigrationError::Auth { .. }));
+
+    let invalid_err = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 4,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: RunnerPolicies {
+            allow_lossy: true,
+            require_admin_signature_for_lossy: true,
+            lossy_consent_tag: Some(ManifestAuthTag(vec![0; 32])),
+            ..run_policy()
+        },
+    }
+    .dry_run()
+    .expect_err("invalid lossy consent tag must fail");
+    assert!(matches!(invalid_err, MigrationError::Auth { .. }));
+
+    // Preview without admin signature requirement to obtain the exact source fingerprint.
+    let preview = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 4,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: RunnerPolicies {
+            allow_lossy: true,
+            require_admin_signature_for_lossy: false,
+            ..run_policy()
+        },
+    }
+    .dry_run()
+    .expect("preview dry run");
+
+    let consent_hash = compute_lossy_consent_hash(1, 4, preview.manifest.source_fingerprint);
+    let consent_tag = auth.sign_manifest(consent_hash).expect("sign consent");
     let report = MigrationRunner {
         registry: &registry,
         source_env: store.env(),
@@ -338,16 +412,17 @@ fn lossy_migration_with_required_manifest_auth_drops_records_only_with_lossy_pol
         target_epoch: 4,
         codec_in: &codec,
         codec_out: &codec,
-        manifest_auth: &TestManifestAuth::default(),
+        manifest_auth: &auth,
         progress: None,
         policies: RunnerPolicies {
             allow_lossy: true,
             require_admin_signature_for_lossy: true,
+            lossy_consent_tag: Some(consent_tag),
             ..run_policy()
         },
     }
     .dry_run()
-    .expect("lossy dry run with manifest auth");
+    .expect("lossy dry run with signed consent tag");
     assert_eq!(report.records_in, 1);
     assert_eq!(report.records_out, 0);
 }
@@ -1021,4 +1096,539 @@ proptest! {
             prop_assert_eq!(raw, expected);
         }
     }
+}
+
+struct V2ToV3RewritePrefix;
+
+impl Migration for V2ToV3RewritePrefix {
+    const FROM: u32 = 2;
+    const TO: u32 = 3;
+
+    fn migrate(
+        input: MigrationInput<'_>,
+        out: &mut MigrationOutSink<'_>,
+    ) -> Result<(), MigrationError> {
+        let body = input
+            .plain
+            .strip_prefix(b"v2:")
+            .ok_or_else(|| MigrationError::Validation("missing v2 prefix".to_string()))?;
+        let mut rewritten = b"v3:".to_vec();
+        rewritten.extend_from_slice(body);
+        out.push_same_key(input, rewritten);
+        Ok(())
+    }
+
+    fn validate_batch(out: &[MigrationOutputRecord]) -> Result<(), MigrationError> {
+        if out.iter().all(|row| row.plain.starts_with(b"v3:")) {
+            Ok(())
+        } else {
+            Err(MigrationError::Validation(
+                "batch missing v3 prefix".to_string(),
+            ))
+        }
+    }
+}
+
+struct RenameLegacyAuth;
+
+impl Migration for RenameLegacyAuth {
+    const FROM: u32 = 1;
+    const TO: u32 = 2;
+
+    fn migrate(
+        input: MigrationInput<'_>,
+        out: &mut MigrationOutSink<'_>,
+    ) -> Result<(), MigrationError> {
+        let next_key = if input.series_key == "legacy_auth" {
+            "v2_auth"
+        } else {
+            input.series_key
+        };
+        out.push(next_key, input.timestamp, input.plain.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn hierarchical_series_keys_do_not_double_count_in_dry_run_commit_and_verify() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let codec = AadRecordingCodec::default();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+
+    {
+        let store = open_store(&live);
+        store
+            .replace_history("tenant-a", vec![(1_u64, b"parent".as_slice())])
+            .expect("seed parent");
+        store
+            .replace_history(
+                "tenant-a:device-42",
+                vec![
+                    (1_u64, b"child-1".as_slice()),
+                    (2_u64, b"child-2".as_slice()),
+                ],
+            )
+            .expect("seed child");
+
+        let dry = MigrationRunner {
+            registry: &registry,
+            source_env: store.env(),
+            shadow_dir: &shadow,
+            backup_dir: &backup,
+            series_keys: &["tenant-a", "tenant-a:device-42"],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            progress: None,
+            policies: run_policy(),
+        }
+        .dry_run()
+        .expect("hierarchical dry run");
+        assert_eq!(dry.records_in, 3);
+        assert_eq!(dry.records_out, 3);
+
+        let committed = MigrationRunner {
+            registry: &registry,
+            source_env: store.env(),
+            shadow_dir: &shadow,
+            backup_dir: &backup,
+            series_keys: &["tenant-a", "tenant-a:device-42"],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            progress: None,
+            policies: run_policy(),
+        }
+        .run()
+        .expect("hierarchical commit");
+        assert_eq!(committed.records_in, 3);
+        assert_eq!(committed.records_out, 3);
+    }
+
+    let live_store = open_store(&live);
+    let verified = verify_migration_artifacts(live_store.env(), &codec, &auth)
+        .expect("verify hierarchical migration");
+    assert_eq!(verified.records_out, 3);
+    assert_eq!(
+        live_store.load_from("tenant-a", 0).expect("parent"),
+        vec![(1_u64, b"v2:parent".to_vec())]
+    );
+    assert_eq!(
+        live_store
+            .load_from("tenant-a:device-42", 0)
+            .expect("child"),
+        vec![
+            (1_u64, b"v2:child-1".to_vec()),
+            (2_u64, b"v2:child-2".to_vec()),
+        ]
+    );
+}
+
+#[test]
+fn multi_step_chain_validates_intermediate_and_final_outputs_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let store = open_store(&live);
+    store
+        .replace_history(
+            "auth",
+            vec![(1_u64, b"alice".as_slice()), (2_u64, b"bob".as_slice())],
+        )
+        .expect("seed");
+
+    let registry = MigrationRegistry::new()
+        .add::<V1ToV2>()
+        .add::<V2ToV3RewritePrefix>();
+    let codec = AadRecordingCodec::default();
+    let report = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 3,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &TestManifestAuth::default(),
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect("multi-step rewrite chain");
+    assert_eq!(report.records_in, 2);
+    assert_eq!(report.records_out, 2);
+
+    let migrated = open_store(&shadow)
+        .load_from("auth", 0)
+        .expect("shadow rows");
+    assert_eq!(
+        migrated,
+        vec![(1_u64, b"v3:alice".to_vec()), (2_u64, b"v3:bob".to_vec()),]
+    );
+}
+
+#[test]
+fn key_renaming_migration_passes_commit_and_artifact_verification() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let registry = MigrationRegistry::new().add::<RenameLegacyAuth>();
+
+    {
+        let store = open_store(&live);
+        store
+            .replace_history(
+                "legacy_auth",
+                vec![(1_u64, b"alice".as_slice()), (2_u64, b"bob".as_slice())],
+            )
+            .expect("seed");
+        let report = MigrationRunner {
+            registry: &registry,
+            source_env: store.env(),
+            shadow_dir: &shadow,
+            backup_dir: &backup,
+            series_keys: &["legacy_auth"],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            progress: None,
+            policies: run_policy(),
+        }
+        .run()
+        .expect("rename commit");
+        assert_eq!(report.manifest.series_keys, vec!["legacy_auth"]);
+        assert_eq!(report.manifest.output_series_keys, vec!["v2_auth"]);
+    }
+
+    let live_store = open_store(&live);
+    let verified = verify_migration_artifacts(live_store.env(), &codec, &auth)
+        .expect("verify renamed migration");
+    assert_eq!(verified.records_out, 2);
+    assert_eq!(verified.manifest.output_series_keys, vec!["v2_auth"]);
+    assert!(
+        live_store
+            .load_from("legacy_auth", 0)
+            .expect("old key")
+            .is_empty()
+    );
+    assert_eq!(
+        live_store.load_from("v2_auth", 0).expect("new key"),
+        vec![(1_u64, b"alice".to_vec()), (2_u64, b"bob".to_vec())]
+    );
+}
+
+#[test]
+fn manifest_escaping_roundtrips_special_chars_and_preserves_history_across_migrations() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let special_key = "tenant,a=1 with spaces";
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    {
+        let store = open_store(&live);
+        store
+            .replace_history(special_key, vec![(1_u64, b"alice".as_slice())])
+            .expect("seed");
+        let reg12 = MigrationRegistry::new().add::<V1ToV2>();
+        MigrationRunner {
+            registry: &reg12,
+            source_env: store.env(),
+            shadow_dir: &shadow,
+            backup_dir: &backup,
+            series_keys: &[special_key],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            progress: None,
+            policies: run_policy(),
+        }
+        .run()
+        .expect("migration 1->2");
+    }
+
+    {
+        let store = open_store(&live);
+        let verified_12 = verify_migration_artifacts(store.env(), &codec, &auth)
+            .expect("verify 1->2 manifest escaping");
+        assert_eq!(verified_12.manifest.series_keys, vec![special_key]);
+        assert_eq!(verified_12.manifest.output_series_keys, vec![special_key]);
+
+        let reg23 = MigrationRegistry::new().add::<V2ToV3>();
+        MigrationRunner {
+            registry: &reg23,
+            source_env: store.env(),
+            shadow_dir: &shadow,
+            backup_dir: &backup,
+            series_keys: &[special_key],
+            source_epoch: 2,
+            target_epoch: 3,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            progress: None,
+            policies: run_policy(),
+        }
+        .run()
+        .expect("migration 2->3");
+    }
+
+    let history = std::fs::read_to_string(live.join(".migration.manifest.history"))
+        .expect("read manifest history");
+    assert!(history.contains("source_epoch=1"));
+    assert!(history.contains("target_epoch=2"));
+    assert!(history.contains("source_epoch=2"));
+    assert!(history.contains("target_epoch=3"));
+
+    let live_store = open_store(&live);
+    let verified_23 = verify_migration_artifacts(live_store.env(), &codec, &auth)
+        .expect("verify 2->3 manifest escaping");
+    assert_eq!(verified_23.manifest.source_epoch, 2);
+    assert_eq!(verified_23.manifest.target_epoch, 3);
+    assert_eq!(verified_23.manifest.series_keys, vec![special_key]);
+    assert_eq!(
+        live_store.load_from(special_key, 0).expect("final row"),
+        vec![(1_u64, b"v2:alice:v3".to_vec())]
+    );
+}
+
+#[test]
+fn overlapping_paths_and_concurrent_lock_contention_are_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let store = open_store(&live);
+    store
+        .replace_history("auth", vec![(1_u64, b"alice".as_slice())])
+        .expect("seed");
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    let err_backup = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &live,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect_err("backup_dir == source_dir must fail");
+    assert!(err_backup.to_string().contains("non-overlapping"));
+
+    let err_shadow = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &live,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect_err("shadow_dir == source_dir must fail");
+    assert!(err_shadow.to_string().contains("non-overlapping"));
+
+    // Hold the sibling migration lock exclusively from another file handle.
+    let lock_path = dir.path().join(".live.migration.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock file");
+    lock_file.try_lock().expect("acquire exclusive lock");
+
+    let err_locked = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect_err("contended lock must return Locked");
+    assert!(matches!(err_locked, MigrationError::Locked(_)));
+    drop(lock_file);
+}
+
+#[test]
+fn run_resumable_resumes_from_committed_checkpoint_without_reprocessing_batch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+
+    let store = open_store(&live);
+    store
+        .replace_history(
+            "auth",
+            vec![
+                (1_u64, b"ok-1".as_slice()),
+                (2_u64, b"ok-2".as_slice()),
+                (3_u64, b"fail-3".as_slice()),
+                (4_u64, b"ok-4".as_slice()),
+            ],
+        )
+        .expect("seed");
+
+    let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
+    let err = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &failing_codec,
+        codec_out: &failing_codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: RunnerPolicies {
+            batch_size: 2,
+            ..run_policy()
+        },
+    }
+    .run_resumable()
+    .expect_err("first resumable run fails on row 3 after committing batch 0");
+    assert!(err.to_string().contains("decode failed"));
+    assert!(shadow.join(".in_progress").exists());
+
+    let resuming_codec = AadRecordingCodec::default();
+    let report = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &shadow,
+        backup_dir: &backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &resuming_codec,
+        codec_out: &resuming_codec,
+        manifest_auth: &auth,
+        progress: None,
+        policies: RunnerPolicies {
+            batch_size: 2,
+            ..run_policy()
+        },
+    }
+    .run_resumable()
+    .expect("resume succeeds from batch 0 checkpoint");
+    assert_eq!(report.records_in, 4);
+    assert_eq!(report.records_out, 4);
+
+    // Source rows 1 and 2 (epoch 1) must NOT have been re-decoded or re-encoded
+    // on resume, while final shadow validation (epoch 2) verifies all 4 rows.
+    let source_decoded_ts = resuming_codec
+        .seen()
+        .into_iter()
+        .filter(|(_, _, _, epoch, op)| *epoch == 1 && *op == "decode")
+        .map(|(_, ts, _, _, _)| ts)
+        .collect::<Vec<_>>();
+    assert_eq!(source_decoded_ts, vec![3, 4]);
+    let encoded_ts = resuming_codec
+        .seen()
+        .into_iter()
+        .filter(|(_, _, _, _, op)| *op == "encode")
+        .map(|(_, ts, _, _, _)| ts)
+        .collect::<Vec<_>>();
+    assert_eq!(encoded_ts, vec![3, 4]);
+
+    drop(store);
+    let live_store = open_store(&live);
+    assert_eq!(
+        live_store.load_from("auth", 0).expect("live rows"),
+        vec![
+            (1_u64, b"v2:ok-1".to_vec()),
+            (2_u64, b"v2:ok-2".to_vec()),
+            (3_u64, b"v2:fail-3".to_vec()),
+            (4_u64, b"v2:ok-4".to_vec()),
+        ]
+    );
+    verify_migration_artifacts(live_store.env(), &resuming_codec, &auth)
+        .expect("verify resumed artifacts");
+}
+
+#[test]
+fn run_closing_store_closes_live_handle_before_promoting_shadow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let live = dir.path().join("live");
+    let shadow = dir.path().join("live.shadow");
+    let backup = dir.path().join("live.preupgrade");
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let store = open_store(&live);
+    store
+        .replace_history("auth", vec![(1_u64, b"alice".as_slice())])
+        .expect("seed");
+
+    let report = MigrationRunner::run_closing_store(
+        &registry,
+        store,
+        &shadow,
+        &backup,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &codec,
+        &auth,
+        None,
+        run_policy(),
+    )
+    .expect("run closing store");
+    assert_eq!(report.records_in, 1);
+    assert_eq!(report.records_out, 1);
+
+    let live_store = open_store(&live);
+    assert_eq!(
+        live_store.load_from("auth", 0).expect("live rows"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+    verify_migration_artifacts(live_store.env(), &codec, &auth).expect("verify artifacts");
 }

@@ -1,111 +1,63 @@
 # Postgres Sync
 
-Optional feature: `postgres-sync`. Gated by `#[cfg(feature = "postgres-sync")]`.
+Optional feature: `postgres-sync` (enables `tokio-postgres 0.7` and `tokio 1` with `features = ["rt", "sync"]`). Gated by `#[cfg(feature = "postgres-sync")]`.
 
-## Dependencies
+PostgreSQL sync transfers logical `(series_key, timestamp_ms, payload)` rows, making it the recommended path for **cross-platform** backup/restore (e.g. between 16 KiB Apple Silicon macOS and 4 KiB Linux hosts where raw LMDB `data.mdb` files are incompatible).
 
-```toml
-[dependencies]
-tokio-postgres = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["rt"], optional = true }
-
-[features]
-postgres-sync = ["dep:tokio-postgres", "dep:tokio"]
-```
-
-## Error Variants
-
-Two additional `LmdbError` variants are enabled when the feature is active:
-
-```rust
-#[error("{context}: {source}")]
-Postgres { context: String, source: tokio_postgres::Error }
-
-#[error("{context}: {source}")]
-Join { context: String, source: tokio::task::JoinError }
-```
-
-## Public API
-
-### `PostgresTimeseriesConfig`
+## Configuration
 
 ```rust
 pub struct PostgresTimeseriesConfig {
     pub table_name: String,
-    pub chunk_size: usize, // default 5000
+    pub chunk_size: usize,            // row count cap per batch (default: 5_000)
+    pub max_chunk_bytes: usize,       // payload byte cap per batch (default: 16 MiB)
+    pub allow_empty_overwrite: bool,  // default: false
 }
 ```
 
-Construct via `PostgresTimeseriesConfig::new(table_name)` which sets `chunk_size` to 5000.
+- `series_key` is validated and preserved **verbatim** — it is **NOT** trimmed and **NOT** uppercased. Callers must pass the exact key string stored in LMDB and PostgreSQL. (Empty keys are rejected with `LmdbError::Validation`.)
+- `table_name` is validated by `quote_table_identifier` (ASCII alphanumeric + `_` segments separated by `.`, double-quoted).
+- `max_chunk_bytes` defaults to **16 MiB** to bound memory and parameter buffer sizes during chunked writes and streaming restores.
+- `allow_empty_overwrite` defaults to **`false`** so an unexpectedly empty PostgreSQL query cannot silently wipe existing local LMDB history unless explicitly opted in.
+
+## Public API
 
 ### `ensure_timeseries_schema(client, config)`
 
-Creates the target table if it does not exist:
-
 ```sql
 CREATE TABLE IF NOT EXISTS <table> (
-    series_key  TEXT    NOT NULL,
+    series_key   TEXT   NOT NULL,
     timestamp_ms BIGINT NOT NULL,
-    payload     BYTEA   NOT NULL,
+    payload      BYTEA  NOT NULL,
     PRIMARY KEY (series_key, timestamp_ms)
 )
 ```
 
-### `sync_series_to_postgres(store, client, series_key, config) -> Result<usize>`
+### `sync_series_to_postgres(store, client, series_key, config) -> Result<usize, LmdbError>`
 
-Full replace of a series_key's data in Postgres from LMDB:
+Replaces a single `series_key` in PostgreSQL from LMDB inside one transaction:
 
-1. Normalize the series_key (`normalize_series_key`).
-2. Load all rows from LMDB via `load_series_rows_nonblocking` (spawns a `spawn_blocking` task to call `store.load_from(series_key, 0)`).
-3. Begin a Postgres transaction.
+1. Validate `series_key` verbatim (no trim, no uppercase).
+2. Begin a PostgreSQL transaction and acquire `pg_advisory_xact_lock` scoped to `(table, series_key)` so concurrent syncs for the same series serialize cleanly.
+3. Read rows from LMDB inside `tokio::task::spawn_blocking`.
 4. `DELETE FROM <table> WHERE series_key = $1`.
-5. If rows are empty, commit and return `Ok(0)`.
-6. Insert rows in chunks of `config.chunk_size` using `unnest()` arrays:
+5. Insert rows in chunks bounded by both `chunk_size` and `max_chunk_bytes` using `unnest($2::bigint[], $3::bytea[])`, rejecting timestamps that overflow `i64`.
+6. Commit and return total rows inserted.
 
-```sql
-INSERT INTO <table> (series_key, timestamp_ms, payload)
-SELECT $1, item.timestamp_ms, item.payload
-FROM unnest($2::bigint[], $3::bytea[]) AS item(timestamp_ms, payload)
-```
+### `restore_series_from_postgres(store, client, series_key, config) -> Result<usize, LmdbError>`
 
-7. Commit. Returns the total row count inserted.
+Loads rows for `series_key` ordered by `timestamp_ms ASC` from PostgreSQL and replaces local LMDB history via `spawn_blocking`:
 
-### `restore_series_from_postgres(store, client, series_key, config) -> Result<usize>`
+- Rejects negative `timestamp_ms` values with `LmdbError::Validation`.
+- Refuses to wipe an existing non-empty local series when PostgreSQL returns 0 rows unless `allow_empty_overwrite == true`.
 
-Loads a series_key's data from Postgres and replaces the LMDB contents:
+### `restore_series_from_postgres_streaming(store, client, series_key, config) -> Result<usize, LmdbError>`
 
-1. Normalize the series_key.
-2. Query Postgres:
+Streaming variant for large series that bounds in-memory buffering by `max_chunk_bytes` (default 16 MiB) / `chunk_size` instead of materializing the entire series in a single `Vec` before writing to LMDB. Respects the same verbatim `series_key` validation and `allow_empty_overwrite` guard.
 
-```sql
-SELECT timestamp_ms, payload FROM <table> WHERE series_key = $1 ORDER BY timestamp_ms ASC
-```
+## Error Variants
 
-3. Decode each row: cast `timestamp_ms` from `i64` to `u64` (reject negatives), extract `payload` as `Vec<u8>`.
-4. Call `replace_series_rows_nonblocking` which spawns a `spawn_blocking` task calling `store.replace_history`.
-5. Returns the row count restored.
+Enabling `postgres-sync` adds two variants to `LmdbError`:
 
-## Internal Helpers
-
-### `normalize_series_key(series_key: &str) -> Result<String>`
-
-Trims whitespace, converts to ASCII uppercase. Returns `LmdbError::Validation` if the result is empty.
-
-### `quote_table_identifier(raw: &str) -> Result<String>`
-
-Validates that each dot-separated part of the identifier contains only ASCII alphanumeric characters and underscores. Wraps each part in double quotes. Rejects empty parts, empty input, and any characters outside the allowed set.
-
-Examples:
-
-| Input | Output |
-|---|---|
-| `lmdb_timeseries` | `"lmdb_timeseries"` |
-| `public.lmdb_timeseries` | `"public"."lmdb_timeseries"` |
-
-### `load_series_rows_nonblocking(store, series_key) -> Result<Vec<(u64, Vec<u8>)>>`
-
-Bridges synchronous LMDB reads into the tokio runtime via `task::spawn_blocking`. Clones the store handle (cheap -- `LmdbTimeseriesStore` is `Clone` via `heed::Env` Arc semantics).
-
-### `replace_series_rows_nonblocking(store, series_key, rows) -> Result<()>`
-
-Same pattern: converts `Vec<(u64, Vec<u8>)>` into `Vec<(u64, &[u8])>` references, then calls `store.replace_history` inside `spawn_blocking`.
+- `LmdbError::Postgres { context, source: tokio_postgres::Error }`
+- `LmdbError::Join { context, source: tokio::task::JoinError }`
