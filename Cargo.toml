@@ -12,7 +12,7 @@ publish = false
 
 [features]
 default = []
-postgres-sync = ["dep:tokio-postgres", "dep:tokio"]
+postgres-sync = ["dep:tokio-postgres", "dep:tokio", "dep:futures-core"]
 migrations = []
 migrations-test = ["migrations"]
 
@@ -27,6 +27,7 @@ blake3 = { version = "1" }
 # tests/manifest_dependency_layout.rs.
 tokio-postgres = { version = "0.7", optional = true }
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
+futures-core = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"

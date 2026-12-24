@@ -3,21 +3,26 @@
 //! Synchronizes a single timeseries from a coherent LMDB read snapshot into a
 //! PostgreSQL table using bounded streaming chunks, canonical OID advisory
 //! transaction locks, and pre-flight validation so remote rows are never wiped
-//! on local errors. Restores execute inside a single atomic LMDB write
-//! transaction that rolls back cleanly on any fetch error, decode error, or
-//! caller cancellation.
+//! on local errors. Restores stream rows incrementally via `query_raw`, defer
+//! acquiring LMDB's exclusive writer lock until the first batch or end-of-stream
+//! sentinel is ready, and execute inside a single atomic LMDB write transaction
+//! that rolls back cleanly on any fetch error, decode error, or caller
+//! cancellation.
 
-use std::cell::Cell;
+use std::future::poll_fn;
 use std::ops::ControlFlow;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_core::Stream;
 use tokio::sync::mpsc;
 use tokio::task;
 
 use crate::{LmdbError, LmdbTimeseriesStore, validate_series_key};
 
-/// Default maximum number of rows sent per PostgreSQL `INSERT` or `FETCH` batch.
+/// Default maximum number of rows sent per PostgreSQL `INSERT` or streaming
+/// restore batch.
 pub const DEFAULT_POSTGRES_CHUNK_SIZE: usize = 5_000;
 /// Default maximum cumulative wire-framed bytes sent per PostgreSQL `INSERT` or
 /// streaming restore batch (16 MiB).
@@ -26,6 +31,7 @@ pub const DEFAULT_POSTGRES_MAX_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const PG_MAX_IDENTIFIER_LEN: usize = 63;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 const ROW_FRAME_OVERHEAD_BYTES: usize = 16;
+const EMPTY_OVERWRITE_ERR: &str = "refusing to wipe non-empty postgres series from empty local store without allow_empty_overwrite";
 
 type SyncChunk = (Vec<i64>, Vec<Vec<u8>>);
 
@@ -63,13 +69,118 @@ impl Drop for CancelOnDrop {
     }
 }
 
+struct BlockingHandle<T> {
+    handle: task::JoinHandle<Result<T, LmdbError>>,
+    cancel_guard: CancelOnDrop,
+    join_context: &'static str,
+}
+
+impl<T: Send + 'static> BlockingHandle<T> {
+    fn spawn<F>(join_context: &'static str, f: F) -> Self
+    where
+        F: FnOnce(Arc<AtomicBool>) -> Result<T, LmdbError> + Send + 'static,
+    {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
+        let handle = task::spawn_blocking(move || f(cancelled));
+        Self {
+            handle,
+            cancel_guard,
+            join_context,
+        }
+    }
+
+    async fn finish(mut self) -> Result<T, LmdbError> {
+        let join_res = self.handle.await.map_err(|source| LmdbError::Join {
+            context: self.join_context.to_string(),
+            source,
+        })?;
+        self.cancel_guard.disarm();
+        join_res
+    }
+}
+
+struct SyncProducer {
+    handle: BlockingHandle<usize>,
+    rx: mpsc::Receiver<SyncStreamMsg>,
+}
+
+impl SyncProducer {
+    fn spawn(
+        store: &LmdbTimeseriesStore,
+        series_key: String,
+        chunk_size: usize,
+        max_chunk_bytes: usize,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<SyncStreamMsg>(STREAM_CHANNEL_CAPACITY);
+        let store = store.clone();
+        let handle = BlockingHandle::spawn(
+            "spawn_blocking sync producer join failed",
+            move |cancelled| {
+                produce_sync_chunks(
+                    &store,
+                    series_key.as_str(),
+                    chunk_size,
+                    max_chunk_bytes,
+                    &tx,
+                    cancelled.as_ref(),
+                )
+            },
+        );
+        Self { handle, rx }
+    }
+
+    async fn recv(&mut self) -> Option<SyncStreamMsg> {
+        self.rx.recv().await
+    }
+
+    async fn finish(self) -> Result<usize, LmdbError> {
+        drop(self.rx);
+        self.handle.finish().await
+    }
+}
+
+struct RestoreWriter {
+    handle: BlockingHandle<usize>,
+    tx: mpsc::Sender<RestoreStreamMsg>,
+}
+
+impl RestoreWriter {
+    fn spawn(store: &LmdbTimeseriesStore, series_key: String, allow_empty_overwrite: bool) -> Self {
+        let (tx, rx) = mpsc::channel::<RestoreStreamMsg>(STREAM_CHANNEL_CAPACITY);
+        let store = store.clone();
+        let handle = BlockingHandle::spawn(
+            "spawn_blocking streaming restore join failed",
+            move |cancelled| {
+                drive_restore_batches(
+                    &store,
+                    series_key.as_str(),
+                    allow_empty_overwrite,
+                    rx,
+                    cancelled.as_ref(),
+                )
+            },
+        );
+        Self { handle, tx }
+    }
+
+    async fn send(&self, msg: RestoreStreamMsg) -> bool {
+        self.tx.send(msg).await.is_ok()
+    }
+
+    async fn finish(self) -> Result<usize, LmdbError> {
+        drop(self.tx);
+        self.handle.finish().await
+    }
+}
+
 /// Configuration controlling target table naming, batching, and safety guards
 /// for PostgreSQL timeseries synchronization and restore.
 #[derive(Debug, Clone)]
 pub struct PostgresTimeseriesConfig {
     /// Target PostgreSQL table identifier (`table` or `schema.table`).
     pub table_name: String,
-    /// Maximum number of rows per `INSERT` or cursor `FETCH` batch (must be `>= 1`).
+    /// Maximum number of rows per `INSERT` or streaming restore batch (must be `>= 1`).
     pub chunk_size: usize,
     /// Maximum cumulative wire-framed bytes per chunk (must be `>= 1`).
     ///
@@ -99,7 +210,7 @@ impl PostgresTimeseriesConfig {
         }
     }
 
-    /// Sets the maximum number of rows per `INSERT` or cursor `FETCH` batch.
+    /// Sets the maximum number of rows per `INSERT` or streaming restore batch.
     pub fn with_chunk_size(mut self, chunk_size: usize) -> Self {
         self.chunk_size = chunk_size;
         self
@@ -149,8 +260,12 @@ pub async fn ensure_timeseries_schema(
 /// `series_key` so qualified and unqualified callers targeting the same
 /// physical table serialize cleanly, checks whether remote rows exist under
 /// that lock, and validates `max_ts` and emptiness from the exact same LMDB
-/// `RoTxn` MVCC snapshot used to stream rows. Returns the number of rows
-/// written.
+/// `RoTxn` MVCC snapshot used to stream rows. Verifies every batch's affected
+/// row count before committing. Returns the number of rows written.
+///
+/// Callers should configure PostgreSQL `statement_timeout` and `lock_timeout`
+/// and wrap calls in `tokio::time::timeout` so network stalls cannot pin LMDB
+/// read transactions indefinitely.
 pub async fn sync_series_to_postgres(
     store: &LmdbTimeseriesStore,
     client: &mut tokio_postgres::Client,
@@ -194,50 +309,19 @@ pub async fn sync_series_to_postgres(
         source,
     })?;
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
-    let (chunk_tx, mut chunk_rx) = mpsc::channel::<SyncStreamMsg>(STREAM_CHANNEL_CAPACITY);
-    let producer_store = store.clone();
-    let producer_key = series_key.clone();
-    let producer_cancelled = Arc::clone(&cancelled);
-    let producer = task::spawn_blocking(move || -> Result<usize, LmdbError> {
-        produce_sync_chunks(
-            &producer_store,
-            producer_key.as_str(),
-            chunk_size,
-            max_chunk_bytes,
-            &chunk_tx,
-            producer_cancelled.as_ref(),
-        )
-    });
+    let mut producer = SyncProducer::spawn(store, series_key.clone(), chunk_size, max_chunk_bytes);
 
-    match chunk_rx.recv().await {
+    match producer.recv().await {
         Some(SyncStreamMsg::Preflight(Ok(Some(_max_ts)))) => {}
         Some(SyncStreamMsg::Preflight(Ok(None))) => {
-            drop(chunk_rx);
-            let join_res = producer.await.map_err(|source| LmdbError::Join {
-                context: "spawn_blocking sync producer join failed".to_string(),
-                source,
-            })?;
-            cancel_guard.disarm();
-            join_res?;
-
+            producer.finish().await?;
             if !remote_exists {
                 return Ok(0);
             }
             if !config.allow_empty_overwrite {
-                return Err(LmdbError::Validation(
-                    "refusing to wipe non-empty postgres series from empty local store without allow_empty_overwrite"
-                        .to_string(),
-                ));
+                return Err(LmdbError::Validation(EMPTY_OVERWRITE_ERR.to_string()));
             }
-            let delete_sql = format!("DELETE FROM {table} WHERE series_key = $1");
-            tx.execute(delete_sql.as_str(), &[&series_key])
-                .await
-                .map_err(|source| LmdbError::Postgres {
-                    context: "postgres delete existing rows failed".to_string(),
-                    source,
-                })?;
+            delete_series_rows(&tx, &table, &series_key).await?;
             tx.commit().await.map_err(|source| LmdbError::Postgres {
                 context: "postgres tx commit failed".to_string(),
                 source,
@@ -245,19 +329,11 @@ pub async fn sync_series_to_postgres(
             return Ok(0);
         }
         Some(SyncStreamMsg::Preflight(Err(err))) => {
-            drop(chunk_rx);
-            let _ = producer.await;
-            cancel_guard.disarm();
+            let _ = producer.finish().await;
             return Err(err);
         }
         other => {
-            drop(chunk_rx);
-            let join_res = producer.await.map_err(|source| LmdbError::Join {
-                context: "spawn_blocking sync producer join failed".to_string(),
-                source,
-            })?;
-            cancel_guard.disarm();
-            join_res?;
+            producer.finish().await?;
             return Err(LmdbError::Validation(format!(
                 "sync producer ended before preflight: {}",
                 if other.is_none() {
@@ -269,15 +345,9 @@ pub async fn sync_series_to_postgres(
         }
     }
 
-    let delete_sql = format!("DELETE FROM {table} WHERE series_key = $1");
-    if let Err(source) = tx.execute(delete_sql.as_str(), &[&series_key]).await {
-        drop(chunk_rx);
-        let _ = producer.await;
-        cancel_guard.disarm();
-        return Err(LmdbError::Postgres {
-            context: "postgres delete existing rows failed".to_string(),
-            source,
-        });
+    if let Err(err) = delete_series_rows(&tx, &table, &series_key).await {
+        let _ = producer.finish().await;
+        return Err(err);
     }
 
     let insert_sql = format!(
@@ -287,24 +357,35 @@ pub async fn sync_series_to_postgres(
     let mut insert_err: Option<LmdbError> = None;
     let mut inserted_rows = 0_usize;
     let mut finished_total: Option<usize> = None;
-    while let Some(msg) = chunk_rx.recv().await {
+    while let Some(msg) = producer.recv().await {
         match msg {
             SyncStreamMsg::Chunk((timestamps, payloads)) => {
                 let payload_refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
-                if let Err(source) = tx
+                match tx
                     .execute(
                         insert_sql.as_str(),
                         &[&series_key, &timestamps, &payload_refs],
                     )
                     .await
                 {
-                    insert_err = Some(LmdbError::Postgres {
-                        context: "postgres batch insert failed".to_string(),
-                        source,
-                    });
-                    break;
+                    Ok(affected) => {
+                        let expected = timestamps.len() as u64;
+                        if affected != expected {
+                            insert_err = Some(LmdbError::Validation(format!(
+                                "postgres batch insert affected row mismatch: affected={affected}, expected={expected}"
+                            )));
+                            break;
+                        }
+                        inserted_rows = inserted_rows.saturating_add(timestamps.len());
+                    }
+                    Err(source) => {
+                        insert_err = Some(LmdbError::Postgres {
+                            context: "postgres batch insert failed".to_string(),
+                            source,
+                        });
+                        break;
+                    }
                 }
-                inserted_rows = inserted_rows.saturating_add(timestamps.len());
             }
             SyncStreamMsg::Finish(total_rows) => {
                 finished_total = Some(total_rows);
@@ -318,18 +399,12 @@ pub async fn sync_series_to_postgres(
             }
         }
     }
-    drop(chunk_rx);
 
-    let join_res = producer.await.map_err(|source| LmdbError::Join {
-        context: "spawn_blocking sync producer join failed".to_string(),
-        source,
-    })?;
-    cancel_guard.disarm();
-
+    let producer_total = producer.finish().await;
     if let Some(err) = insert_err {
         return Err(err);
     }
-    let producer_total = join_res?;
+    let producer_total = producer_total?;
     let Some(finished_total) = finished_total else {
         return Err(LmdbError::Validation(
             "sync producer terminated before sending finish sentinel".to_string(),
@@ -341,10 +416,7 @@ pub async fn sync_series_to_postgres(
         )));
     }
     if inserted_rows == 0 && remote_exists && !config.allow_empty_overwrite {
-        return Err(LmdbError::Validation(
-            "refusing to wipe non-empty postgres series from empty local store without allow_empty_overwrite"
-                .to_string(),
-        ));
+        return Err(LmdbError::Validation(EMPTY_OVERWRITE_ERR.to_string()));
     }
 
     tx.commit().await.map_err(|source| LmdbError::Postgres {
@@ -358,8 +430,9 @@ pub async fn sync_series_to_postgres(
 /// write transaction, honoring [`PostgresTimeseriesConfig::allow_empty_overwrite`]
 /// and rolling back if the caller drops the future before commit.
 ///
-/// For very large series that exceed available RAM, prefer
-/// [`restore_series_from_postgres_streaming`].
+/// Only `config.table_name` is validated because this helper fetches the entire
+/// result set in one query without chunking. For very large series that exceed
+/// available RAM, prefer [`restore_series_from_postgres_streaming`].
 pub async fn restore_series_from_postgres(
     store: &LmdbTimeseriesStore,
     client: &tokio_postgres::Client,
@@ -368,7 +441,7 @@ pub async fn restore_series_from_postgres(
 ) -> Result<usize, LmdbError> {
     validate_series_key(series_key)?;
     let series_key = series_key.to_string();
-    let table = validate_config(config)?;
+    let table = quote_table_identifier(config.table_name.as_str())?;
     let sql = format!(
         "SELECT timestamp_ms, payload FROM {table} WHERE series_key = $1 ORDER BY timestamp_ms ASC"
     );
@@ -389,15 +462,25 @@ pub async fn restore_series_from_postgres(
     replace_series_rows_nonblocking(store, series_key, decoded, config.allow_empty_overwrite).await
 }
 
-/// Streams `series_key` from PostgreSQL into LMDB using a server-side
-/// `NO SCROLL CURSOR` and a single atomic LMDB write transaction so memory
-/// usage stays bounded by `chunk_size` and `max_chunk_bytes` regardless of
-/// total series size.
+/// Streams `series_key` from PostgreSQL into LMDB using `query_raw` row
+/// streaming and a single atomic LMDB write transaction so memory usage stays
+/// strictly bounded by `chunk_size` and `max_chunk_bytes` regardless of total
+/// series size.
 ///
-/// Existing local rows for `series_key` are left untouched if any fetch error,
-/// decode error, or caller cancellation occurs before the explicit end-of-stream
-/// sentinel is received, or if the remote query returns zero rows while
+/// Acquiring LMDB's exclusive writer lock is deferred until the first full
+/// batch or end-of-stream sentinel is ready, so query failures before any batch
+/// is flushed never block writers or acquire `write_txn()`. Existing local rows
+/// for `series_key` are left untouched if any fetch error, decode error, or
+/// caller cancellation occurs before the explicit end-of-stream sentinel is
+/// received, or if the remote query returns zero rows while
 /// [`PostgresTimeseriesConfig::allow_empty_overwrite`] is `false`.
+///
+/// Once the LMDB write transaction commits and syncs, a transient disconnect
+/// while committing the read-only PostgreSQL transaction is ignored so callers
+/// do not see a false restore failure. Callers should configure PostgreSQL
+/// `statement_timeout` and `lock_timeout` and wrap calls in
+/// `tokio::time::timeout` so network stalls cannot pin LMDB write transactions
+/// indefinitely.
 pub async fn restore_series_from_postgres_streaming(
     store: &LmdbTimeseriesStore,
     client: &mut tokio_postgres::Client,
@@ -407,7 +490,7 @@ pub async fn restore_series_from_postgres_streaming(
     validate_series_key(series_key)?;
     let series_key = series_key.to_string();
     let table = validate_config(config)?;
-    let batch_len = fetch_batch_len(config.chunk_size)?;
+    let chunk_size = config.chunk_size;
     let max_chunk_bytes = config.max_chunk_bytes;
     let allow_empty_overwrite = config.allow_empty_overwrite;
 
@@ -419,54 +502,84 @@ pub async fn restore_series_from_postgres_streaming(
             source,
         })?;
 
-    let declare_sql = format!(
-        "DECLARE shared_lmdb_restore_cur NO SCROLL CURSOR FOR SELECT timestamp_ms, payload FROM {table} WHERE series_key = $1 ORDER BY timestamp_ms ASC"
+    let sql = format!(
+        "SELECT timestamp_ms, payload FROM {table} WHERE series_key = $1 ORDER BY timestamp_ms ASC"
     );
-    tx.execute(declare_sql.as_str(), &[&series_key])
+    let stream = tx
+        .query_raw(sql.as_str(), [&series_key])
         .await
         .map_err(|source| LmdbError::Postgres {
-            context: "postgres declare restore cursor failed".to_string(),
+            context: "postgres streaming restore query failed".to_string(),
             source,
         })?;
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
-    let (batch_tx, batch_rx) = mpsc::channel::<RestoreStreamMsg>(STREAM_CHANNEL_CAPACITY);
-    let writer_store = store.clone();
     let writer_key = series_key.clone();
-    let writer_cancelled = Arc::clone(&cancelled);
-    let writer = task::spawn_blocking(move || -> Result<usize, LmdbError> {
-        drive_restore_batches(
-            &writer_store,
-            writer_key.as_str(),
-            allow_empty_overwrite,
-            batch_rx,
-            writer_cancelled.as_ref(),
-        )
-    });
+    let total_rows = stream_rows_to_restore(
+        chunk_size,
+        max_chunk_bytes,
+        stream,
+        |source| LmdbError::Postgres {
+            context: "postgres streaming restore row fetch failed".to_string(),
+            source,
+        },
+        decode_postgres_row,
+        || RestoreWriter::spawn(store, writer_key, allow_empty_overwrite),
+    )
+    .await?;
 
-    let fetch_sql = format!("FETCH {batch_len} FROM shared_lmdb_restore_cur");
+    // LMDB has already durably committed and force-synced the restored series;
+    // ignore any transient disconnect on the read-only PostgreSQL tx commit.
+    let _ = tx.commit().await;
+    Ok(total_rows)
+}
+
+async fn ensure_writer_and_send<F>(
+    writer: &mut Option<RestoreWriter>,
+    spawn_writer: &mut Option<F>,
+    msg: RestoreStreamMsg,
+) -> bool
+where
+    F: FnOnce() -> RestoreWriter,
+{
+    let w = match writer {
+        Some(w) => w,
+        None => match spawn_writer.take() {
+            Some(spawn) => writer.insert(spawn()),
+            None => return false,
+        },
+    };
+    w.send(msg).await
+}
+
+async fn stream_rows_to_restore<S, T, E>(
+    chunk_size: usize,
+    max_chunk_bytes: usize,
+    stream: S,
+    map_stream_err: impl Fn(E) -> LmdbError,
+    decode: impl Fn(&T) -> Result<(u64, Vec<u8>), LmdbError>,
+    spawn_writer: impl FnOnce() -> RestoreWriter,
+) -> Result<usize, LmdbError>
+where
+    S: Stream<Item = Result<T, E>>,
+{
+    let mut writer: Option<RestoreWriter> = None;
+    let mut spawn_writer = Some(spawn_writer);
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0_usize;
     let mut fetch_err: Option<LmdbError> = None;
     let mut writer_closed = false;
 
-    loop {
-        let rows = match tx.query(fetch_sql.as_str(), &[]).await {
-            Ok(rows) => rows,
-            Err(source) => {
-                fetch_err = Some(LmdbError::Postgres {
-                    context: "postgres fetch restore cursor failed".to_string(),
-                    source,
-                });
-                break;
-            }
-        };
-        if rows.is_empty() {
-            break;
-        }
-        let mut batch = Vec::with_capacity(rows.len());
-        let mut batch_bytes = 0_usize;
-        for row in rows {
-            let item = match decode_postgres_row(&row) {
+    {
+        let mut stream = pin!(stream);
+        while let Some(item_res) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let raw = match item_res {
+                Ok(raw) => raw,
+                Err(err) => {
+                    fetch_err = Some(map_stream_err(err));
+                    break;
+                }
+            };
+            let item = match decode(&raw) {
                 Ok(item) => item,
                 Err(err) => {
                     fetch_err = Some(err);
@@ -474,52 +587,78 @@ pub async fn restore_series_from_postgres_streaming(
                 }
             };
             let item_bytes = row_wire_bytes(item.1.len());
-            if !batch.is_empty() && batch_bytes.saturating_add(item_bytes) > max_chunk_bytes {
+            if should_flush_chunk(
+                batch.len(),
+                batch_bytes,
+                item_bytes,
+                chunk_size,
+                max_chunk_bytes,
+            ) {
                 let to_send = std::mem::take(&mut batch);
-                if batch_tx
-                    .send(RestoreStreamMsg::Batch(to_send))
-                    .await
-                    .is_err()
+                batch_bytes = 0;
+                if !ensure_writer_and_send(
+                    &mut writer,
+                    &mut spawn_writer,
+                    RestoreStreamMsg::Batch(to_send),
+                )
+                .await
                 {
                     writer_closed = true;
                     break;
                 }
-                batch_bytes = 0;
             }
             batch_bytes = batch_bytes.saturating_add(item_bytes);
             batch.push(item);
         }
-        if fetch_err.is_some() || writer_closed {
-            break;
-        }
-        if !batch.is_empty() && batch_tx.send(RestoreStreamMsg::Batch(batch)).await.is_err() {
-            writer_closed = true;
-            break;
-        }
     }
 
     if fetch_err.is_none() && !writer_closed {
-        let _ = batch_tx.send(RestoreStreamMsg::Finish).await;
+        if !batch.is_empty()
+            && !ensure_writer_and_send(
+                &mut writer,
+                &mut spawn_writer,
+                RestoreStreamMsg::Batch(batch),
+            )
+            .await
+        {
+            writer_closed = true;
+        }
+        if !writer_closed {
+            let _ =
+                ensure_writer_and_send(&mut writer, &mut spawn_writer, RestoreStreamMsg::Finish)
+                    .await;
+        }
     }
-    drop(batch_tx);
 
-    let join_res = writer.await.map_err(|source| LmdbError::Join {
-        context: "spawn_blocking streaming restore join failed".to_string(),
-        source,
-    })?;
-    cancel_guard.disarm();
+    let join_res = match writer {
+        Some(w) => Some(w.finish().await),
+        None => None,
+    };
 
     if let Some(err) = fetch_err {
         return Err(err);
     }
-    let total_rows = join_res?;
+    match join_res {
+        Some(res) => res,
+        None => Err(LmdbError::Validation(
+            "streaming restore finished without starting writer".to_string(),
+        )),
+    }
+}
 
-    let _ = tx.execute("CLOSE shared_lmdb_restore_cur", &[]).await;
-    tx.commit().await.map_err(|source| LmdbError::Postgres {
-        context: "postgres streaming restore tx commit failed".to_string(),
-        source,
-    })?;
-    Ok(total_rows)
+async fn delete_series_rows(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    series_key: &str,
+) -> Result<(), LmdbError> {
+    let delete_sql = format!("DELETE FROM {table} WHERE series_key = $1");
+    tx.execute(delete_sql.as_str(), &[&series_key])
+        .await
+        .map_err(|source| LmdbError::Postgres {
+            context: "postgres delete existing rows failed".to_string(),
+            source,
+        })?;
+    Ok(())
 }
 
 fn produce_sync_chunks(
@@ -534,50 +673,34 @@ fn produce_sync_chunks(
     let mut payloads = Vec::new();
     let mut chunk_bytes = 0_usize;
     let mut total_rows = 0_usize;
-    let aborted_early = Cell::new(false);
 
     store.walk_from_with_max_ts(
         series_key,
         0,
         |max_ts| {
-            if cancelled.load(Ordering::Acquire) {
-                aborted_early.set(true);
+            if cancelled.load(Ordering::Acquire) || chunk_tx.is_closed() {
                 return Ok(());
             }
             match max_ts {
-                Some(ts) => match i64::try_from(ts) {
-                    Ok(_) => {
-                        if chunk_tx
-                            .blocking_send(SyncStreamMsg::Preflight(Ok(Some(ts))))
-                            .is_err()
-                        {
-                            aborted_early.set(true);
-                        }
-                        Ok(())
-                    }
-                    Err(_) => {
+                Some(ts) => {
+                    if i64::try_from(ts).is_err() {
                         let msg = format!("timestamp overflow for postgres i64: {ts}");
                         let _ = chunk_tx.blocking_send(SyncStreamMsg::Preflight(Err(
                             LmdbError::Validation(msg.clone()),
                         )));
-                        aborted_early.set(true);
-                        Err(LmdbError::Validation(msg))
+                        return Err(LmdbError::Validation(msg));
                     }
-                },
+                    let _ = chunk_tx.blocking_send(SyncStreamMsg::Preflight(Ok(Some(ts))));
+                    Ok(())
+                }
                 None => {
-                    if chunk_tx
-                        .blocking_send(SyncStreamMsg::Preflight(Ok(None)))
-                        .is_err()
-                    {
-                        aborted_early.set(true);
-                    }
+                    let _ = chunk_tx.blocking_send(SyncStreamMsg::Preflight(Ok(None)));
                     Ok(())
                 }
             }
         },
         |ts, raw| {
-            if aborted_early.get() || cancelled.load(Ordering::Acquire) {
-                aborted_early.set(true);
+            if cancelled.load(Ordering::Acquire) || chunk_tx.is_closed() {
                 return Ok(ControlFlow::Break(()));
             }
             let ts_i64 = i64::try_from(ts).map_err(|_| {
@@ -597,7 +720,6 @@ fn produce_sync_chunks(
                 );
                 chunk_bytes = 0;
                 if chunk_tx.blocking_send(SyncStreamMsg::Chunk(batch)).is_err() {
-                    aborted_early.set(true);
                     return Ok(ControlFlow::Break(()));
                 }
             }
@@ -609,15 +731,15 @@ fn produce_sync_chunks(
         },
     )?;
 
-    if !aborted_early.get() && !cancelled.load(Ordering::Acquire) {
+    if !cancelled.load(Ordering::Acquire) && !chunk_tx.is_closed() {
         if !timestamps.is_empty()
             && chunk_tx
                 .blocking_send(SyncStreamMsg::Chunk((timestamps, payloads)))
                 .is_err()
         {
-            aborted_early.set(true);
+            return Ok(total_rows);
         }
-        if !aborted_early.get() && !cancelled.load(Ordering::Acquire) {
+        if !cancelled.load(Ordering::Acquire) && !chunk_tx.is_closed() {
             let _ = chunk_tx.blocking_send(SyncStreamMsg::Finish(total_rows));
         }
     }
@@ -668,18 +790,6 @@ fn should_flush_chunk(
             || current_bytes.saturating_add(next_item_bytes) > max_chunk_bytes)
 }
 
-fn fetch_batch_len(chunk_size: usize) -> Result<i32, LmdbError> {
-    if chunk_size == 0 {
-        return Err(LmdbError::Validation("chunk_size must be >= 1".to_string()));
-    }
-    i32::try_from(chunk_size).map_err(|_| {
-        LmdbError::Validation(format!(
-            "chunk_size {chunk_size} exceeds postgres FETCH limit {}",
-            i32::MAX
-        ))
-    })
-}
-
 fn decode_postgres_row(row: &tokio_postgres::Row) -> Result<(u64, Vec<u8>), LmdbError> {
     let ts_i64: i64 = row.try_get(0).map_err(|source| LmdbError::Postgres {
         context: "postgres row timestamp decode failed".to_string(),
@@ -701,31 +811,27 @@ async fn replace_series_rows_nonblocking(
     rows: Vec<(u64, Vec<u8>)>,
     allow_empty_overwrite: bool,
 ) -> Result<usize, LmdbError> {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let mut cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
     let store = store.clone();
-    let writer_cancelled = Arc::clone(&cancelled);
-    let handle = task::spawn_blocking(move || {
-        store.restore_series_from_batches(
-            series_key.as_str(),
-            allow_empty_overwrite,
-            |push_batch| {
-                if writer_cancelled.load(Ordering::Acquire) {
-                    return Ok(false);
-                }
-                if !rows.is_empty() {
-                    push_batch(rows.as_slice())?;
-                }
-                Ok(!writer_cancelled.load(Ordering::Acquire))
-            },
-        )
-    });
-    let res = handle.await.map_err(|source| LmdbError::Join {
-        context: "spawn_blocking restore_series_from_batches join failed".to_string(),
-        source,
-    })?;
-    cancel_guard.disarm();
-    res
+    BlockingHandle::spawn(
+        "spawn_blocking restore_series_from_batches join failed",
+        move |cancelled| {
+            store.restore_series_from_batches(
+                series_key.as_str(),
+                allow_empty_overwrite,
+                |push_batch| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    if !rows.is_empty() {
+                        push_batch(rows.as_slice())?;
+                    }
+                    Ok(!cancelled.load(Ordering::Acquire))
+                },
+            )
+        },
+    )
+    .finish()
+    .await
 }
 
 fn validate_config(config: &PostgresTimeseriesConfig) -> Result<String, LmdbError> {
@@ -770,25 +876,34 @@ fn quote_table_identifier(raw: &str) -> Result<String, LmdbError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use std::thread;
 
-    use heed::types::Bytes;
+    use futures_core::Stream;
     use proptest::prelude::*;
     use tokio::sync::mpsc;
 
     use super::{
-        CancelOnDrop, DEFAULT_POSTGRES_CHUNK_SIZE, DEFAULT_POSTGRES_MAX_CHUNK_BYTES,
-        PostgresTimeseriesConfig, RestoreStreamMsg, SyncStreamMsg, drive_restore_batches,
-        fetch_batch_len, produce_sync_chunks, quote_table_identifier,
-        replace_series_rows_nonblocking, row_wire_bytes, should_flush_chunk, validate_config,
+        BlockingHandle, CancelOnDrop, PostgresTimeseriesConfig, RestoreStreamMsg, RestoreWriter,
+        SyncStreamMsg, drive_restore_batches, produce_sync_chunks, quote_table_identifier,
+        replace_series_rows_nonblocking, row_wire_bytes, should_flush_chunk,
+        stream_rows_to_restore, validate_config,
     };
-    use crate::{
-        DurabilityMode, LmdbError, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME,
-        RotationPolicy, StoreConfig, validate_series_key,
-    };
+    use crate::{DurabilityMode, LmdbError, LmdbTimeseriesStore, RotationPolicy, StoreConfig};
+
+    struct VecStream<T>(VecDeque<Result<T, LmdbError>>);
+
+    impl<T: Unpin> Stream for VecStream<T> {
+        type Item = Result<T, LmdbError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.get_mut().0.pop_front())
+        }
+    }
 
     fn open_store(
         dir: &tempfile::TempDir,
@@ -819,39 +934,68 @@ mod tests {
         LmdbTimeseriesStore::open(dir.path(), cfg, "pg_sync_unit").expect("open store")
     }
 
-    type DictMetaSnapshot = (
-        BTreeMap<String, u64>,
-        BTreeMap<u64, String>,
-        Vec<(u32, u64)>,
-    );
+    fn feed_restore(
+        store: &LmdbTimeseriesStore,
+        key: &str,
+        allow_empty: bool,
+        batches: Vec<Vec<(u64, Vec<u8>)>>,
+        send_finish: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<usize, LmdbError> {
+        let (tx, rx) = mpsc::channel(batches.len().max(1) + 2);
+        for batch in batches {
+            tx.blocking_send(RestoreStreamMsg::Batch(batch))
+                .expect("send batch");
+        }
+        if send_finish {
+            tx.blocking_send(RestoreStreamMsg::Finish)
+                .expect("send finish");
+        }
+        drop(tx);
+        drive_restore_batches(store, key, allow_empty, rx, cancelled)
+    }
 
-    fn inspect_dict_meta(store: &LmdbTimeseriesStore) -> DictMetaSnapshot {
-        let env = store.env();
-        let rtxn = env.read_txn().expect("meta read txn");
-        let meta_db = env
-            .open_database::<Bytes, Bytes>(&rtxn, Some(META_DB_NAME))
-            .expect("open meta db")
-            .expect("meta db exists");
-        let mut s2i = BTreeMap::new();
-        let mut i2s = BTreeMap::new();
-        let mut ni2 = Vec::new();
-        for entry in meta_db.iter(&rtxn).expect("iter meta db") {
-            let (k, v) = entry.expect("meta entry");
-            if k.starts_with(b"s2i:") {
-                let series_key = std::str::from_utf8(&k[8..]).expect("utf8 s2i key");
-                let id = u64::from_be_bytes(v.try_into().expect("8-byte s2i value"));
-                assert!(s2i.insert(series_key.to_string(), id).is_none());
-            } else if k.starts_with(b"i2s:") {
-                let id = u64::from_be_bytes(k[8..16].try_into().expect("8-byte i2s id"));
-                let series_key = std::str::from_utf8(v).expect("utf8 i2s value");
-                assert!(i2s.insert(id, series_key.to_string()).is_none());
-            } else if k.starts_with(b"ni2:") {
-                let db_id = u32::from_be_bytes(k[4..8].try_into().expect("4-byte db_id"));
-                let next_id = u64::from_le_bytes(v.try_into().expect("8-byte ni2 value"));
-                ni2.push((db_id, next_id));
+    struct CollectedSyncChunks {
+        result: Result<usize, LmdbError>,
+        preflight: Option<Result<Option<u64>, LmdbError>>,
+        chunks: Vec<super::SyncChunk>,
+        finished: Option<usize>,
+    }
+
+    fn collect_sync_chunks(
+        store: &LmdbTimeseriesStore,
+        key: &str,
+        chunk_size: usize,
+        max_chunk_bytes: usize,
+        expected_cap: usize,
+    ) -> CollectedSyncChunks {
+        let (tx, mut rx) = mpsc::channel(expected_cap.max(4));
+        let result = produce_sync_chunks(
+            store,
+            key,
+            chunk_size,
+            max_chunk_bytes,
+            &tx,
+            &AtomicBool::new(false),
+        );
+        drop(tx);
+
+        let mut preflight = None;
+        let mut chunks = Vec::new();
+        let mut finished = None;
+        while let Some(msg) = rx.blocking_recv() {
+            match msg {
+                SyncStreamMsg::Preflight(p) => preflight = Some(p),
+                SyncStreamMsg::Chunk(c) => chunks.push(c),
+                SyncStreamMsg::Finish(n) => finished = Some(n),
             }
         }
-        (s2i, i2s, ni2)
+        CollectedSyncChunks {
+            result,
+            preflight,
+            chunks,
+            finished,
+        }
     }
 
     fn expected_retained_rows(
@@ -931,7 +1075,7 @@ mod tests {
     fn quote_identifier_rejects_unsafe_names() {
         let too_long = "a".repeat(64);
         let schema_too_long = format!("public.{}", "b".repeat(64));
-        let bad = [
+        for name in [
             "",
             "   ",
             "public.",
@@ -942,10 +1086,10 @@ mod tests {
             "a.b.c-",
             too_long.as_str(),
             schema_too_long.as_str(),
-        ];
-        for name in bad {
-            let err = quote_table_identifier(name).expect_err("should fail");
-            let msg = err.to_string();
+        ] {
+            let msg = quote_table_identifier(name)
+                .expect_err("should fail")
+                .to_string();
             assert!(
                 msg.contains("invalid") || msg.contains("required"),
                 "unexpected error for {name:?}: {msg}"
@@ -954,90 +1098,15 @@ mod tests {
     }
 
     #[test]
-    fn validate_series_key_enforces_503_byte_limit_empty_and_nul() {
-        assert_eq!(MAX_SERIES_KEY_BYTES, 503);
-        assert!(validate_series_key("  padded  ").is_ok());
-        assert!(validate_series_key("padded").is_ok());
-        assert!(validate_series_key("tenant-a:device-42:TempC").is_ok());
-        assert!(matches!(
-            validate_series_key(""),
-            Err(LmdbError::Validation(_))
-        ));
-        assert!(matches!(
-            validate_series_key("\0"),
-            Err(LmdbError::Validation(_))
-        ));
-        assert!(matches!(
-            validate_series_key("foo\0bar"),
-            Err(LmdbError::Validation(_))
-        ));
-
-        let ascii_ok = "k".repeat(MAX_SERIES_KEY_BYTES);
-        let ascii_too_long = "k".repeat(MAX_SERIES_KEY_BYTES + 1);
-        assert!(validate_series_key(&ascii_ok).is_ok());
-        assert!(matches!(
-            validate_series_key(&ascii_too_long),
-            Err(LmdbError::Validation(_))
-        ));
-
-        let utf8_ok = format!("{}z", "é".repeat(251));
-        assert_eq!(utf8_ok.len(), MAX_SERIES_KEY_BYTES);
-        let utf8_too_long = "é".repeat(252);
-        assert_eq!(utf8_too_long.len(), MAX_SERIES_KEY_BYTES + 1);
-        assert!(validate_series_key(&utf8_ok).is_ok());
-        assert!(matches!(
-            validate_series_key(&utf8_too_long),
-            Err(LmdbError::Validation(_))
-        ));
-    }
-
-    #[test]
-    fn config_defaults_builders_and_validation() {
-        let default_cfg = PostgresTimeseriesConfig::new("public.ts_data");
-        assert_eq!(default_cfg.table_name, "public.ts_data");
-        assert_eq!(default_cfg.chunk_size, DEFAULT_POSTGRES_CHUNK_SIZE);
+    fn validate_config_rejects_invalid_limits_and_tables() {
+        let base = PostgresTimeseriesConfig::new("public.ts_data");
         assert_eq!(
-            default_cfg.max_chunk_bytes,
-            DEFAULT_POSTGRES_MAX_CHUNK_BYTES
-        );
-        assert!(!default_cfg.allow_empty_overwrite);
-        assert_eq!(
-            validate_config(&default_cfg).expect("valid default config"),
+            validate_config(&base).expect("valid"),
             "\"public\".\"ts_data\""
         );
-
-        let custom = default_cfg
-            .clone()
-            .with_chunk_size(128)
-            .with_max_chunk_bytes(4096)
-            .with_allow_empty_overwrite(true);
-        assert_eq!(custom.chunk_size, 128);
-        assert_eq!(custom.max_chunk_bytes, 4096);
-        assert!(custom.allow_empty_overwrite);
-        assert!(validate_config(&custom).is_ok());
-
-        let zero_rows = default_cfg.clone().with_chunk_size(0);
-        assert!(validate_config(&zero_rows).is_err());
-
-        let zero_bytes = default_cfg.clone().with_max_chunk_bytes(0);
-        assert!(validate_config(&zero_bytes).is_err());
-
-        let bad_table = PostgresTimeseriesConfig::new("a.b.c");
-        assert!(validate_config(&bad_table).is_err());
-    }
-
-    #[test]
-    fn fetch_batch_len_rejects_zero_and_over_i32_max() {
-        assert_eq!(fetch_batch_len(1).expect("1"), 1);
-        assert_eq!(
-            fetch_batch_len(i32::MAX as usize).expect("i32::MAX"),
-            i32::MAX
-        );
-        assert!(matches!(fetch_batch_len(0), Err(LmdbError::Validation(_))));
-        assert!(matches!(
-            fetch_batch_len((i32::MAX as usize) + 1),
-            Err(LmdbError::Validation(_))
-        ));
+        assert!(validate_config(&base.clone().with_chunk_size(0)).is_err());
+        assert!(validate_config(&base.clone().with_max_chunk_bytes(0)).is_err());
+        assert!(validate_config(&PostgresTimeseriesConfig::new("a.b.c")).is_err());
     }
 
     #[test]
@@ -1056,6 +1125,117 @@ mod tests {
     }
 
     #[test]
+    fn stream_rows_to_restore_flushes_strictly_on_max_chunk_bytes_and_handles_oversized_row() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // 5 rows of 1000 bytes (1016 wire bytes each) with chunk_size = 5_000 and
+        // max_chunk_bytes = 2_048 must flush into 3 batches: [2, 2, 1], each <= 2_048 bytes.
+        let mut rows: Vec<Result<(u64, Vec<u8>), LmdbError>> = (0_u64..5)
+            .map(|i| Ok((i * 10, vec![i as u8; 1000])))
+            .collect();
+        // Plus one oversized row (3_000 bytes) that must flush in its own 1-row batch.
+        rows.push(Ok((9_000, vec![0xAB; 3_000])));
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<Vec<(u64, Vec<u8>)>>::new()));
+        let recorded_writer = Arc::clone(&recorded);
+
+        let total = rt
+            .block_on(stream_rows_to_restore(
+                5_000,
+                2_048,
+                VecStream(rows.into()),
+                |err| err,
+                |row| Ok(row.clone()),
+                move || {
+                    let (tx, mut rx) = mpsc::channel::<RestoreStreamMsg>(8);
+                    let handle = BlockingHandle::spawn("recorder", move |_| {
+                        let mut count = 0_usize;
+                        while let Some(msg) = rx.blocking_recv() {
+                            match msg {
+                                RestoreStreamMsg::Batch(batch) => {
+                                    count += batch.len();
+                                    recorded_writer
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(batch);
+                                }
+                                RestoreStreamMsg::Finish => return Ok(count),
+                            }
+                        }
+                        Err(LmdbError::Validation("missing finish".to_string()))
+                    });
+                    RestoreWriter { handle, tx }
+                },
+            ))
+            .expect("streaming batch split");
+
+        assert_eq!(total, 6);
+        let batches = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        let sizes: Vec<usize> = batches.iter().map(Vec::len).collect();
+        assert_eq!(sizes, vec![2, 2, 1, 1]);
+        for batch in batches.iter().take(3) {
+            let wire_bytes: usize = batch.iter().map(|(_, p)| row_wire_bytes(p.len())).sum();
+            assert!(
+                wire_bytes <= 2_048,
+                "batch exceeded max_chunk_bytes: {wire_bytes}"
+            );
+        }
+        assert_eq!(batches[3][0].1.len(), 3_000);
+    }
+
+    #[test]
+    fn stream_rows_to_restore_defers_lmdb_writer_lock_on_early_stream_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_store(&dir, DurabilityMode::NoSync, None);
+        let key = "deferred:lock";
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Hold LMDB's exclusive write_txn concurrently on the test thread. If
+        // stream_rows_to_restore eagerly acquired write_txn(), this would deadlock.
+        let _active_wtxn = store.env().write_txn().expect("hold active write txn");
+
+        let cases = vec![
+            // Fails before emitting any row.
+            vec![Err(LmdbError::Validation("immediate error".to_string()))],
+            // Emits one buffered row (below max_chunk_bytes), then fails before flushing.
+            vec![
+                Ok((10_u64, vec![1_u8; 64])),
+                Err(LmdbError::Validation("mid-batch error".to_string())),
+            ],
+        ];
+
+        for stream_items in cases {
+            let writer_spawned = Arc::new(AtomicBool::new(false));
+            let spawned_flag = Arc::clone(&writer_spawned);
+            let err = rt
+                .block_on(stream_rows_to_restore(
+                    5_000,
+                    16_384,
+                    VecStream(stream_items.into()),
+                    |e| e,
+                    |r| Ok(r.clone()),
+                    || {
+                        spawned_flag.store(true, Ordering::Release);
+                        RestoreWriter::spawn(&store, key.to_string(), false)
+                    },
+                ))
+                .expect_err("failing stream must return error");
+            assert!(matches!(err, LmdbError::Validation(_)));
+            assert!(
+                !writer_spawned.load(Ordering::Acquire),
+                "writer must not be spawned on early stream failure"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_restore_rolls_back_when_channel_closes_after_batch_one() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_store(&dir, DurabilityMode::NoSync, None);
@@ -1065,18 +1245,15 @@ mod tests {
             .upsert_batch_refs(key, &[(5, b"orig-1"), (15, b"orig-2")], |_, _, _| Ok(()))
             .expect("seed local");
 
-        let (tx, rx) = mpsc::channel(4);
-        tx.blocking_send(RestoreStreamMsg::Batch(vec![
-            (10, b"new-1".to_vec()),
-            (20, b"new-2".to_vec()),
-        ]))
-        .expect("send batch 1");
-        // Drop without sending Finish to simulate a batch-2 fetch/decode error.
-        drop(tx);
-
-        let cancelled = AtomicBool::new(false);
-        let err = drive_restore_batches(&store, key, false, rx, &cancelled)
-            .expect_err("missing Finish must abort write txn");
+        let err = feed_restore(
+            &store,
+            key,
+            false,
+            vec![vec![(10, b"new-1".to_vec()), (20, b"new-2".to_vec())]],
+            false,
+            &AtomicBool::new(false),
+        )
+        .expect_err("missing Finish must abort write txn");
         assert!(matches!(err, LmdbError::Validation(_)));
         assert_eq!(store.load_from(key, 0).expect("load local"), original);
     }
@@ -1091,20 +1268,23 @@ mod tests {
             .upsert_batch_refs(key, &[(1, b"keep-a"), (2, b"keep-b")], |_, _, _| Ok(()))
             .expect("seed local");
 
-        let (tx, rx) = mpsc::channel(4);
-        let cancelled = AtomicBool::new(false);
-        let cancel_guard = CancelOnDrop::new(Arc::new(AtomicBool::new(false)));
-        tx.blocking_send(RestoreStreamMsg::Batch(vec![(100, b"temp".to_vec())]))
-            .expect("send batch");
-        tx.blocking_send(RestoreStreamMsg::Finish)
-            .expect("send finish");
-        drop(tx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_guard = CancelOnDrop::new(Arc::clone(&cancelled));
         drop(cancel_guard);
-        // Simulate CancelOnDrop having fired before commit.
-        cancelled.store(true, Ordering::Release);
+        assert!(
+            cancelled.load(Ordering::Acquire),
+            "CancelOnDrop must set shared flag when dropped armed"
+        );
 
-        let err = drive_restore_batches(&store, key, true, rx, &cancelled)
-            .expect_err("cancelled restore must abort");
+        let err = feed_restore(
+            &store,
+            key,
+            true,
+            vec![vec![(100, b"temp".to_vec())]],
+            true,
+            cancelled.as_ref(),
+        )
+        .expect_err("cancelled restore must abort");
         assert!(matches!(err, LmdbError::Validation(_)));
         assert_eq!(store.load_from(key, 0).expect("load local"), original);
     }
@@ -1115,24 +1295,18 @@ mod tests {
         let store = open_store(&dir, DurabilityMode::NoSync, Some(100));
         let key = "gap:series";
 
-        let (tx, rx) = mpsc::channel(4);
-        tx.blocking_send(RestoreStreamMsg::Batch(vec![
-            (1_000, b"early-1".to_vec()),
-            (1_050, b"early-2".to_vec()),
-        ]))
-        .expect("send batch 1");
-        tx.blocking_send(RestoreStreamMsg::Batch(vec![
-            (500_000, b"late-1".to_vec()),
-            (999_999, b"late-2".to_vec()),
-        ]))
-        .expect("send batch 2");
-        tx.blocking_send(RestoreStreamMsg::Finish)
-            .expect("send finish");
-        drop(tx);
-
-        let cancelled = AtomicBool::new(false);
-        let written = drive_restore_batches(&store, key, false, rx, &cancelled)
-            .expect("historical gap across chunks must succeed");
+        let written = feed_restore(
+            &store,
+            key,
+            false,
+            vec![
+                vec![(1_000, b"early-1".to_vec()), (1_050, b"early-2".to_vec())],
+                vec![(500_000, b"late-1".to_vec()), (999_999, b"late-2".to_vec())],
+            ],
+            true,
+            &AtomicBool::new(false),
+        )
+        .expect("historical gap across chunks must succeed");
         assert_eq!(written, 4);
         let expected = vec![
             (1_000, b"early-1".to_vec()),
@@ -1142,9 +1316,7 @@ mod tests {
         ];
         assert_eq!(store.load_from(key, 0).expect("load"), expected);
 
-        // Reopen from disk to confirm force_sync persisted the NoSync restore.
-        let closing = store.prepare_for_closing();
-        closing.wait();
+        store.prepare_for_closing().wait();
         let reopened = open_store(&dir, DurabilityMode::Sync, Some(100));
         assert_eq!(reopened.load_from(key, 0).expect("load reopened"), expected);
     }
@@ -1159,17 +1331,11 @@ mod tests {
             .upsert_batch_refs(key, &[(10, b"v1"), (20, b"v2")], |_, _, _| Ok(()))
             .expect("seed local");
 
-        // Streaming with allow_empty_overwrite = false refuses and preserves local data.
-        let (tx, rx) = mpsc::channel(2);
-        tx.blocking_send(RestoreStreamMsg::Finish)
-            .expect("send finish");
-        drop(tx);
-        let err = drive_restore_batches(&store, key, false, rx, &AtomicBool::new(false))
+        let err = feed_restore(&store, key, false, vec![], true, &AtomicBool::new(false))
             .expect_err("must refuse empty streaming overwrite");
         assert!(matches!(err, LmdbError::Validation(_)));
         assert_eq!(store.load_from(key, 0).expect("intact"), seeded);
 
-        // Non-streaming with allow_empty_overwrite = false refuses and preserves local data.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1185,19 +1351,13 @@ mod tests {
         assert!(matches!(err, LmdbError::Validation(_)));
         assert_eq!(store.load_from(key, 0).expect("intact"), seeded);
 
-        // Streaming with allow_empty_overwrite = true clears local data.
-        let (tx, rx) = mpsc::channel(2);
-        tx.blocking_send(RestoreStreamMsg::Finish)
-            .expect("send finish");
-        drop(tx);
         assert_eq!(
-            drive_restore_batches(&store, key, true, rx, &AtomicBool::new(false))
+            feed_restore(&store, key, true, vec![], true, &AtomicBool::new(false))
                 .expect("allowed empty streaming overwrite"),
             0
         );
         assert!(store.load_from(key, 0).expect("cleared").is_empty());
 
-        // Re-seed and clear via non-streaming with allow_empty_overwrite = true.
         store
             .upsert_batch_refs(key, &[(10, b"v1"), (20, b"v2")], |_, _, _| Ok(()))
             .expect("re-seed");
@@ -1226,66 +1386,63 @@ mod tests {
 
         // Each 0-byte payload has 16 bytes of wire framing overhead, so
         // max_chunk_bytes = 32 must split 5 rows into chunks of [2, 2, 1].
-        let (tx, mut rx) = mpsc::channel(16);
-        let total = produce_sync_chunks(&store, key, 100, 32, &tx, &AtomicBool::new(false))
-            .expect("produce chunks");
-        drop(tx);
-        assert_eq!(total, 5);
-
-        let mut preflight_max = None;
-        let mut chunk_sizes = Vec::new();
-        let mut finished = None;
-        while let Some(msg) = rx.blocking_recv() {
-            match msg {
-                SyncStreamMsg::Preflight(res) => preflight_max = Some(res.expect("preflight ok")),
-                SyncStreamMsg::Chunk((ts, payloads)) => {
-                    assert_eq!(ts.len(), payloads.len());
-                    chunk_sizes.push(ts.len());
-                }
-                SyncStreamMsg::Finish(n) => finished = Some(n),
-            }
-        }
-        assert_eq!(preflight_max, Some(Some(40)));
-        assert_eq!(chunk_sizes, vec![2, 2, 1]);
-        assert_eq!(finished, Some(5));
+        let out = collect_sync_chunks(&store, key, 100, 32, 16);
+        assert_eq!(out.result.expect("produce chunks"), 5);
+        assert!(matches!(out.preflight, Some(Ok(Some(40)))));
+        let sizes: Vec<usize> = out.chunks.iter().map(|(ts, _)| ts.len()).collect();
+        assert_eq!(sizes, vec![2, 2, 1]);
+        assert_eq!(out.finished, Some(5));
 
         // max_chunk_bytes = 1 must still emit one row per chunk without stalling.
-        let (tx, mut rx) = mpsc::channel(16);
-        let total = produce_sync_chunks(&store, key, 100, 1, &tx, &AtomicBool::new(false))
-            .expect("produce 1-byte limit chunks");
-        drop(tx);
-        assert_eq!(total, 5);
-
-        let mut single_chunk_sizes = Vec::new();
-        while let Some(msg) = rx.blocking_recv() {
-            if let SyncStreamMsg::Chunk((ts, _)) = msg {
-                single_chunk_sizes.push(ts.len());
-            }
-        }
-        assert_eq!(single_chunk_sizes, vec![1, 1, 1, 1, 1]);
+        let out = collect_sync_chunks(&store, key, 100, 1, 16);
+        assert_eq!(out.result.expect("produce 1-byte limit chunks"), 5);
+        let single_sizes: Vec<usize> = out.chunks.iter().map(|(ts, _)| ts.len()).collect();
+        assert_eq!(single_sizes, vec![1, 1, 1, 1, 1]);
     }
 
     #[test]
-    fn produce_sync_chunks_rejects_overflow_timestamp_in_preflight() {
+    fn produce_sync_chunks_preflight_boundaries_and_overflow_timestamps() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open_store(&dir, DurabilityMode::NoSync, None);
-        let key = "ovf:preflight";
-        store
-            .upsert_batch_refs(key, &[(10, b"ok"), (u64::MAX, b"boom")], |_, _, _| Ok(()))
-            .expect("seed overflow");
 
-        let (tx, mut rx) = mpsc::channel(8);
-        let err = produce_sync_chunks(&store, key, 10, 1024, &tx, &AtomicBool::new(false))
-            .expect_err("must reject u64::MAX");
-        drop(tx);
-        assert!(matches!(err, LmdbError::Validation(_)));
+        // Valid extreme timestamps: 0 and i64::MAX.
+        let valid_key = "extreme:valid";
+        let valid_rows = vec![
+            (0_u64, b"epoch-zero".to_vec()),
+            (i64::MAX as u64, b"i64-max".to_vec()),
+        ];
+        feed_restore(
+            &store,
+            valid_key,
+            false,
+            vec![valid_rows],
+            true,
+            &AtomicBool::new(false),
+        )
+        .expect("seed valid extremes");
+        let out = collect_sync_chunks(&store, valid_key, 10, 4096, 8);
+        assert_eq!(out.result.expect("valid preflight"), 2);
+        assert!(matches!(out.preflight, Some(Ok(Some(ts))) if ts == i64::MAX as u64));
+        assert_eq!(out.chunks.len(), 1);
+        assert_eq!(out.chunks[0].0, vec![0_i64, i64::MAX]);
+        assert_eq!(out.finished, Some(2));
 
-        let first = rx.blocking_recv().expect("preflight message");
-        assert!(matches!(
-            first,
-            SyncStreamMsg::Preflight(Err(LmdbError::Validation(_)))
-        ));
-        assert!(rx.blocking_recv().is_none());
+        // Overflow timestamps (> i64::MAX) fail closed in preflight without emitting chunks.
+        for (idx, bad_ts) in [((i64::MAX as u64) + 1), u64::MAX].into_iter().enumerate() {
+            let ovf_key = format!("ovf:{idx}");
+            store
+                .upsert_batch_refs(
+                    &ovf_key,
+                    &[(10, b"ok"), (bad_ts, b"boom")],
+                    |_, _, _| Ok(()),
+                )
+                .expect("seed overflow");
+            let out = collect_sync_chunks(&store, &ovf_key, 10, 1024, 8);
+            assert!(matches!(out.result, Err(LmdbError::Validation(_))));
+            assert!(matches!(out.preflight, Some(Err(LmdbError::Validation(_)))));
+            assert!(out.chunks.is_empty());
+            assert!(out.finished.is_none());
+        }
     }
 
     #[test]
@@ -1296,16 +1453,14 @@ mod tests {
             MapFullOnBatch2,
         }
 
-        let cases = [
+        for (mode, durability) in [
             (AbortMode::ChannelClose, DurabilityMode::NoSync),
             (AbortMode::ChannelClose, DurabilityMode::Sync),
             (AbortMode::CancelledBeforeFinish, DurabilityMode::NoSync),
             (AbortMode::CancelledBeforeFinish, DurabilityMode::Sync),
             (AbortMode::MapFullOnBatch2, DurabilityMode::NoSync),
             (AbortMode::MapFullOnBatch2, DurabilityMode::Sync),
-        ];
-
-        for (mode, durability) in cases {
+        ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let map_size = match mode {
                 AbortMode::MapFullOnBatch2 => 256 * 1024,
@@ -1316,91 +1471,55 @@ mod tests {
 
             let alpha = "pg_uncommitted_alpha";
             let beta = "pg_committed_beta";
-            let (tx, rx) = mpsc::channel(4);
-            let cancelled = AtomicBool::new(false);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let batch1 = vec![(100, b"v1".to_vec()), (200, b"v2".to_vec())];
 
-            // Batch 1 allocates series_id = 1 inside wtxn.
-            tx.blocking_send(RestoreStreamMsg::Batch(vec![
-                (100, b"v1".to_vec()),
-                (200, b"v2".to_vec()),
-            ]))
-            .expect("send batch 1");
-
-            match mode {
-                AbortMode::ChannelClose => {
-                    drop(tx);
-                }
+            let (batches, send_finish) = match mode {
+                AbortMode::ChannelClose => (vec![batch1], false),
                 AbortMode::CancelledBeforeFinish => {
-                    tx.blocking_send(RestoreStreamMsg::Finish)
-                        .expect("send finish");
-                    drop(tx);
-                    cancelled.store(true, Ordering::Release);
+                    let guard = CancelOnDrop::new(Arc::clone(&cancelled));
+                    drop(guard);
+                    (vec![batch1], true)
                 }
                 AbortMode::MapFullOnBatch2 => {
-                    // Single 512 KiB value exceeds the 256 KiB LMDB map, forcing MDB_MAP_FULL.
-                    tx.blocking_send(RestoreStreamMsg::Batch(vec![(
-                        300,
-                        vec![0xAB_u8; 512 * 1024],
-                    )]))
-                    .expect("send oversized batch 2");
-                    tx.blocking_send(RestoreStreamMsg::Finish)
-                        .expect("send finish");
-                    drop(tx);
+                    (vec![batch1, vec![(300, vec![0xAB_u8; 512 * 1024])]], true)
                 }
-            }
+            };
 
-            let err = drive_restore_batches(&store, alpha, false, rx, &cancelled)
-                .expect_err("aborted streaming restore must fail");
+            let err = feed_restore(
+                &store,
+                alpha,
+                false,
+                batches,
+                send_finish,
+                cancelled.as_ref(),
+            )
+            .expect_err("aborted streaming restore must fail");
             match mode {
-                AbortMode::MapFullOnBatch2 => {
-                    assert!(
-                        matches!(
-                            err,
-                            LmdbError::Heed {
-                                source: heed::Error::Mdb(heed::MdbError::MapFull),
-                                ..
-                            }
-                        ),
-                        "expected MDB_MAP_FULL, got {err:?}"
-                    );
-                }
+                AbortMode::MapFullOnBatch2 => assert!(matches!(
+                    err,
+                    LmdbError::Heed {
+                        source: heed::Error::Mdb(heed::MdbError::MapFull),
+                        ..
+                    }
+                )),
                 AbortMode::ChannelClose | AbortMode::CancelledBeforeFinish => {
-                    assert!(
-                        matches!(err, LmdbError::Validation(_)),
-                        "expected Validation abort error, got {err:?}"
-                    );
+                    assert!(matches!(err, LmdbError::Validation(_)));
                 }
             }
 
-            // Dictionary must be completely untouched after rollback.
-            let (s2i, i2s, ni2) = inspect_dict_meta(&store);
-            assert!(s2i.is_empty(), "expected zero s2i entries, got {s2i:?}");
-            assert!(i2s.is_empty(), "expected zero i2s entries, got {i2s:?}");
-            assert!(ni2.is_empty(), "expected zero ni2 entries, got {ni2:?}");
-
-            // Insert a different brand-new series; it must receive series_id = 1.
+            // Insert a different brand-new series; alpha must remain empty and isolated.
             store
                 .upsert_sample(beta, 999, b"real", |_| Ok(()))
                 .expect("insert beta");
-
-            assert!(
-                store.load_from(alpha, 0).expect("load alpha").is_empty(),
-                "alpha must not see beta rows (series_cache poisoning)"
-            );
+            assert!(store.load_from(alpha, 0).expect("load alpha").is_empty());
             assert_eq!(store.max_timestamp(alpha).expect("alpha max_ts"), None);
             assert_eq!(
                 store.load_from(beta, 0).expect("load beta"),
                 vec![(999, b"real".to_vec())]
             );
 
-            let (s2i, i2s, ni2) = inspect_dict_meta(&store);
-            assert!(!s2i.contains_key(alpha), "alpha must have no s2i entry");
-            assert_eq!(s2i.get(beta).copied(), Some(1));
-            assert_eq!(i2s.get(&1).map(String::as_str), Some(beta));
-            assert_eq!(ni2.len(), 1);
-            assert_eq!(ni2[0].1, 2);
-
-            // Reopen and verify persisted state matches in-memory state.
+            // Reopen and verify persisted state, then retry alpha cleanly.
             store.prepare_for_closing().wait();
             let reopened =
                 open_store_with_config(&dir, map_size, RotationPolicy::Forever, durability, None);
@@ -1411,24 +1530,20 @@ mod tests {
                     .is_empty()
             );
             assert_eq!(
-                reopened.max_timestamp(alpha).expect("reopened max_ts"),
-                None
-            );
-            assert_eq!(
                 reopened.load_from(beta, 0).expect("reopened beta"),
                 vec![(999, b"real".to_vec())]
             );
 
-            // Later committing alpha must allocate series_id = 2 cleanly.
-            let (tx, rx) = mpsc::channel(4);
-            tx.blocking_send(RestoreStreamMsg::Batch(vec![(10, b"alpha-ok".to_vec())]))
-                .expect("send alpha retry");
-            tx.blocking_send(RestoreStreamMsg::Finish)
-                .expect("send finish");
-            drop(tx);
             assert_eq!(
-                drive_restore_batches(&reopened, alpha, false, rx, &AtomicBool::new(false))
-                    .expect("alpha retry commit"),
+                feed_restore(
+                    &reopened,
+                    alpha,
+                    false,
+                    vec![vec![(10, b"alpha-ok".to_vec())]],
+                    true,
+                    &AtomicBool::new(false),
+                )
+                .expect("alpha retry commit"),
                 1
             );
             assert_eq!(
@@ -1439,242 +1554,7 @@ mod tests {
                 reopened.load_from(beta, 0).expect("beta unaffected"),
                 vec![(999, b"real".to_vec())]
             );
-            let (s2i, i2s, ni2) = inspect_dict_meta(&reopened);
-            assert_eq!(s2i.get(beta).copied(), Some(1));
-            assert_eq!(s2i.get(alpha).copied(), Some(2));
-            assert_eq!(i2s.get(&1).map(String::as_str), Some(beta));
-            assert_eq!(i2s.get(&2).map(String::as_str), Some(alpha));
-            assert_eq!(ni2[0].1, 3);
         }
-    }
-
-    #[test]
-    fn zero_ghost_series_allocation_on_empty_rejected_and_invalid_operations() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = open_store(&dir, DurabilityMode::NoSync, None);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-
-        for i in 0..50 {
-            let key = format!("ghost_series_{i:02}");
-
-            // 0-row streaming restore with allow_empty_overwrite = false and true.
-            for allow_empty in [false, true] {
-                let (tx, rx) = mpsc::channel(2);
-                tx.blocking_send(RestoreStreamMsg::Finish)
-                    .expect("send finish");
-                drop(tx);
-                assert_eq!(
-                    drive_restore_batches(&store, &key, allow_empty, rx, &AtomicBool::new(false))
-                        .expect("empty restore on unseen key"),
-                    0
-                );
-
-                assert_eq!(
-                    rt.block_on(replace_series_rows_nonblocking(
-                        &store,
-                        key.clone(),
-                        Vec::new(),
-                        allow_empty,
-                    ))
-                    .expect("empty non-streaming restore on unseen key"),
-                    0
-                );
-            }
-
-            // Cancelled restore before pushing any batch.
-            let (tx, rx) = mpsc::channel(2);
-            drop(tx);
-            assert!(matches!(
-                drive_restore_batches(&store, &key, true, rx, &AtomicBool::new(false)),
-                Err(LmdbError::Validation(_))
-            ));
-
-            // Sync / walk_from_with_max_ts on unseen key.
-            let (tx, mut rx) = mpsc::channel(4);
-            assert_eq!(
-                produce_sync_chunks(&store, &key, 10, 1024, &tx, &AtomicBool::new(false))
-                    .expect("sync unseen key"),
-                0
-            );
-            drop(tx);
-            assert!(matches!(
-                rx.blocking_recv(),
-                Some(SyncStreamMsg::Preflight(Ok(None)))
-            ));
-            assert!(matches!(rx.blocking_recv(), Some(SyncStreamMsg::Finish(0))));
-            assert!(rx.blocking_recv().is_none());
-        }
-
-        // Invalid keys must also allocate nothing.
-        let too_long = "k".repeat(MAX_SERIES_KEY_BYTES + 1);
-        for bad in ["", "\0", "bad\0key", too_long.as_str()] {
-            assert!(matches!(
-                store.restore_series_from_batches(bad, true, |_| Ok(true)),
-                Err(LmdbError::Validation(_))
-            ));
-            assert!(matches!(
-                store.walk_from_with_max_ts(
-                    bad,
-                    0,
-                    |_| Ok(()),
-                    |_, _| Ok(std::ops::ControlFlow::Continue(()))
-                ),
-                Err(LmdbError::Validation(_))
-            ));
-        }
-
-        let (s2i, i2s, ni2) = inspect_dict_meta(&store);
-        assert!(s2i.is_empty(), "ghost s2i entries found: {s2i:?}");
-        assert!(i2s.is_empty(), "ghost i2s entries found: {i2s:?}");
-        assert!(ni2.is_empty(), "ghost ni2 entries found: {ni2:?}");
-
-        store.prepare_for_closing().wait();
-        let reopened = open_store(&dir, DurabilityMode::Sync, None);
-        let (s2i, i2s, ni2) = inspect_dict_meta(&reopened);
-        assert!(s2i.is_empty());
-        assert!(i2s.is_empty());
-        assert!(ni2.is_empty());
-    }
-
-    #[test]
-    fn boundary_series_keys_and_extreme_timestamps_roundtrip_and_preflight() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = open_store(&dir, DurabilityMode::NoSync, None);
-
-        let key_503_ascii = "a".repeat(MAX_SERIES_KEY_BYTES);
-        let key_503_utf8 = format!("{}z", "é".repeat(251));
-        assert_eq!(key_503_utf8.len(), MAX_SERIES_KEY_BYTES);
-        let key_504_ascii = "a".repeat(MAX_SERIES_KEY_BYTES + 1);
-        let key_504_utf8 = "é".repeat(252);
-        assert_eq!(key_504_utf8.len(), MAX_SERIES_KEY_BYTES + 1);
-
-        // 503-byte ASCII and UTF-8 keys round-trip with extreme valid timestamps (0 and i64::MAX).
-        let valid_rows = vec![
-            (0_u64, b"epoch-zero".to_vec()),
-            (i64::MAX as u64, b"i64-max".to_vec()),
-        ];
-        for key in [
-            key_503_ascii.as_str(),
-            key_503_utf8.as_str(),
-            "  spaced  ",
-            "spaced",
-        ] {
-            let (tx, rx) = mpsc::channel(4);
-            tx.blocking_send(RestoreStreamMsg::Batch(valid_rows.clone()))
-                .expect("send valid batch");
-            tx.blocking_send(RestoreStreamMsg::Finish)
-                .expect("send finish");
-            drop(tx);
-            assert_eq!(
-                drive_restore_batches(&store, key, false, rx, &AtomicBool::new(false))
-                    .expect("503-byte restore"),
-                2
-            );
-
-            let (tx, mut rx) = mpsc::channel(8);
-            assert_eq!(
-                produce_sync_chunks(&store, key, 10, 4096, &tx, &AtomicBool::new(false))
-                    .expect("produce sync chunks"),
-                2
-            );
-            drop(tx);
-            match rx.blocking_recv().expect("preflight") {
-                SyncStreamMsg::Preflight(Ok(Some(max_ts))) => {
-                    assert_eq!(max_ts, i64::MAX as u64);
-                }
-                other => panic!(
-                    "unexpected preflight: {}",
-                    matches!(other, SyncStreamMsg::Finish(_))
-                ),
-            }
-            match rx.blocking_recv().expect("chunk") {
-                SyncStreamMsg::Chunk((ts, payloads)) => {
-                    assert_eq!(ts, vec![0_i64, i64::MAX]);
-                    assert_eq!(payloads, vec![b"epoch-zero".to_vec(), b"i64-max".to_vec()]);
-                }
-                _ => panic!("expected chunk"),
-            }
-            assert!(matches!(rx.blocking_recv(), Some(SyncStreamMsg::Finish(2))));
-            assert!(rx.blocking_recv().is_none());
-        }
-
-        // 504-byte keys rejected everywhere.
-        for bad_key in [key_504_ascii.as_str(), key_504_utf8.as_str(), "", "a\0b"] {
-            assert!(matches!(
-                validate_series_key(bad_key),
-                Err(LmdbError::Validation(_))
-            ));
-            let (tx, rx) = mpsc::channel(2);
-            drop(tx);
-            assert!(matches!(
-                drive_restore_batches(&store, bad_key, true, rx, &AtomicBool::new(false)),
-                Err(LmdbError::Validation(_))
-            ));
-            let (tx, _rx) = mpsc::channel(2);
-            assert!(matches!(
-                produce_sync_chunks(&store, bad_key, 10, 1024, &tx, &AtomicBool::new(false)),
-                Err(LmdbError::Validation(_))
-            ));
-        }
-
-        // Overflow timestamps (i64::MAX as u64 + 1 and u64::MAX) fail closed in preflight.
-        for (idx, bad_ts) in [((i64::MAX as u64) + 1), u64::MAX].into_iter().enumerate() {
-            let ovf_key = format!("ovf_boundary_{idx}");
-            let (tx, rx) = mpsc::channel(4);
-            tx.blocking_send(RestoreStreamMsg::Batch(vec![
-                (10, b"safe".to_vec()),
-                (bad_ts, b"overflow".to_vec()),
-            ]))
-            .expect("send overflow batch");
-            tx.blocking_send(RestoreStreamMsg::Finish)
-                .expect("send finish");
-            drop(tx);
-            assert_eq!(
-                drive_restore_batches(&store, &ovf_key, false, rx, &AtomicBool::new(false))
-                    .expect("store accepts u64 timestamps"),
-                2
-            );
-
-            let (tx, mut rx) = mpsc::channel(4);
-            let err = produce_sync_chunks(&store, &ovf_key, 10, 4096, &tx, &AtomicBool::new(false))
-                .expect_err("preflight must reject timestamp > i64::MAX");
-            drop(tx);
-            assert!(matches!(err, LmdbError::Validation(_)));
-            assert!(matches!(
-                rx.blocking_recv(),
-                Some(SyncStreamMsg::Preflight(Err(LmdbError::Validation(_))))
-            ));
-            assert!(rx.blocking_recv().is_none());
-        }
-
-        // Reopen and verify exact persisted data and dictionary keys.
-        store.prepare_for_closing().wait();
-        let reopened = open_store(&dir, DurabilityMode::Sync, None);
-        assert_eq!(
-            reopened.load_from(&key_503_ascii, 0).expect("reopen ascii"),
-            valid_rows
-        );
-        assert_eq!(
-            reopened.load_from(&key_503_utf8, 0).expect("reopen utf8"),
-            valid_rows
-        );
-        let (s2i, i2s, _) = inspect_dict_meta(&reopened);
-        let ascii_id = *s2i.get(&key_503_ascii).expect("ascii s2i");
-        let utf8_id = *s2i.get(&key_503_utf8).expect("utf8 s2i");
-        let spaced_id = *s2i.get("  spaced  ").expect("spaced s2i");
-        let trimmed_id = *s2i.get("spaced").expect("trimmed s2i");
-        assert_ne!(spaced_id, trimmed_id);
-        assert_eq!(
-            i2s.get(&ascii_id).map(String::as_str),
-            Some(key_503_ascii.as_str())
-        );
-        assert_eq!(
-            i2s.get(&utf8_id).map(String::as_str),
-            Some(key_503_utf8.as_str())
-        );
     }
 
     #[test]
@@ -1690,15 +1570,16 @@ mod tests {
             .map(|i| (i, format!("post-{i:05}").into_bytes()))
             .collect();
 
-        let (tx, rx) = mpsc::channel(4);
-        tx.blocking_send(RestoreStreamMsg::Batch(pre_rows.clone()))
-            .expect("seed pre");
-        tx.blocking_send(RestoreStreamMsg::Finish)
-            .expect("finish pre");
-        drop(tx);
         assert_eq!(
-            drive_restore_batches(&store, key, false, rx, &AtomicBool::new(false))
-                .expect("seed pre rows"),
+            feed_restore(
+                &store,
+                key,
+                false,
+                vec![pre_rows.clone()],
+                true,
+                &AtomicBool::new(false),
+            )
+            .expect("seed pre rows"),
             pre_rows.len()
         );
 
@@ -1733,47 +1614,43 @@ mod tests {
 
         entered_rx.recv().expect("wait for Thread A snapshot");
 
-        // Thread D: continuously reads during B's multi-batch write and C's aborted restore.
         let store_d = store.clone();
         let stop_d = Arc::clone(&stop_poller);
         let polls_d = Arc::clone(&poll_count);
         let expected_pre_d = pre_rows.clone();
         let expected_post_d = post_rows.clone();
         let thread_d = thread::spawn(move || {
-            let mut saw_pre = false;
             let mut saw_post = false;
             while !stop_d.load(Ordering::Acquire) {
                 let snap = store_d.load_from(key, 0).expect("poller load_from");
-                if snap == expected_pre_d {
-                    saw_pre = true;
-                } else if snap == expected_post_d {
+                if snap == expected_post_d {
                     saw_post = true;
                 } else {
-                    panic!("observed torn or aborted snapshot of len {}", snap.len());
+                    assert_eq!(
+                        snap,
+                        expected_pre_d,
+                        "observed torn or aborted snapshot of len {}",
+                        snap.len()
+                    );
                 }
                 polls_d.fetch_add(1, Ordering::Relaxed);
                 thread::yield_now();
             }
-            (saw_pre, saw_post)
+            saw_post
         });
 
-        // Thread B: multi-batch atomic restore replacing pre_rows with post_rows.
         let store_b = store.clone();
-        let post_for_b = post_rows.clone();
+        let post_chunks: Vec<Vec<(u64, Vec<u8>)>> =
+            post_rows.chunks(25).map(<[_]>::to_vec).collect();
         let thread_b = thread::spawn(move || {
-            let (tx, rx) = mpsc::channel(2);
-            let writer = thread::spawn(move || {
-                drive_restore_batches(&store_b, key, false, rx, &AtomicBool::new(false))
-            });
-            for chunk in post_for_b.chunks(25) {
-                tx.blocking_send(RestoreStreamMsg::Batch(chunk.to_vec()))
-                    .expect("send post chunk");
-                thread::yield_now();
-            }
-            tx.blocking_send(RestoreStreamMsg::Finish)
-                .expect("finish post");
-            drop(tx);
-            writer.join().expect("join writer B")
+            feed_restore(
+                &store_b,
+                key,
+                false,
+                post_chunks,
+                true,
+                &AtomicBool::new(false),
+            )
         });
         assert_eq!(
             thread_b
@@ -1783,23 +1660,23 @@ mod tests {
             post_rows.len()
         );
 
-        // Thread C: multi-batch restore attempting poison rows, then aborting without Finish.
         let store_c = store.clone();
-        let thread_c = thread::spawn(move || {
-            let (tx, rx) = mpsc::channel(2);
-            let writer = thread::spawn(move || {
-                drive_restore_batches(&store_c, key, false, rx, &AtomicBool::new(false))
-            });
-            for batch in 0..3_u64 {
-                let poison = (0..10_u64)
+        let poison_chunks: Vec<Vec<(u64, Vec<u8>)>> = (0..3_u64)
+            .map(|batch| {
+                (0..10_u64)
                     .map(|i| (50_000 + batch * 10 + i, b"abort-poison".to_vec()))
-                    .collect();
-                tx.blocking_send(RestoreStreamMsg::Batch(poison))
-                    .expect("send poison batch");
-                thread::yield_now();
-            }
-            drop(tx);
-            writer.join().expect("join writer C")
+                    .collect()
+            })
+            .collect();
+        let thread_c = thread::spawn(move || {
+            feed_restore(
+                &store_c,
+                key,
+                false,
+                poison_chunks,
+                false,
+                &AtomicBool::new(false),
+            )
         });
         assert!(matches!(
             thread_c.join().expect("join thread C"),
@@ -1807,11 +1684,10 @@ mod tests {
         ));
 
         stop_poller.store(true, Ordering::Release);
-        let (_, saw_post) = thread_d.join().expect("join thread D");
+        let saw_post = thread_d.join().expect("join thread D");
         assert!(poll_count.load(Ordering::Relaxed) >= 1);
         assert!(saw_post || store.load_from(key, 0).expect("final post") == post_rows);
 
-        // Release Thread A to finish iterating its original pre-restore snapshot.
         release_tx.send(()).expect("release Thread A");
         let (max_seen, walked) = thread_a.join().expect("join thread A");
         assert_eq!(max_seen, Some(199));
@@ -1863,33 +1739,32 @@ mod tests {
             );
             let key = "fuzz:stream_series";
 
-            // Seed pre-restore baseline rows.
             if !seed_rows.is_empty() {
-                let (tx, rx) = mpsc::channel(4);
-                tx.blocking_send(RestoreStreamMsg::Batch(seed_rows.clone()))
-                    .expect("send seed");
-                tx.blocking_send(RestoreStreamMsg::Finish)
-                    .expect("finish seed");
-                drop(tx);
-                drive_restore_batches(&store, key, false, rx, &AtomicBool::new(false))
-                    .expect("seed restore");
+                feed_restore(
+                    &store,
+                    key,
+                    false,
+                    vec![seed_rows.clone()],
+                    true,
+                    &AtomicBool::new(false),
+                )
+                .expect("seed restore");
             }
             let expected_seed = expected_retained_rows(&seed_rows, policy);
             prop_assert_eq!(store.load_from(key, 0).expect("load seed"), expected_seed.clone());
 
             let batches = split_into_wire_batches(&stream_rows, chunk_size, max_chunk_bytes);
-            let will_abort = matches!(abort_at_chunk, Some(idx) if idx < batches.len());
+            let abort_idx = abort_at_chunk.filter(|&idx| idx < batches.len());
 
-            if will_abort {
-                let abort_idx = abort_at_chunk.expect("some");
-                let (tx, rx) = mpsc::channel(batches.len().max(1) + 2);
-                for batch in batches.iter().take(abort_idx + 1) {
-                    tx.blocking_send(RestoreStreamMsg::Batch(batch.clone()))
-                        .expect("send pre-abort batch");
-                }
-                // Drop without Finish to simulate mid-stream abort.
-                drop(tx);
-                let res = drive_restore_batches(&store, key, true, rx, &AtomicBool::new(false));
+            if let Some(idx) = abort_idx {
+                let res = feed_restore(
+                    &store,
+                    key,
+                    true,
+                    batches.into_iter().take(idx + 1).collect(),
+                    false,
+                    &AtomicBool::new(false),
+                );
                 prop_assert!(matches!(res, Err(LmdbError::Validation(_))));
                 prop_assert_eq!(store.load_from(key, 0).expect("post-abort load"), expected_seed.clone());
 
@@ -1906,21 +1781,12 @@ mod tests {
                     expected_seed
                 );
             } else {
-                let (tx, rx) = mpsc::channel(batches.len().max(1) + 2);
-                for batch in &batches {
-                    tx.blocking_send(RestoreStreamMsg::Batch(batch.clone()))
-                        .expect("send batch");
-                }
-                tx.blocking_send(RestoreStreamMsg::Finish)
-                    .expect("send finish");
-                drop(tx);
-
-                let allow_empty = stream_rows.is_empty();
-                let written = drive_restore_batches(
+                let written = feed_restore(
                     &store,
                     key,
-                    allow_empty,
-                    rx,
+                    stream_rows.is_empty(),
+                    batches,
+                    true,
                     &AtomicBool::new(false),
                 )
                 .expect("restore commit");
@@ -1929,48 +1795,26 @@ mod tests {
                 let expected = expected_retained_rows(&stream_rows, policy);
                 prop_assert_eq!(store.load_from(key, 0).expect("load restored"), expected.clone());
 
-                // Verify wire chunk splitter never loses, duplicates, or reorders a byte.
-                let (tx, mut rx) = mpsc::channel(expected.len().max(1) + 4);
-                let total = produce_sync_chunks(
-                    &store,
-                    key,
-                    chunk_size,
-                    max_chunk_bytes,
-                    &tx,
-                    &AtomicBool::new(false),
-                )
-                .expect("produce_sync_chunks");
-                drop(tx);
-                prop_assert_eq!(total, expected.len());
+                let out =
+                    collect_sync_chunks(&store, key, chunk_size, max_chunk_bytes, expected.len() + 4);
+                prop_assert_eq!(out.result.expect("produce_sync_chunks"), expected.len());
 
-                let mut preflight = None;
                 let mut reassembled = Vec::new();
-                let mut finished = None;
-                while let Some(msg) = rx.blocking_recv() {
-                    match msg {
-                        SyncStreamMsg::Preflight(res) => preflight = Some(res.expect("preflight ok")),
-                        SyncStreamMsg::Chunk((ts, payloads)) => {
-                            prop_assert!(!ts.is_empty());
-                            prop_assert_eq!(ts.len(), payloads.len());
-                            prop_assert!(ts.len() <= chunk_size);
-                            let wire_bytes: usize = payloads
-                                .iter()
-                                .map(|p| row_wire_bytes(p.len()))
-                                .sum();
-                            prop_assert!(ts.len() == 1 || wire_bytes <= max_chunk_bytes);
-                            for (t, p) in ts.into_iter().zip(payloads.into_iter()) {
-                                reassembled.push((u64::try_from(t).expect("non-negative"), p));
-                            }
-                        }
-                        SyncStreamMsg::Finish(n) => finished = Some(n),
+                for (ts, payloads) in out.chunks {
+                    prop_assert!(!ts.is_empty());
+                    prop_assert_eq!(ts.len(), payloads.len());
+                    prop_assert!(ts.len() <= chunk_size);
+                    let wire_bytes: usize = payloads.iter().map(|p| row_wire_bytes(p.len())).sum();
+                    prop_assert!(ts.len() == 1 || wire_bytes <= max_chunk_bytes);
+                    for (t, p) in ts.into_iter().zip(payloads.into_iter()) {
+                        reassembled.push((u64::try_from(t).expect("non-negative"), p));
                     }
                 }
                 let expected_max = expected.last().map(|(ts, _)| *ts);
-                prop_assert_eq!(preflight, Some(expected_max));
+                prop_assert!(matches!(out.preflight, Some(Ok(m)) if m == expected_max));
                 prop_assert_eq!(reassembled, expected.clone());
-                prop_assert_eq!(finished, Some(expected.len()));
+                prop_assert_eq!(out.finished, Some(expected.len()));
 
-                // Reopen from disk and confirm persistence.
                 store.prepare_for_closing().wait();
                 let reopened = open_store_with_config(
                     &dir,

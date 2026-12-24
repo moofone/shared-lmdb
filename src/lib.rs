@@ -41,29 +41,92 @@ pub const DEFAULT_LMDB_MAX_READERS: u32 = 256;
 /// Reserved internal database storing schema metadata and series counters.
 pub const META_DB_NAME: &str = "__shared_lmdb_meta";
 /// Number of internal metadata/audit databases transparently added to `max_dbs`.
-pub const INTERNAL_RESERVED_DBS: u32 = 2;
+pub const INTERNAL_RESERVED_DBS: u32 = 4;
 /// Magic bytes identifying a self-describing LMDB snapshot envelope.
 pub const SNAPSHOT_ENVELOPE_MAGIC: [u8; 8] = *b"SLMBSNP1";
+/// Default maximum number of cached `(series_key -> series_id)` entries per
+/// [`LmdbTimeseriesStore`].
+pub const DEFAULT_SERIES_CACHE_CAPACITY: usize = 65_536;
 
 const SNAPSHOT_ENVELOPE_HEADER_LEN: usize = 64;
 const META_MAGIC: [u8; 4] = *b"SLMD";
 const SCHEMA_FORMAT_VERSION: u16 = 2;
 const NEXT_DB_ID_KEY: &[u8] = b"next_db_id";
 const LMDB_MAX_KEY_BYTES: usize = 511;
+/// Maximum allowed UTF-8 byte length of a timeseries database name.
+///
+/// Leaves 4 bytes for the `b"sm2:"` schema-metadata prefix inside LMDB's
+/// 511-byte key limit.
+pub const MAX_TIMESERIES_DB_NAME_BYTES: usize = LMDB_MAX_KEY_BYTES - 4;
 /// Maximum allowed UTF-8 byte length of a timeseries `series_key`.
 ///
 /// Leaves 8 bytes for the `b"s2i:" || db_id_be32` forward-dictionary prefix
 /// inside LMDB's 511-byte key limit.
 pub const MAX_SERIES_KEY_BYTES: usize = LMDB_MAX_KEY_BYTES - 8;
 pub(crate) const MIGRATION_JOURNAL_SUFFIX: &str = "migration.journal";
+const MIGRATION_LOCK_SUFFIX: &str = "migration.lock";
+const MAX_LOG_KEY_HEX_BYTES: usize = 64;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(unix)]
-type OpenEnvTable = HashMap<(u64, u64), (PathBuf, usize)>;
+#[derive(Default)]
+struct OpenEnvRegistry {
+    data_inodes: HashMap<(u64, u64), (PathBuf, usize)>,
+    lock_inodes: HashMap<(u64, u64), (PathBuf, usize)>,
+}
 
 #[cfg(unix)]
-static OPEN_ENV_PATHS: LazyLock<Mutex<OpenEnvTable>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+impl OpenEnvRegistry {
+    fn check_conflict(
+        map: &HashMap<(u64, u64), (PathBuf, usize)>,
+        kind: &str,
+        key: (u64, u64),
+        canon_root: &Path,
+    ) -> Result<(), LmdbError> {
+        if let Some((existing_path, _)) = map.get(&key)
+            && existing_path != canon_root
+        {
+            return Err(LmdbError::Validation(format!(
+                "LMDB environment {kind} (dev={}, ino={}) is already open at {}; refusing to reopen via different path {}",
+                key.0,
+                key.1,
+                existing_path.display(),
+                canon_root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn insert_ref(
+        map: &mut HashMap<(u64, u64), (PathBuf, usize)>,
+        key: (u64, u64),
+        canon_root: &Path,
+    ) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().1 += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((canon_root.to_path_buf(), 1));
+            }
+        }
+    }
+
+    fn remove_ref(map: &mut HashMap<(u64, u64), (PathBuf, usize)>, key: (u64, u64)) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(key) {
+            if entry.get().1 <= 1 {
+                entry.remove();
+            } else {
+                entry.get_mut().1 -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+static OPEN_ENV_PATHS: LazyLock<Mutex<OpenEnvRegistry>> =
+    LazyLock::new(|| Mutex::new(OpenEnvRegistry::default()));
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MIN_PAGE_ALIGNMENT: usize = 16 * 1024;
@@ -89,15 +152,85 @@ pub(crate) fn host_page_size() -> usize {
     })
 }
 
+fn canonicalize_dir_for_sibling_meta(source_dir: &Path) -> Option<(PathBuf, String)> {
+    let resolved = if let Ok(canon) = source_dir.canonicalize() {
+        canon
+    } else {
+        let file_name = source_dir.file_name()?;
+        let parent = match source_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let canon_parent = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
+        canon_parent.join(file_name)
+    };
+    let file_name = resolved.file_name()?.to_str()?.to_string();
+    let parent = match resolved.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    Some((parent, file_name))
+}
+
 /// Returns the sibling cutover journal path `<parent>/.<dir_name>.migration.journal`
 /// used to detect interrupted schema migration cutovers.
 pub(crate) fn migration_cutover_journal_path(source_dir: &Path) -> Option<PathBuf> {
-    let file_name = source_dir.file_name()?.to_str()?;
-    let parent = match source_dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let (parent, file_name) = canonicalize_dir_for_sibling_meta(source_dir)?;
     Some(parent.join(format!(".{file_name}.{MIGRATION_JOURNAL_SUFFIX}")))
+}
+
+fn migration_lock_path(source_dir: &Path) -> Option<PathBuf> {
+    let (parent, file_name) = canonicalize_dir_for_sibling_meta(source_dir)?;
+    Some(parent.join(format!(".{file_name}.{MIGRATION_LOCK_SUFFIX}")))
+}
+
+fn check_no_unfinished_migration_journal(root: &Path) -> Result<(), LmdbError> {
+    if let Some(journal) = migration_cutover_journal_path(root)
+        && fs::symlink_metadata(&journal).is_ok()
+    {
+        return Err(LmdbError::Validation(format!(
+            "unfinished migration cutover journal exists at {}; run migrations::recover_interrupted_migration before opening {}",
+            journal.display(),
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Acquires a non-blocking shared lock on `.<dir_name>.migration.lock` when the
+/// lock file already exists so store opens cannot race with an active migration
+/// cutover. Never creates stray lock files in read-only or missing directories.
+fn acquire_optional_migration_shared_lock(root: &Path) -> Result<Option<File>, LmdbError> {
+    let Some(lock_path) = migration_lock_path(root) else {
+        return Ok(None);
+    };
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(LmdbError::Io {
+                context: format!("failed to open migration lock {}", lock_path.display()),
+                source,
+            });
+        }
+    };
+    file.try_lock_shared().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => LmdbError::Validation(format!(
+            "migration lock is currently held at {}; retry opening {} after migration finishes",
+            lock_path.display(),
+            root.display()
+        )),
+        std::fs::TryLockError::Error(source) => LmdbError::Io {
+            context: format!(
+                "failed to acquire shared migration lock {}",
+                lock_path.display()
+            ),
+            source,
+        },
+    })?;
+    Ok(Some(file))
 }
 
 /// Errors returned by [`LmdbMultiDbStore`], [`LmdbTimeseriesStore`], and sync helpers.
@@ -240,17 +373,32 @@ impl EnvSchemaMeta {
         out
     }
 
+    fn validate(&self) -> Result<(), LmdbError> {
+        if self.format_version != SCHEMA_FORMAT_VERSION {
+            return Err(LmdbError::Validation(format!(
+                "unsupported LMDB schema metadata format version {}; expected {SCHEMA_FORMAT_VERSION}",
+                self.format_version
+            )));
+        }
+        if self.db_id == 0 {
+            return Err(LmdbError::Validation(
+                "invalid LMDB schema metadata: db_id must be >= 1".to_string(),
+            ));
+        }
+        if self.min_reader_epoch > self.schema_epoch {
+            return Err(LmdbError::Validation(format!(
+                "invalid LMDB schema metadata: min_reader_epoch ({}) > schema_epoch ({})",
+                self.min_reader_epoch, self.schema_epoch
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn decode(raw: &[u8]) -> Result<Self, LmdbError> {
         if raw.len() != 20 || raw[0..4] != META_MAGIC {
             return Err(LmdbError::Validation(
                 "corrupt or unrecognized LMDB schema metadata header".to_string(),
             ));
-        }
-        let format_version = u16::from_le_bytes([raw[4], raw[5]]);
-        if format_version != SCHEMA_FORMAT_VERSION {
-            return Err(LmdbError::Validation(format!(
-                "unsupported LMDB schema metadata format version {format_version}; expected {SCHEMA_FORMAT_VERSION}"
-            )));
         }
         if raw[6] != 0 || raw[7] != 0 {
             return Err(LmdbError::Validation(format!(
@@ -258,25 +406,14 @@ impl EnvSchemaMeta {
                 raw[6], raw[7]
             )));
         }
-        let db_id = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        if db_id == 0 {
-            return Err(LmdbError::Validation(
-                "invalid LMDB schema metadata: db_id must be >= 1".to_string(),
-            ));
-        }
-        let schema_epoch = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-        let min_reader_epoch = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-        if min_reader_epoch > schema_epoch {
-            return Err(LmdbError::Validation(format!(
-                "invalid LMDB schema metadata: min_reader_epoch ({min_reader_epoch}) > schema_epoch ({schema_epoch})"
-            )));
-        }
-        Ok(Self {
-            format_version,
-            db_id,
-            schema_epoch,
-            min_reader_epoch,
-        })
+        let meta = Self {
+            format_version: u16::from_le_bytes([raw[4], raw[5]]),
+            db_id: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            schema_epoch: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+            min_reader_epoch: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+        };
+        meta.validate()?;
+        Ok(meta)
     }
 }
 
@@ -384,7 +521,8 @@ pub fn verify_and_extract_snapshot_envelope(
     expected_page_size: Option<u32>,
 ) -> Result<SnapshotEnvelopeHeader, LmdbError> {
     reject_symlink_or_dir_target(output_data_mdb_path)?;
-    let parent = parent_dir_or_dot(output_data_mdb_path)?;
+    #[cfg(unix)]
+    reject_open_env_snapshot_target(output_data_mdb_path)?;
 
     let mut reader = File::open(envelope_path).map_err(|source| LmdbError::Io {
         context: format!(
@@ -393,6 +531,27 @@ pub fn verify_and_extract_snapshot_envelope(
         ),
         source,
     })?;
+    let reader_meta = reader.metadata().map_err(|source| LmdbError::Io {
+        context: format!(
+            "failed to stat snapshot envelope {}",
+            envelope_path.display()
+        ),
+        source,
+    })?;
+    if !reader_meta.is_file() {
+        return Err(LmdbError::Validation(format!(
+            "snapshot envelope {} must be a regular file",
+            envelope_path.display()
+        )));
+    }
+    let file_len = reader_meta.len();
+    if file_len < SNAPSHOT_ENVELOPE_HEADER_LEN as u64 {
+        return Err(LmdbError::Validation(format!(
+            "snapshot envelope {} is truncated ({file_len} bytes < {SNAPSHOT_ENVELOPE_HEADER_LEN})",
+            envelope_path.display()
+        )));
+    }
+
     let mut raw_header = [0_u8; SNAPSHOT_ENVELOPE_HEADER_LEN];
     reader
         .read_exact(&mut raw_header)
@@ -426,76 +585,67 @@ pub fn verify_and_extract_snapshot_envelope(
             header.page_size, host_required_page
         )));
     }
+    let expected_len = (SNAPSHOT_ENVELOPE_HEADER_LEN as u64)
+        .checked_add(header.payload_len)
+        .ok_or_else(|| {
+            LmdbError::Validation("snapshot envelope declared length overflows u64".to_string())
+        })?;
+    if file_len != expected_len {
+        return Err(LmdbError::Validation(format!(
+            "snapshot envelope size mismatch: file is {file_len} bytes, header declares {expected_len}"
+        )));
+    }
 
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(output_data_mdb_path)?;
-    let copy_result = (|| -> Result<(), LmdbError> {
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0_u8; 64 * 1024];
-        let mut total_read = 0_u64;
-        loop {
-            let n = reader.read(&mut buf).map_err(|source| LmdbError::Io {
-                context: format!(
-                    "failed reading snapshot envelope payload {}",
-                    envelope_path.display()
-                ),
-                source,
-            })?;
-            if n == 0 {
-                break;
-            }
-            total_read = total_read.saturating_add(n as u64);
-            if total_read > header.payload_len {
-                return Err(LmdbError::Validation(format!(
-                    "snapshot payload length exceeded declared {} bytes",
-                    header.payload_len
-                )));
-            }
-            hasher.update(&buf[..n]);
-            tmp_file
-                .write_all(&buf[..n])
-                .map_err(|source| LmdbError::Io {
+    write_file_atomically(
+        output_data_mdb_path,
+        "extracted snapshot",
+        |tmp_path, tmp_file| {
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = [0_u8; 64 * 1024];
+            let mut total_read = 0_u64;
+            loop {
+                let n = reader.read(&mut buf).map_err(|source| LmdbError::Io {
                     context: format!(
-                        "failed writing extracted snapshot temp {}",
-                        tmp_path.display()
+                        "failed reading snapshot envelope payload {}",
+                        envelope_path.display()
                     ),
                     source,
                 })?;
-        }
-        if total_read != header.payload_len {
-            return Err(LmdbError::Validation(format!(
-                "snapshot payload truncated: expected {} bytes, got {total_read}",
-                header.payload_len
-            )));
-        }
-        if *hasher.finalize().as_bytes() != header.blake3_hash {
-            return Err(LmdbError::Validation(
-                "snapshot envelope BLAKE3 checksum mismatch".to_string(),
-            ));
-        }
-        tmp_file.sync_all().map_err(|source| LmdbError::Io {
-            context: format!("failed to fsync extracted snapshot {}", tmp_path.display()),
-            source,
-        })?;
-        drop(tmp_file);
-        fs::rename(&tmp_path, output_data_mdb_path).map_err(|source| LmdbError::Io {
-            context: format!(
-                "failed to atomically rename extracted snapshot {} to {}",
-                tmp_path.display(),
-                output_data_mdb_path.display()
-            ),
-            source,
-        })?;
-        fsync_dir_io(parent).map_err(|source| LmdbError::Io {
-            context: format!("failed to fsync snapshot parent dir {}", parent.display()),
-            source,
-        })?;
-        Ok(())
-    })();
-
-    if copy_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    copy_result.map(|()| header)
+                if n == 0 {
+                    break;
+                }
+                total_read = total_read.saturating_add(n as u64);
+                if total_read > header.payload_len {
+                    return Err(LmdbError::Validation(format!(
+                        "snapshot payload length exceeded declared {} bytes",
+                        header.payload_len
+                    )));
+                }
+                hasher.update(&buf[..n]);
+                tmp_file
+                    .write_all(&buf[..n])
+                    .map_err(|source| LmdbError::Io {
+                        context: format!(
+                            "failed writing extracted snapshot temp {}",
+                            tmp_path.display()
+                        ),
+                        source,
+                    })?;
+            }
+            if total_read != header.payload_len {
+                return Err(LmdbError::Validation(format!(
+                    "snapshot payload truncated: expected {} bytes, got {total_read}",
+                    header.payload_len
+                )));
+            }
+            if *hasher.finalize().as_bytes() != header.blake3_hash {
+                return Err(LmdbError::Validation(
+                    "snapshot envelope BLAKE3 checksum mismatch".to_string(),
+                ));
+            }
+            Ok(header)
+        },
+    )
 }
 
 /// Retention policy applied automatically after writes to [`LmdbTimeseriesStore`].
@@ -520,6 +670,7 @@ pub struct StoreConfig {
     pub durability: DurabilityMode,
     pub supported_schema_epoch: Option<u32>,
     pub max_future_skew_ms: Option<u64>,
+    pub series_cache_capacity: usize,
 }
 
 impl StoreConfig {
@@ -534,6 +685,7 @@ impl StoreConfig {
             durability: DurabilityMode::NoSync,
             supported_schema_epoch: None,
             max_future_skew_ms: None,
+            series_cache_capacity: DEFAULT_SERIES_CACHE_CAPACITY,
         }
     }
 
@@ -548,6 +700,9 @@ impl StoreConfig {
     ///
     /// Read-write [`LmdbMultiDbStore::open`] still requires an explicit,
     /// non-zero page-aligned `map_size_bytes`.
+    #[deprecated(
+        note = "LmdbTimeseriesStore::open requires a non-zero page-aligned map_size_bytes; use MultiDbStoreConfig::with_on_disk_map_size with LmdbMultiDbStore::open_existing_read_only"
+    )]
     pub fn with_on_disk_map_size(mut self) -> Self {
         self.map_size_bytes = 0;
         self
@@ -570,6 +725,12 @@ impl StoreConfig {
     /// full historical backfills and migrations remain unrestricted.
     pub fn with_max_future_skew_ms(mut self, max_skew_ms: u64) -> Self {
         self.max_future_skew_ms = Some(max_skew_ms);
+        self
+    }
+
+    /// Bounds the in-memory `series_key -> series_id` cache size (`0` disables caching).
+    pub fn with_series_cache_capacity(mut self, capacity: usize) -> Self {
+        self.series_cache_capacity = capacity;
         self
     }
 }
@@ -618,7 +779,7 @@ impl MultiDbStoreConfig {
 pub type MultiDbRow = (Vec<u8>, Vec<u8>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EnvIdentity {
+pub(crate) struct EnvIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -667,90 +828,360 @@ impl EnvIdentity {
 }
 
 #[cfg(unix)]
+type OpenEnvHandle = Arc<OpenEnvGuard>;
+#[cfg(not(unix))]
+type OpenEnvHandle = ();
+
+#[cfg(unix)]
 struct OpenEnvGuard {
-    dev: u64,
-    ino: u64,
+    data_key: (u64, u64),
+    lock_key: Option<(u64, u64)>,
 }
 
 #[cfg(unix)]
 impl Drop for OpenEnvGuard {
     fn drop(&mut self) {
-        let mut table = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            table.entry((self.dev, self.ino))
+        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        OpenEnvRegistry::remove_ref(&mut registry.data_inodes, self.data_key);
+        if let Some(lock_key) = self.lock_key {
+            OpenEnvRegistry::remove_ref(&mut registry.lock_inodes, lock_key);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn inode_key_for_path(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn lock_inode_key(canon_root: &Path) -> Option<(u64, u64)> {
+    let lock_path = if canon_root.is_dir() {
+        canon_root.join("lock.mdb")
+    } else {
+        no_subdir_lock_path(canon_root)
+    };
+    inode_key_for_path(&lock_path)
+}
+
+#[cfg(unix)]
+fn reject_open_env_snapshot_target(target: &Path) -> Result<(), LmdbError> {
+    use std::os::unix::fs::MetadataExt;
+    let registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        let key = (meta.dev(), meta.ino());
+        if let Some((existing, _)) = registry
+            .data_inodes
+            .get(&key)
+            .or_else(|| registry.lock_inodes.get(&key))
         {
-            if entry.get().1 <= 1 {
-                entry.remove();
-            } else {
-                entry.get_mut().1 -= 1;
+            return Err(LmdbError::Validation(format!(
+                "refusing to extract snapshot over live LMDB environment file (open at {}): {}",
+                existing.display(),
+                target.display()
+            )));
+        }
+    }
+    let parent = parent_dir_or_dot(target)?;
+    if let (Ok(canon_parent), Some(file_name)) = (parent.canonicalize(), target.file_name()) {
+        let resolved = canon_parent.join(file_name);
+        for (env_root, _) in registry.data_inodes.values() {
+            if resolved == *env_root
+                || resolved == env_root.join("data.mdb")
+                || resolved == env_root.join("lock.mdb")
+                || resolved == no_subdir_lock_path(env_root)
+            {
+                return Err(LmdbError::Validation(format!(
+                    "refusing to extract snapshot over live LMDB environment path (open at {}): {}",
+                    env_root.display(),
+                    target.display()
+                )));
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn open_env_with_identity_guard(
     root: &Path,
     open_fn: impl FnOnce() -> Result<heed::Env<heed::WithoutTls>, LmdbError>,
-) -> Result<(heed::Env<heed::WithoutTls>, Arc<OpenEnvGuard>), LmdbError> {
-    use std::os::unix::fs::MetadataExt;
-
+) -> Result<(heed::Env<heed::WithoutTls>, EnvIdentity, Arc<OpenEnvGuard>), LmdbError> {
     let canon_root = root.canonicalize().map_err(|source| LmdbError::Io {
         context: format!("failed to canonicalize LMDB directory {}", root.display()),
         source,
     })?;
-    let mut table = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     let data_path = canon_root.join("data.mdb");
-    if let Ok(meta) = fs::metadata(&data_path) {
-        let key = (meta.dev(), meta.ino());
-        if let Some((existing_path, _)) = table.get(&key)
-            && existing_path != &canon_root
-        {
-            return Err(LmdbError::Validation(format!(
-                "LMDB environment (dev={}, ino={}) is already open at {}; refusing to reopen via different path {}",
-                key.0,
-                key.1,
-                existing_path.display(),
-                canon_root.display()
-            )));
-        }
+    if let Some(key) = inode_key_for_path(&data_path) {
+        OpenEnvRegistry::check_conflict(&registry.data_inodes, "data.mdb", key, &canon_root)?;
+    }
+    if let Some(key) = lock_inode_key(&canon_root) {
+        OpenEnvRegistry::check_conflict(&registry.lock_inodes, "lock file", key, &canon_root)?;
     }
 
     let env = open_fn()?;
     let env_id = EnvIdentity::from_env(&env)?;
-    let key = (env_id.dev, env_id.ino);
-    match table.entry(key) {
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
-            if entry.get().0 != canon_root {
-                let existing = entry.get().0.clone();
-                drop(table);
-                return Err(LmdbError::Validation(format!(
-                    "LMDB environment (dev={}, ino={}) is already open at {}; refusing to reopen via different path {}",
-                    key.0,
-                    key.1,
-                    existing.display(),
-                    canon_root.display()
-                )));
-            }
-            entry.get_mut().1 += 1;
-        }
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert((canon_root, 1));
-        }
+    let data_key = (env_id.dev, env_id.ino);
+    let lock_key = lock_inode_key(&canon_root);
+
+    let conflict =
+        OpenEnvRegistry::check_conflict(&registry.data_inodes, "data.mdb", data_key, &canon_root)
+            .and_then(|()| {
+                if let Some(lk) = lock_key {
+                    OpenEnvRegistry::check_conflict(
+                        &registry.lock_inodes,
+                        "lock file",
+                        lk,
+                        &canon_root,
+                    )
+                } else {
+                    Ok(())
+                }
+            });
+    if let Err(err) = conflict {
+        // An external concurrent rename/hardlink swapped an already-open inode
+        // into `canon_root` between pre-check and `open_fn()`. Dropping `env`
+        // would invoke `mdb_env_close`, releasing POSIX `fcntl` locks held by
+        // the live handle on the same inode. Leak this handle instead so the
+        // live environment stays locked and consistent.
+        std::mem::forget(env);
+        return Err(err);
     }
-    Ok((
-        env,
-        Arc::new(OpenEnvGuard {
-            dev: key.0,
-            ino: key.1,
-        }),
-    ))
+
+    OpenEnvRegistry::insert_ref(&mut registry.data_inodes, data_key, &canon_root);
+    if let Some(lk) = lock_key {
+        OpenEnvRegistry::insert_ref(&mut registry.lock_inodes, lk, &canon_root);
+    }
+    Ok((env, env_id, Arc::new(OpenEnvGuard { data_key, lock_key })))
+}
+
+#[cfg(unix)]
+fn register_existing_env_guard(
+    env: &heed::Env<heed::WithoutTls>,
+) -> Result<(EnvIdentity, Arc<OpenEnvGuard>), LmdbError> {
+    let canon_root = env.path().canonicalize().map_err(|source| LmdbError::Io {
+        context: format!(
+            "failed to canonicalize LMDB directory {}",
+            env.path().display()
+        ),
+        source,
+    })?;
+    let env_id = EnvIdentity::from_env(env)?;
+    let data_key = (env_id.dev, env_id.ino);
+    let lock_key = lock_inode_key(&canon_root);
+    let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    OpenEnvRegistry::check_conflict(&registry.data_inodes, "data.mdb", data_key, &canon_root)?;
+    if let Some(lk) = lock_key {
+        OpenEnvRegistry::check_conflict(&registry.lock_inodes, "lock file", lk, &canon_root)?;
+    }
+    OpenEnvRegistry::insert_ref(&mut registry.data_inodes, data_key, &canon_root);
+    if let Some(lk) = lock_key {
+        OpenEnvRegistry::insert_ref(&mut registry.lock_inodes, lk, &canon_root);
+    }
+    Ok((env_id, Arc::new(OpenEnvGuard { data_key, lock_key })))
+}
+
+fn open_env_guarded(
+    root: &Path,
+    label: &str,
+    map_size_bytes: usize,
+    max_dbs: u32,
+    max_readers: u32,
+    flags: heed::EnvFlags,
+) -> Result<(heed::Env<heed::WithoutTls>, EnvIdentity, OpenEnvHandle), LmdbError> {
+    let effective_max_dbs = max_dbs.saturating_add(INTERNAL_RESERVED_DBS);
+    let open_env = || {
+        // SAFETY: `heed` tracks canonicalized open paths in-process, our Unix
+        // guard additionally rejects different-path `data.mdb`/`lock.mdb`
+        // `(dev, ino)` double-opens (preventing POSIX `fcntl` lock release),
+        // `WithoutTls` binds reader slots to transactions rather than OS
+        // threads, and limits are validated prior to open.
+        unsafe {
+            let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
+            if map_size_bytes != 0 {
+                opts.map_size(map_size_bytes);
+            }
+            opts.max_dbs(effective_max_dbs).max_readers(max_readers);
+            if !flags.is_empty() {
+                opts.flags(flags);
+            }
+            opts.open(root)
+        }
+        .map_err(|source| LmdbError::Heed {
+            context: format!("failed to open {label} env {}", root.display()),
+            source,
+        })
+    };
+    #[cfg(unix)]
+    {
+        open_env_with_identity_guard(root, open_env)
+    }
+    #[cfg(not(unix))]
+    {
+        let env = open_env()?;
+        let env_id = EnvIdentity::from_env(&env)?;
+        Ok((env, env_id, ()))
+    }
+}
+
+fn write_file_atomically<T, F>(target: &Path, label: &str, write_fn: F) -> Result<T, LmdbError>
+where
+    F: FnOnce(&Path, &mut File) -> Result<T, LmdbError>,
+{
+    let parent = parent_dir_or_dot(target)?;
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(target)?;
+
+    let result = (|| -> Result<T, LmdbError> {
+        let out = write_fn(&tmp_path, &mut tmp_file)?;
+        tmp_file.sync_all().map_err(|source| LmdbError::Io {
+            context: format!("failed to fsync {label} temp {}", tmp_path.display()),
+            source,
+        })?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, target).map_err(|source| LmdbError::Io {
+            context: format!(
+                "failed to atomically rename {label} {} to {}",
+                tmp_path.display(),
+                target.display()
+            ),
+            source,
+        })?;
+        fsync_dir_io(parent).map_err(|source| LmdbError::Io {
+            context: format!("failed to fsync {label} parent {}", parent.display()),
+            source,
+        })?;
+        Ok(out)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn paths_equal_target(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 fn no_subdir_lock_path(env_path: &Path) -> PathBuf {
     let mut raw = env_path.as_os_str().to_os_string();
     raw.push("-lock");
     PathBuf::from(raw)
+}
+
+fn lookup_db(
+    dbs: &HashMap<String, heed::Database<Bytes, Bytes>>,
+    label: &str,
+    db_name: &str,
+) -> Result<heed::Database<Bytes, Bytes>, LmdbError> {
+    dbs.get(db_name).copied().ok_or_else(|| {
+        LmdbError::InvalidKey(format!("unknown {label} db {}", sanitize_for_log(db_name)))
+    })
+}
+
+fn walk_prefix_while_in_txn<F>(
+    db: heed::Database<Bytes, Bytes>,
+    rtxn: &heed::RoTxn<'_>,
+    label: &str,
+    db_name: &str,
+    prefix: &[u8],
+    start_key: &[u8],
+    mut visit: F,
+) -> Result<(), LmdbError>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<std::ops::ControlFlow<()>, LmdbError>,
+{
+    let range = prefix_range(prefix, start_key);
+    let iter = db.range(rtxn, &range).map_err(|source| LmdbError::Heed {
+        context: format!(
+            "failed to range-iterate {label} db={} start={}",
+            sanitize_for_log(db_name),
+            key_for_log(start_key.max(prefix))
+        ),
+        source,
+    })?;
+    for row in iter {
+        let (key, value) = row.map_err(|source| LmdbError::Heed {
+            context: format!(
+                "failed reading {label} prefix-scan row db={}",
+                sanitize_for_log(db_name)
+            ),
+            source,
+        })?;
+        if !key.starts_with(prefix) || visit(key, value)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn delete_prefix_in_db<F>(
+    db: heed::Database<Bytes, Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    label: &str,
+    db_name: &str,
+    prefix: &[u8],
+    max_delete: Option<usize>,
+    mut on_delete: F,
+) -> Result<usize, LmdbError>
+where
+    F: FnMut(&[u8]) -> Result<(), LmdbError>,
+{
+    if max_delete == Some(0) {
+        return Ok(0);
+    }
+    let range = prefix_range(prefix, prefix);
+    let mut iter = db
+        .remap_data_type::<DecodeIgnore>()
+        .range_mut(wtxn, &range)
+        .map_err(|source| LmdbError::Heed {
+            context: format!(
+                "failed opening {label} prefix-delete cursor db={}",
+                sanitize_for_log(db_name)
+            ),
+            source,
+        })?;
+    let mut deleted = 0usize;
+    while max_delete.is_none_or(|limit| deleted < limit) {
+        let Some(row) = iter.next() else {
+            break;
+        };
+        let (key, ()) = row.map_err(|source| LmdbError::Heed {
+            context: format!(
+                "failed reading {label} prefix-delete row db={}",
+                sanitize_for_log(db_name)
+            ),
+            source,
+        })?;
+        if !key.starts_with(prefix) {
+            break;
+        }
+        on_delete(key)?;
+        // SAFETY: `on_delete` borrows `key` with a higher-ranked lifetime
+        // scoped strictly to the call above, and `key` is never referenced
+        // again after `del_current`.
+        let removed = unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
+            context: format!(
+                "failed deleting {label} prefix row db={}",
+                sanitize_for_log(db_name)
+            ),
+            source,
+        })?;
+        if removed {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 
 /// Multi-database LMDB store supporting atomic cross-DB read/write transactions
@@ -808,6 +1239,11 @@ impl LmdbMultiDbStore {
         self.env.path()
     }
 
+    /// Cached open-file identity for this LMDB environment.
+    pub(crate) fn env_identity(&self) -> EnvIdentity {
+        self.env_id
+    }
+
     /// Begins closing the underlying environment, returning an event that can
     /// be awaited before renaming or unlinking the environment directory.
     pub fn prepare_for_closing(self) -> heed::EnvClosingEvent {
@@ -826,12 +1262,10 @@ impl LmdbMultiDbStore {
     /// [`Self::export_snapshot_envelope`] and [`verify_and_extract_snapshot_envelope`].
     pub fn copy_env_image_fast(&self, data_mdb_path: &Path) -> Result<(), LmdbError> {
         self.reject_invalid_snapshot_target(data_mdb_path)?;
-        let parent = parent_dir_or_dot(data_mdb_path)?;
-        let (tmp_path, mut tmp_file) = create_unique_temp_file(data_mdb_path)?;
-
-        let result = (|| -> Result<(), LmdbError> {
+        let op_label = format!("{} snapshot", self.label);
+        write_file_atomically(data_mdb_path, &op_label, |tmp_path, tmp_file| {
             self.env
-                .copy_to_file(&mut tmp_file, heed::CompactionOption::Disabled)
+                .copy_to_file(tmp_file, heed::CompactionOption::Disabled)
                 .map_err(|source| LmdbError::Heed {
                     context: format!(
                         "failed to fast-copy {} env to {}",
@@ -839,40 +1273,8 @@ impl LmdbMultiDbStore {
                         tmp_path.display()
                     ),
                     source,
-                })?;
-            tmp_file.sync_all().map_err(|source| LmdbError::Io {
-                context: format!(
-                    "failed to fsync {} snapshot temp {}",
-                    self.label,
-                    tmp_path.display()
-                ),
-                source,
-            })?;
-            drop(tmp_file);
-            fs::rename(&tmp_path, data_mdb_path).map_err(|source| LmdbError::Io {
-                context: format!(
-                    "failed to rename {} snapshot {} to {}",
-                    self.label,
-                    tmp_path.display(),
-                    data_mdb_path.display()
-                ),
-                source,
-            })?;
-            fsync_dir_io(parent).map_err(|source| LmdbError::Io {
-                context: format!(
-                    "failed to fsync {} snapshot parent {}",
-                    self.label,
-                    parent.display()
-                ),
-                source,
-            })?;
-            Ok(())
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        result
+                })
+        })
     }
 
     /// Exports a durable, checksummed snapshot envelope carrying host endianness,
@@ -882,10 +1284,8 @@ impl LmdbMultiDbStore {
         envelope_path: &Path,
     ) -> Result<SnapshotEnvelopeHeader, LmdbError> {
         self.reject_invalid_snapshot_target(envelope_path)?;
-        let parent = parent_dir_or_dot(envelope_path)?;
-        let (env_tmp_path, mut env_tmp_file) = create_unique_temp_file(envelope_path)?;
-
-        let result = (|| -> Result<SnapshotEnvelopeHeader, LmdbError> {
+        let op_label = format!("{} snapshot envelope", self.label);
+        write_file_atomically(envelope_path, &op_label, |_tmp_path, env_tmp_file| {
             env_tmp_file
                 .write_all(&[0_u8; SNAPSHOT_ENVELOPE_HEADER_LEN])
                 .and_then(|()| env_tmp_file.flush())
@@ -895,7 +1295,7 @@ impl LmdbMultiDbStore {
                 })?;
 
             self.env
-                .copy_to_file(&mut env_tmp_file, heed::CompactionOption::Disabled)
+                .copy_to_file(env_tmp_file, heed::CompactionOption::Disabled)
                 .map_err(|source| LmdbError::Heed {
                     context: format!("failed to copy {} env for snapshot envelope", self.label),
                     source,
@@ -937,31 +1337,12 @@ impl LmdbMultiDbStore {
             env_tmp_file
                 .seek(SeekFrom::Start(0))
                 .and_then(|_| env_tmp_file.write_all(&header.encode()))
-                .and_then(|()| env_tmp_file.sync_all())
                 .map_err(|source| LmdbError::Io {
                     context: "failed finalizing snapshot envelope header".to_string(),
                     source,
                 })?;
-            drop(env_tmp_file);
-
-            fs::rename(&env_tmp_path, envelope_path).map_err(|source| LmdbError::Io {
-                context: format!(
-                    "failed to rename snapshot envelope to {}",
-                    envelope_path.display()
-                ),
-                source,
-            })?;
-            fsync_dir_io(parent).map_err(|source| LmdbError::Io {
-                context: format!("failed to fsync envelope parent {}", parent.display()),
-                source,
-            })?;
             Ok(header)
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&env_tmp_path);
-        }
-        result
+        })
     }
 
     fn reject_invalid_snapshot_target(&self, target: &Path) -> Result<(), LmdbError> {
@@ -1010,10 +1391,10 @@ impl LmdbMultiDbStore {
         let parent = parent_dir_or_dot(target)?;
         if let (Ok(canon_parent), Some(file_name)) = (parent.canonicalize(), target.file_name()) {
             let resolved = canon_parent.join(file_name);
-            if resolved == env_path
-                || resolved == live_data
-                || resolved == live_lock
-                || resolved == live_nosubdir_lock
+            if paths_equal_target(&resolved, env_path)
+                || paths_equal_target(&resolved, &live_data)
+                || paths_equal_target(&resolved, &live_lock)
+                || paths_equal_target(&resolved, &live_nosubdir_lock)
             {
                 return Err(LmdbError::Validation(format!(
                     "refusing to overwrite live {} environment file at {}",
@@ -1040,46 +1421,25 @@ impl LmdbMultiDbStore {
             config.db_names.len(),
             &label,
         )?;
+        let _migration_lock = acquire_optional_migration_shared_lock(root)?;
+        check_no_unfinished_migration_journal(root)?;
 
         fs::create_dir_all(root).map_err(|source| LmdbError::Io {
             context: format!("failed to create {label} dir {}", root.display()),
             source,
         })?;
 
-        let effective_max_dbs = config.max_dbs.saturating_add(INTERNAL_RESERVED_DBS);
-        let open_env = || {
-            // SAFETY: `heed` tracks canonicalized open environment paths per-process
-            // in `OPENED_ENV`, our Unix guard additionally rejects different-path
-            // `(dev, ino)` double-opens (preventing POSIX fcntl lock release),
-            // `map_size_bytes` is validated page-aligned and non-zero, and the target
-            // directory exists on local storage.
-            unsafe {
-                let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
-                opts.map_size(config.map_size_bytes)
-                    .max_dbs(effective_max_dbs)
-                    .max_readers(config.max_readers);
-                let flags = config.durability.env_flags();
-                if !flags.is_empty() {
-                    opts.flags(flags);
-                }
-                opts.open(root)
-            }
-            .map_err(|source| LmdbError::Heed {
-                context: format!("failed to open {label} env {}", root.display()),
-                source,
-            })
-        };
-        #[cfg(unix)]
-        let (env, open_guard) = open_env_with_identity_guard(root, open_env)?;
-        #[cfg(not(unix))]
-        let env = open_env()?;
+        let (env, env_id, open_guard) = open_env_guarded(
+            root,
+            &label,
+            config.map_size_bytes,
+            config.max_dbs,
+            config.max_readers,
+            config.durability.env_flags(),
+        )?;
 
-        let mut store = Self::from_env(env, config.db_names, label)?;
+        let mut store = Self::from_env_with_guard(env, env_id, open_guard, config.db_names, label)?;
         store.durability = config.durability;
-        #[cfg(unix)]
-        {
-            store._open_guard = Some(open_guard);
-        }
         Ok(store)
     }
 
@@ -1094,7 +1454,20 @@ impl LmdbMultiDbStore {
         let label = label.into();
         let collected_names = names.into_iter().map(Into::into).collect::<Vec<String>>();
         validate_multi_db_names(&collected_names, &label)?;
+        #[cfg(unix)]
+        let (env_id, open_guard) = register_existing_env_guard(&env)?;
+        #[cfg(not(unix))]
+        let (env_id, open_guard) = (EnvIdentity::from_env(&env)?, ());
+        Self::from_env_with_guard(env, env_id, open_guard, collected_names, label)
+    }
 
+    fn from_env_with_guard(
+        env: heed::Env<heed::WithoutTls>,
+        env_id: EnvIdentity,
+        open_guard: OpenEnvHandle,
+        collected_names: Vec<String>,
+        label: String,
+    ) -> Result<Self, LmdbError> {
         let root = env.path();
         env.clear_stale_readers()
             .map_err(|source| LmdbError::Heed {
@@ -1106,7 +1479,6 @@ impl LmdbMultiDbStore {
             })?;
 
         let durability = infer_durability_from_env(&env);
-        let env_id = EnvIdentity::from_env(&env)?;
 
         let mut wtxn = env.write_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {label} db-init write txn"),
@@ -1127,6 +1499,8 @@ impl LmdbMultiDbStore {
             source,
         })?;
 
+        #[cfg(not(unix))]
+        let () = open_guard;
         Ok(Self {
             env,
             env_id,
@@ -1134,7 +1508,7 @@ impl LmdbMultiDbStore {
             label,
             durability,
             #[cfg(unix)]
-            _open_guard: None,
+            _open_guard: Some(open_guard),
         })
     }
 
@@ -1170,36 +1544,17 @@ impl LmdbMultiDbStore {
                 &label,
             )?;
         }
+        let _migration_lock = acquire_optional_migration_shared_lock(root)?;
+        check_no_unfinished_migration_journal(root)?;
 
-        let effective_max_dbs = config.max_dbs.saturating_add(INTERNAL_RESERVED_DBS);
-        let open_env = || {
-            // SAFETY: `heed` guards single-open per canonical path in-process,
-            // our Unix guard rejects different-path `(dev, ino)` double-opens,
-            // and `READ_ONLY` prevents mutation of `data.mdb`.
-            unsafe {
-                let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
-                if config.map_size_bytes != 0 {
-                    opts.map_size(config.map_size_bytes);
-                }
-                opts.max_dbs(effective_max_dbs)
-                    .max_readers(config.max_readers)
-                    .flags(heed::EnvFlags::READ_ONLY);
-                opts.open(root)
-            }
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed to open existing read-only {label} env {}",
-                    root.display()
-                ),
-                source,
-            })
-        };
-        #[cfg(unix)]
-        let (env, open_guard) = open_env_with_identity_guard(root, open_env)?;
-        #[cfg(not(unix))]
-        let env = open_env()?;
-
-        let env_id = EnvIdentity::from_env(&env)?;
+        let (env, env_id, open_guard) = open_env_guarded(
+            root,
+            &label,
+            config.map_size_bytes,
+            config.max_dbs,
+            config.max_readers,
+            heed::EnvFlags::READ_ONLY,
+        )?;
         let dbs = {
             let rtxn = env.read_txn().map_err(|source| LmdbError::Heed {
                 context: format!("failed to open {label} database-discovery read txn"),
@@ -1231,6 +1586,8 @@ impl LmdbMultiDbStore {
             dbs
         };
 
+        #[cfg(not(unix))]
+        let () = open_guard;
         Ok(Self {
             env,
             env_id,
@@ -1310,34 +1667,23 @@ impl LmdbMultiDbStore {
             context: format!("failed to open {} prefix-scan read txn", self.label),
             source,
         })?;
-        let range = prefix_range(prefix, start_key);
-        let iter = db.range(&rtxn, &range).map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed to range-iterate {} db={} start={}",
-                self.label,
-                sanitize_for_log(db_name),
-                key_for_log(start_key.max(prefix))
-            ),
-            source,
-        })?;
         let mut out = Vec::with_capacity(limit.min(1024));
-        for row in iter {
-            if out.len() >= limit {
-                break;
-            }
-            let (key, value) = row.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed reading {} prefix-scan row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            out.push((key.to_vec(), value.to_vec()));
-        }
+        walk_prefix_while_in_txn(
+            db,
+            &rtxn,
+            &self.label,
+            db_name,
+            prefix,
+            start_key,
+            |key, value| {
+                out.push((key.to_vec(), value.to_vec()));
+                if out.len() >= limit {
+                    Ok(std::ops::ControlFlow::Break(()))
+                } else {
+                    Ok(std::ops::ControlFlow::Continue(()))
+                }
+            },
+        )?;
         Ok(out)
     }
 
@@ -1530,13 +1876,7 @@ impl LmdbMultiDbStore {
     }
 
     fn db(&self, db_name: &str) -> Result<heed::Database<Bytes, Bytes>, LmdbError> {
-        self.dbs.get(db_name).copied().ok_or_else(|| {
-            LmdbError::InvalidKey(format!(
-                "unknown {} db {}",
-                self.label,
-                sanitize_for_log(db_name)
-            ))
-        })
+        lookup_db(&self.dbs, &self.label, db_name)
     }
 }
 
@@ -1570,37 +1910,15 @@ impl LmdbMultiDbReadTxn<'_> {
         db_name: &str,
         prefix: &[u8],
         start_key: &[u8],
-        mut visit: F,
+        visit: F,
     ) -> Result<(), LmdbError>
     where
         F: FnMut(&[u8], &[u8]) -> Result<std::ops::ControlFlow<()>, LmdbError>,
     {
         let db = self.db(db_name)?;
-        let range = prefix_range(prefix, start_key);
-        let iter = db
-            .range(&self.rtxn, &range)
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed to range-iterate {} db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-        for row in iter {
-            let (key, value) = row.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed reading {} prefix-scan row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if !key.starts_with(prefix) || visit(key, value)?.is_break() {
-                break;
-            }
-        }
-        Ok(())
+        walk_prefix_while_in_txn(
+            db, &self.rtxn, self.label, db_name, prefix, start_key, visit,
+        )
     }
 
     /// Returns an owned copy of `key` from `db_name` within this snapshot.
@@ -1638,13 +1956,7 @@ impl LmdbMultiDbReadTxn<'_> {
     }
 
     fn db(&self, db_name: &str) -> Result<heed::Database<Bytes, Bytes>, LmdbError> {
-        self.dbs.get(db_name).copied().ok_or_else(|| {
-            LmdbError::InvalidKey(format!(
-                "unknown {} db {}",
-                self.label,
-                sanitize_for_log(db_name)
-            ))
-        })
+        lookup_db(self.dbs, self.label, db_name)
     }
 }
 
@@ -1658,6 +1970,16 @@ pub struct LmdbMultiDbWriteTxn<'a> {
 }
 
 impl<'env> LmdbMultiDbWriteTxn<'env> {
+    /// Returns `true` when this write transaction belongs to the exact same
+    /// open LMDB environment as `env` (short-circuiting on path mismatch before
+    /// verifying open-file `(dev, ino)` identity).
+    pub fn belongs_to_env(&self, env: &heed::Env<heed::WithoutTls>) -> bool {
+        if self.env_path != env.path() {
+            return false;
+        }
+        EnvIdentity::from_env(env).is_ok_and(|other_id| self.env_id == other_id)
+    }
+
     /// Borrows the current write transaction for domain code sharing the exact
     /// same open LMDB environment (verified by open file `(dev, ino)` identity
     /// and canonical environment path).
@@ -1669,8 +1991,17 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
         &mut self,
         env: &heed::Env<heed::WithoutTls>,
     ) -> Option<&mut heed::RwTxn<'env>> {
-        let other_id = EnvIdentity::from_env(env).ok()?;
-        (self.env_id == other_id && self.env_path == env.path()).then_some(&mut self.wtxn)
+        self.belongs_to_env(env).then_some(&mut self.wtxn)
+    }
+
+    /// Syscall-free variant of [`Self::write_txn_for`] for callers that cache
+    /// [`LmdbMultiDbStore::env_identity`] at construction time.
+    pub(crate) fn write_txn_for_env_id(
+        &mut self,
+        env_id: EnvIdentity,
+        env_path: &Path,
+    ) -> Option<&mut heed::RwTxn<'env>> {
+        (self.env_id == env_id && self.env_path == env_path).then_some(&mut self.wtxn)
     }
 
     /// Reads an owned value from `db_name`, observing uncommitted writes in this transaction.
@@ -1702,33 +2033,18 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
         F: FnMut(&[u8], &[u8]) -> Result<(), LmdbError>,
     {
         let db = self.db(db_name)?;
-        let range = prefix_range(prefix, start_key);
-        let iter = db
-            .range(&self.wtxn, &range)
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed to range-walk {} db={} start={}",
-                    self.label,
-                    sanitize_for_log(db_name),
-                    key_for_log(start_key.max(prefix))
-                ),
-                source,
-            })?;
-        for row in iter {
-            let (key, value) = row.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed reading {} prefix-walk row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            visit(key, value)?;
-        }
-        Ok(())
+        walk_prefix_while_in_txn(
+            db,
+            &self.wtxn,
+            self.label,
+            db_name,
+            prefix,
+            start_key,
+            |key, value| {
+                visit(key, value)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
     }
 
     /// Deletes every row whose key starts with `prefix` in `O(1)` auxiliary memory.
@@ -1744,54 +2060,21 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
         &mut self,
         db_name: &str,
         prefix: &[u8],
-        mut on_delete: F,
+        on_delete: F,
     ) -> Result<usize, LmdbError>
     where
         F: FnMut(&[u8]) -> Result<(), LmdbError>,
     {
         let db = self.db(db_name)?;
-        let range = prefix_range(prefix, prefix);
-        let mut iter = db
-            .remap_data_type::<DecodeIgnore>()
-            .range_mut(&mut self.wtxn, &range)
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed opening {} prefix-delete cursor db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-        let mut deleted = 0usize;
-        while let Some(row) = iter.next() {
-            let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed reading {} prefix-delete row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            on_delete(key)?;
-            // SAFETY: `on_delete` borrows `key` with a higher-ranked lifetime
-            // scoped strictly to the call above, and `key` is never referenced
-            // again after `del_current`.
-            let removed = unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed deleting {} prefix row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if removed {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
+        delete_prefix_in_db(
+            db,
+            &mut self.wtxn,
+            self.label,
+            db_name,
+            prefix,
+            None,
+            on_delete,
+        )
     }
 
     /// Deletes at most `max_delete` keys starting with `prefix`, returning the
@@ -1803,52 +2086,19 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
         max_delete: usize,
     ) -> Result<Vec<Vec<u8>>, LmdbError> {
         let db = self.db(db_name)?;
-        if max_delete == 0 {
-            return Ok(Vec::new());
-        }
-        let range = prefix_range(prefix, prefix);
-        let mut iter = db
-            .remap_data_type::<DecodeIgnore>()
-            .range_mut(&mut self.wtxn, &range)
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed opening {} bounded prefix-delete cursor db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
         let mut removed_keys = Vec::with_capacity(max_delete.min(1024));
-        while removed_keys.len() < max_delete {
-            let Some(row) = iter.next() else {
-                break;
-            };
-            let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed reading {} bounded prefix-delete row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if !key.starts_with(prefix) {
-                break;
-            }
-            let owned_key = key.to_vec();
-            // SAFETY: `key` has been copied into `owned_key` and is no longer
-            // borrowed across `del_current`.
-            let removed = unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed deleting {} bounded prefix row db={}",
-                    self.label,
-                    sanitize_for_log(db_name)
-                ),
-                source,
-            })?;
-            if removed {
-                removed_keys.push(owned_key);
-            }
-        }
+        delete_prefix_in_db(
+            db,
+            &mut self.wtxn,
+            self.label,
+            db_name,
+            prefix,
+            Some(max_delete),
+            |key| {
+                removed_keys.push(key.to_vec());
+                Ok(())
+            },
+        )?;
         Ok(removed_keys)
     }
 
@@ -1884,13 +2134,7 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
     }
 
     fn db(&self, db_name: &str) -> Result<heed::Database<Bytes, Bytes>, LmdbError> {
-        self.dbs.get(db_name).copied().ok_or_else(|| {
-            LmdbError::InvalidKey(format!(
-                "unknown {} db {}",
-                self.label,
-                sanitize_for_log(db_name)
-            ))
-        })
+        lookup_db(self.dbs, self.label, db_name)
     }
 }
 
@@ -1904,6 +2148,7 @@ pub struct LmdbTimeseriesStore {
     db_name: String,
     db_id: u32,
     series_cache: Arc<RwLock<HashMap<String, u64>>>,
+    series_cache_capacity: usize,
     label: String,
     rotation_policy: RotationPolicy,
     durability: DurabilityMode,
@@ -1926,8 +2171,24 @@ impl std::fmt::Debug for LmdbTimeseriesStore {
 
 impl LmdbTimeseriesStore {
     /// Returns the underlying `WithoutTls` LMDB environment handle.
+    ///
+    /// Warning: mutating the `s2i:`/`i2s:`/`ni2:` dictionary tables directly
+    /// through this handle can stale the in-memory series-ID cache. Drop and
+    /// reopen the store or call [`Self::clear_series_cache`] after any direct
+    /// dictionary mutation.
     pub fn env(&self) -> &heed::Env<heed::WithoutTls> {
         &self.env
+    }
+
+    /// Evicts all entries from the in-memory `series_key -> series_id` cache.
+    ///
+    /// Call this after mutating dictionary metadata directly through
+    /// [`Self::env`], or drop and reopen the store handle.
+    pub fn clear_series_cache(&self) {
+        self.series_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Canonical directory this environment was opened at.
@@ -1962,7 +2223,7 @@ impl LmdbTimeseriesStore {
         label: impl Into<String>,
     ) -> Result<Self, LmdbError> {
         let label = label.into();
-        validate_db_name(&config.db_name, &label)?;
+        validate_timeseries_db_name(&config.db_name, &label)?;
         validate_env_limits(
             config.map_size_bytes,
             config.max_dbs,
@@ -1978,48 +2239,22 @@ impl LmdbTimeseriesStore {
                 "{label} RotationPolicy::Circular max_count must be >= 1"
             )));
         }
-
-        if let Some(journal) = migration_cutover_journal_path(root)
-            && fs::symlink_metadata(&journal).is_ok()
-        {
-            return Err(LmdbError::Validation(format!(
-                "unfinished migration cutover journal exists at {}; run migrations::recover_interrupted_migration before opening {}",
-                journal.display(),
-                root.display()
-            )));
-        }
+        let _migration_lock = acquire_optional_migration_shared_lock(root)?;
+        check_no_unfinished_migration_journal(root)?;
 
         fs::create_dir_all(root).map_err(|source| LmdbError::Io {
             context: format!("failed to create {label} dir {}", root.display()),
             source,
         })?;
 
-        let effective_max_dbs = config.max_dbs.saturating_add(INTERNAL_RESERVED_DBS);
-        let open_env = || {
-            // SAFETY: `heed` tracks canonicalized open paths in-process, our Unix
-            // guard additionally rejects different-path `(dev, ino)` double-opens,
-            // `WithoutTls` binds reader slots to transactions rather than OS
-            // threads, and limits are validated prior to open.
-            unsafe {
-                let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
-                opts.map_size(config.map_size_bytes)
-                    .max_dbs(effective_max_dbs)
-                    .max_readers(config.max_readers);
-                let flags = config.durability.env_flags();
-                if !flags.is_empty() {
-                    opts.flags(flags);
-                }
-                opts.open(root)
-            }
-            .map_err(|source| LmdbError::Heed {
-                context: format!("failed to open {label} env {}", root.display()),
-                source,
-            })
-        };
-        #[cfg(unix)]
-        let (env, open_guard) = open_env_with_identity_guard(root, open_env)?;
-        #[cfg(not(unix))]
-        let env = open_env()?;
+        let (env, _env_id, open_guard) = open_env_guarded(
+            root,
+            &label,
+            config.map_size_bytes,
+            config.max_dbs,
+            config.max_readers,
+            config.durability.env_flags(),
+        )?;
 
         env.clear_stale_readers()
             .map_err(|source| LmdbError::Heed {
@@ -2058,12 +2293,21 @@ impl LmdbTimeseriesStore {
             meta_db,
             config.supported_schema_epoch,
         )?;
+        // Invariant: `sc3:{db_id_be32}*` entries exist on disk iff the active
+        // rotation policy is `RotationPolicy::Circular { .. }`. Clearing on
+        // open guarantees transitioning out of and back into `Circular` can
+        // never inherit a stale counter.
+        if !matches!(config.rotation_policy, RotationPolicy::Circular { .. }) {
+            delete_series_counts_for_db(meta_db, &mut wtxn, db_id, &label)?;
+        }
 
         wtxn.commit().map_err(|source| LmdbError::Heed {
             context: format!("failed to commit {label} db init"),
             source,
         })?;
 
+        #[cfg(not(unix))]
+        let () = open_guard;
         Ok(Self {
             env,
             db,
@@ -2071,6 +2315,7 @@ impl LmdbTimeseriesStore {
             db_name: config.db_name,
             db_id,
             series_cache: Arc::new(RwLock::new(HashMap::new())),
+            series_cache_capacity: config.series_cache_capacity,
             label,
             rotation_policy: config.rotation_policy,
             durability: config.durability,
@@ -2197,71 +2442,123 @@ impl LmdbTimeseriesStore {
             &mut dyn FnMut(&[(u64, Vec<u8>)]) -> Result<(), LmdbError>,
         ) -> Result<bool, LmdbError>,
     {
+        self.replace_series_from_batches_inner(
+            series_key,
+            allow_empty_overwrite,
+            true,
+            |push_iter| {
+                let mut push_slice = |batch: &[(u64, Vec<u8>)]| -> Result<(), LmdbError> {
+                    let mut iter = batch.iter().map(|(ts, value)| (*ts, value.as_slice()));
+                    push_iter(&mut iter)
+                };
+                feed(&mut push_slice)
+            },
+        )
+    }
+
+    fn replace_series_from_batches_inner<F>(
+        &self,
+        series_key: &str,
+        allow_empty_overwrite: bool,
+        sync_after_commit: bool,
+        feed: F,
+    ) -> Result<usize, LmdbError>
+    where
+        F: FnOnce(
+            &mut dyn FnMut(&mut dyn Iterator<Item = (u64, &[u8])>) -> Result<(), LmdbError>,
+        ) -> Result<bool, LmdbError>,
+    {
         validate_series_key(series_key)?;
         let mut wtxn = self.env.write_txn().map_err(|source| LmdbError::Heed {
-            context: format!("failed to open {} restore write txn", self.label),
+            context: format!("failed to open {} replace write txn", self.label),
             source,
         })?;
 
-        let mut cleared = false;
         let mut resolved_series: Option<(u64, bool)> = None;
         let mut distinct_inserted = 0_u64;
         let mut total_input_rows = 0_usize;
-        let mut push_batch = |batch: &[(u64, Vec<u8>)]| -> Result<(), LmdbError> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let series_id = match resolved_series {
-                Some((id, _)) => id,
-                None => {
-                    let pair = self.resolve_or_alloc_series_id_in_wtxn(&mut wtxn, series_key)?;
-                    resolved_series = Some(pair);
-                    pair.0
+        let mut last_ts: Option<u64> = None;
+        let mut strictly_ascending = true;
+        let mut push_batch =
+            |batch: &mut dyn Iterator<Item = (u64, &[u8])>| -> Result<(), LmdbError> {
+                for (ts, value) in batch {
+                    let series_id = match resolved_series {
+                        Some((id, _)) => id,
+                        None => {
+                            let pair = self.resolve_series_id_for_write(
+                                &mut wtxn,
+                                series_key,
+                                |_, _, _| Ok(()),
+                            )?;
+                            let _ = delete_series_range_mut(
+                                &self.db,
+                                &mut wtxn,
+                                pair.0,
+                                series_key,
+                                0,
+                                u64::MAX,
+                                &self.label,
+                            )?;
+                            resolved_series = Some(pair);
+                            pair.0
+                        }
+                    };
+                    let key = encode_sample_key(series_id, ts);
+                    let existed = if strictly_ascending {
+                        match last_ts {
+                            None => {
+                                last_ts = Some(ts);
+                                false
+                            }
+                            Some(prev) if ts > prev => {
+                                last_ts = Some(ts);
+                                false
+                            }
+                            Some(_) => {
+                                strictly_ascending = false;
+                                self.db
+                                    .get(&wtxn, key.as_slice())
+                                    .map_err(|source| LmdbError::Heed {
+                                        context: format!(
+                                            "failed reading {} key {}",
+                                            self.label,
+                                            key_for_log(key.as_slice())
+                                        ),
+                                        source,
+                                    })?
+                                    .is_some()
+                            }
+                        }
+                    } else {
+                        self.db
+                            .get(&wtxn, key.as_slice())
+                            .map_err(|source| LmdbError::Heed {
+                                context: format!(
+                                    "failed reading {} key {}",
+                                    self.label,
+                                    key_for_log(key.as_slice())
+                                ),
+                                source,
+                            })?
+                            .is_some()
+                    };
+                    self.db
+                        .put(&mut wtxn, key.as_slice(), value)
+                        .map_err(|source| LmdbError::Heed {
+                            context: format!(
+                                "failed writing {} key {}",
+                                self.label,
+                                key_for_log(key.as_slice())
+                            ),
+                            source,
+                        })?;
+                    if !existed {
+                        distinct_inserted = distinct_inserted.saturating_add(1);
+                    }
+                    total_input_rows = total_input_rows.saturating_add(1);
                 }
+                Ok(())
             };
-            if !cleared {
-                let _ = delete_series_range_mut(
-                    &self.db,
-                    &mut wtxn,
-                    series_id,
-                    series_key,
-                    0,
-                    u64::MAX,
-                    &self.label,
-                )?;
-                cleared = true;
-            }
-            for (ts, value) in batch {
-                let key = encode_sample_key(series_id, *ts);
-                let existed = self
-                    .db
-                    .get(&wtxn, key.as_slice())
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!(
-                            "failed reading {} key {}",
-                            self.label,
-                            key_for_log(key.as_slice())
-                        ),
-                        source,
-                    })?
-                    .is_some();
-                self.db
-                    .put(&mut wtxn, key.as_slice(), value.as_slice())
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!(
-                            "failed writing {} key {}",
-                            self.label,
-                            key_for_log(key.as_slice())
-                        ),
-                        source,
-                    })?;
-                if !existed {
-                    distinct_inserted = distinct_inserted.saturating_add(1);
-                }
-                total_input_rows = total_input_rows.saturating_add(1);
-            }
-            Ok(())
-        };
 
         let completed = feed(&mut push_batch)?;
         if !completed {
@@ -2273,47 +2570,38 @@ impl LmdbTimeseriesStore {
             )));
         }
 
-        let (series_id, should_cache) = if !cleared {
-            let Some(existing_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
-                // Empty remote stream for a non-existent local series: do not allocate a series_id.
-                return Ok(0);
-            };
-            let has_local_rows =
-                latest_series_timestamp(&self.db, &wtxn, existing_id, &self.label)?.is_some();
-            if has_local_rows && !allow_empty_overwrite {
-                drop(wtxn);
-                return Err(LmdbError::Validation(format!(
-                    "refusing to overwrite non-empty local series {} with empty remote stream",
-                    sanitize_for_log(series_key)
-                )));
+        let (series_id, should_cache) = match resolved_series {
+            None => {
+                let Some(existing_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
+                    // Empty stream for a non-existent local series: do not allocate a series_id.
+                    return Ok(0);
+                };
+                let has_local_rows =
+                    latest_series_timestamp(&self.db, &wtxn, existing_id, &self.label)?.is_some();
+                if has_local_rows && !allow_empty_overwrite {
+                    drop(wtxn);
+                    return Err(LmdbError::Validation(format!(
+                        "refusing to overwrite non-empty local series {} with empty remote stream",
+                        sanitize_for_log(series_key)
+                    )));
+                }
+                if has_local_rows {
+                    let _ = delete_series_range_mut(
+                        &self.db,
+                        &mut wtxn,
+                        existing_id,
+                        series_key,
+                        0,
+                        u64::MAX,
+                        &self.label,
+                    )?;
+                }
+                (existing_id, false)
             }
-            if has_local_rows {
-                let _ = delete_series_range_mut(
-                    &self.db,
-                    &mut wtxn,
-                    existing_id,
-                    series_key,
-                    0,
-                    u64::MAX,
-                    &self.label,
-                )?;
-            }
-            (existing_id, false)
-        } else {
-            resolved_series.expect("cleared implies resolved_series is Some")
+            Some(pair) => pair,
         };
 
-        let known_count = if self.rotation_policy == RotationPolicy::Forever {
-            write_series_count(
-                &self.meta_db,
-                &mut wtxn,
-                self.db_id,
-                series_id,
-                0,
-                &self.label,
-            )?;
-            None
-        } else {
+        let known_count = if matches!(self.rotation_policy, RotationPolicy::Circular { .. }) {
             write_series_count(
                 &self.meta_db,
                 &mut wtxn,
@@ -2323,22 +2611,15 @@ impl LmdbTimeseriesStore {
                 &self.label,
             )?;
             Some(distinct_inserted)
+        } else {
+            None
         };
 
-        apply_rotation_policy(
-            self.db_id,
-            series_id,
-            series_key,
-            self.rotation_policy,
-            known_count,
-            &self.db,
-            &self.meta_db,
-            &mut wtxn,
-            self.label.as_str(),
-        )?;
+        let trim_ctx = self.trim_ctx(series_id, series_key);
+        apply_rotation_policy(&trim_ctx, self.rotation_policy, known_count, &mut wtxn)?;
         wtxn.commit().map_err(|source| LmdbError::Heed {
             context: format!(
-                "failed to commit {} restore for series_key={}",
+                "failed to commit {} replace for series_key={}",
                 self.label,
                 sanitize_for_log(series_key)
             ),
@@ -2347,7 +2628,7 @@ impl LmdbTimeseriesStore {
         if should_cache {
             self.cache_series_id(series_key, series_id);
         }
-        if self.durability != DurabilityMode::Sync {
+        if sync_after_commit && self.durability != DurabilityMode::Sync {
             self.force_sync()?;
         }
         Ok(total_input_rows)
@@ -2362,111 +2643,12 @@ impl LmdbTimeseriesStore {
     where
         I: IntoIterator<Item = (u64, &'a [u8])>,
     {
-        validate_series_key(series_key)?;
-        let mut iter = samples.into_iter().peekable();
-        let is_empty_input = iter.peek().is_none();
-
-        let mut wtxn = self.env.write_txn().map_err(|source| LmdbError::Heed {
-            context: format!("failed to open {} write txn", self.label),
-            source,
-        })?;
-
-        let (series_id, should_cache) = if is_empty_input {
-            let Some(existing_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
-                // Empty replace on a non-existent series must not allocate a series_id.
-                return Ok(());
-            };
-            (existing_id, false)
-        } else {
-            self.resolve_or_alloc_series_id_in_wtxn(&mut wtxn, series_key)?
-        };
-
-        let _ = delete_series_range_mut(
-            &self.db,
-            &mut wtxn,
-            series_id,
-            series_key,
-            0,
-            u64::MAX,
-            &self.label,
-        )?;
-
-        let mut inserted_count = 0_u64;
-        for (ts, value) in iter {
-            let key = encode_sample_key(series_id, ts);
-            let existed = self
-                .db
-                .get(&wtxn, key.as_slice())
-                .map_err(|source| LmdbError::Heed {
-                    context: format!(
-                        "failed reading {} key {}",
-                        self.label,
-                        key_for_log(key.as_slice())
-                    ),
-                    source,
-                })?
-                .is_some();
-            self.db
-                .put(&mut wtxn, key.as_slice(), value)
-                .map_err(|source| LmdbError::Heed {
-                    context: format!(
-                        "failed writing {} key {}",
-                        self.label,
-                        key_for_log(key.as_slice())
-                    ),
-                    source,
-                })?;
-            if !existed {
-                inserted_count += 1;
-            }
-        }
-        let known_count = if self.rotation_policy == RotationPolicy::Forever {
-            // Clear any stale counter written under a previous bounded policy so
-            // switching back later rebuilds lazily via `get_or_init_series_count`.
-            write_series_count(
-                &self.meta_db,
-                &mut wtxn,
-                self.db_id,
-                series_id,
-                0,
-                &self.label,
-            )?;
-            None
-        } else {
-            write_series_count(
-                &self.meta_db,
-                &mut wtxn,
-                self.db_id,
-                series_id,
-                inserted_count,
-                &self.label,
-            )?;
-            Some(inserted_count)
-        };
-
-        apply_rotation_policy(
-            self.db_id,
-            series_id,
-            series_key,
-            self.rotation_policy,
-            known_count,
-            &self.db,
-            &self.meta_db,
-            &mut wtxn,
-            self.label.as_str(),
-        )?;
-        wtxn.commit().map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed to commit {} history replace for series_key={}",
-                self.label,
-                sanitize_for_log(series_key)
-            ),
-            source,
-        })?;
-        if should_cache {
-            self.cache_series_id(series_key, series_id);
-        }
-        Ok(())
+        self.replace_series_from_batches_inner(series_key, true, false, |push| {
+            let mut iter = samples.into_iter();
+            push(&mut iter)?;
+            Ok(true)
+        })
+        .map(|_| ())
     }
 
     /// Upserts a single `(series_key, timestamp_ms)` sample, running
@@ -2487,15 +2669,13 @@ impl LmdbTimeseriesStore {
             source,
         })?;
 
-        let existing_id = self.resolve_existing_series_id(&wtxn, series_key)?;
-        if let Some(id) = existing_id {
-            self.check_future_skew(&wtxn, id, timestamp_ms)?;
-        }
-
-        let (series_id, should_cache) = match existing_id {
-            Some(id) => (id, !self.is_series_cached(series_key)),
-            None => self.resolve_or_alloc_series_id_in_wtxn(&mut wtxn, series_key)?,
-        };
+        let (series_id, should_cache) =
+            self.resolve_series_id_for_write(&mut wtxn, series_key, |this, txn, existing_id| {
+                if let Some(id) = existing_id {
+                    this.check_future_skew(txn, id, timestamp_ms)?;
+                }
+                Ok(())
+            })?;
         let key = encode_sample_key(series_id, timestamp_ms);
 
         let existing = self
@@ -2514,7 +2694,7 @@ impl LmdbTimeseriesStore {
             validate_existing(existing_bytes)?;
         }
 
-        let track_count = self.rotation_policy != RotationPolicy::Forever;
+        let track_count = matches!(self.rotation_policy, RotationPolicy::Circular { .. });
         let base_count = if track_count && is_new {
             Some(get_or_init_series_count(
                 &self.db,
@@ -2554,17 +2734,8 @@ impl LmdbTimeseriesStore {
             None
         };
 
-        apply_rotation_policy(
-            self.db_id,
-            series_id,
-            series_key,
-            self.rotation_policy,
-            known_count,
-            &self.db,
-            &self.meta_db,
-            &mut wtxn,
-            self.label.as_str(),
-        )?;
+        let trim_ctx = self.trim_ctx(series_id, series_key);
+        apply_rotation_policy(&trim_ctx, self.rotation_policy, known_count, &mut wtxn)?;
         wtxn.commit().map_err(|source| LmdbError::Heed {
             context: format!(
                 "failed to commit {} upsert for series_key={} ts={timestamp_ms}",
@@ -2615,15 +2786,12 @@ impl LmdbTimeseriesStore {
             source,
         })?;
 
-        let existing_id = self.resolve_existing_series_id(&wtxn, series_key)?;
-        self.check_batch_future_skew(&wtxn, existing_id, samples)?;
+        let (series_id, should_cache) =
+            self.resolve_series_id_for_write(&mut wtxn, series_key, |this, txn, existing_id| {
+                this.check_batch_future_skew(txn, existing_id, samples)
+            })?;
 
-        let (series_id, should_cache) = match existing_id {
-            Some(id) => (id, !self.is_series_cached(series_key)),
-            None => self.resolve_or_alloc_series_id_in_wtxn(&mut wtxn, series_key)?,
-        };
-
-        let track_count = self.rotation_policy != RotationPolicy::Forever;
+        let track_count = matches!(self.rotation_policy, RotationPolicy::Circular { .. });
         let mut count = if track_count {
             Some(get_or_init_series_count(
                 &self.db,
@@ -2680,17 +2848,8 @@ impl LmdbTimeseriesStore {
             )?;
         }
 
-        apply_rotation_policy(
-            self.db_id,
-            series_id,
-            series_key,
-            self.rotation_policy,
-            count,
-            &self.db,
-            &self.meta_db,
-            &mut wtxn,
-            self.label.as_str(),
-        )?;
+        let trim_ctx = self.trim_ctx(series_id, series_key);
+        apply_rotation_policy(&trim_ctx, self.rotation_policy, count, &mut wtxn)?;
         wtxn.commit().map_err(|source| LmdbError::Heed {
             context: format!(
                 "failed to commit {} batch upsert for series_key={}",
@@ -2722,7 +2881,7 @@ impl LmdbTimeseriesStore {
         let Some(series_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
             return Ok(());
         };
-        let count = if self.rotation_policy != RotationPolicy::Forever {
+        let count = if matches!(self.rotation_policy, RotationPolicy::Circular { .. }) {
             Some(get_or_init_series_count(
                 &self.db,
                 &self.meta_db,
@@ -2824,7 +2983,7 @@ impl LmdbTimeseriesStore {
         let Some(series_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
             return Ok(0);
         };
-        let count = if self.rotation_policy != RotationPolicy::Forever {
+        let count = if matches!(self.rotation_policy, RotationPolicy::Circular { .. }) {
             Some(get_or_init_series_count(
                 &self.db,
                 &self.meta_db,
@@ -2877,15 +3036,28 @@ impl LmdbTimeseriesStore {
         Ok(deleted)
     }
 
-    fn is_series_cached(&self, series_key: &str) -> bool {
-        self.series_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(series_key)
+    fn trim_ctx<'a>(&'a self, series_id: u64, series_key: &'a str) -> TrimCtx<'a> {
+        TrimCtx {
+            db_id: self.db_id,
+            series_id,
+            series_key,
+            db: &self.db,
+            meta_db: &self.meta_db,
+            label: self.label.as_str(),
+        }
     }
 
     fn cache_series_id(&self, series_key: &str, series_id: u64) {
+        if self.series_cache_capacity == 0 {
+            return;
+        }
         let mut cache = self.series_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= self.series_cache_capacity
+            && !cache.contains_key(series_key)
+            && let Some(evict_key) = cache.keys().next().cloned()
+        {
+            cache.remove(&evict_key);
+        }
         cache.insert(series_key.to_string(), series_id);
     }
 
@@ -2906,33 +3078,48 @@ impl LmdbTimeseriesStore {
         read_s2i(&self.meta_db, txn, self.db_id, series_key, &self.label)
     }
 
-    /// Resolves an existing series ID or allocates a new one inside `wtxn`.
+    /// Resolves an existing series ID or allocates a new one inside `wtxn`,
+    /// acquiring `series_cache.read()` and probing `s2i:` at most once.
+    ///
+    /// Runs `skew_check` with `existing_id` *before* allocating a new ID so a
+    /// rejected write never leaves an empty dictionary entry.
     ///
     /// Returns `(series_id, should_cache)`. Callers MUST insert into
     /// `self.series_cache` strictly after `wtxn.commit()` succeeds so an
     /// aborted transaction can never poison the in-memory cache.
-    fn resolve_or_alloc_series_id_in_wtxn(
+    fn resolve_series_id_for_write(
         &self,
         wtxn: &mut heed::RwTxn<'_>,
         series_key: &str,
+        skew_check: impl FnOnce(&Self, &heed::RwTxn<'_>, Option<u64>) -> Result<(), LmdbError>,
     ) -> Result<(u64, bool), LmdbError> {
-        if let Some(id) = self
+        let cached = self
             .series_cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(series_key)
-            .copied()
-        {
-            return Ok((id, false));
+            .copied();
+        let (existing_id, was_cached) = match cached {
+            Some(id) => (Some(id), true),
+            None => (
+                read_s2i(&self.meta_db, wtxn, self.db_id, series_key, &self.label)?,
+                false,
+            ),
+        };
+        skew_check(self, wtxn, existing_id)?;
+        match existing_id {
+            Some(id) => Ok((id, !was_cached)),
+            None => {
+                let id = alloc_series_id_in_wtxn(
+                    &self.meta_db,
+                    wtxn,
+                    self.db_id,
+                    series_key,
+                    &self.label,
+                )?;
+                Ok((id, true))
+            }
         }
-        let id = get_or_create_series_id_in_wtxn(
-            &self.meta_db,
-            wtxn,
-            self.db_id,
-            series_key,
-            &self.label,
-        )?;
-        Ok((id, true))
     }
 
     fn check_future_skew(
@@ -3051,6 +3238,17 @@ fn validate_db_name(name: &str, label: &str) -> Result<(), LmdbError> {
     Ok(())
 }
 
+fn validate_timeseries_db_name(name: &str, label: &str) -> Result<(), LmdbError> {
+    validate_db_name(name, label)?;
+    if name.len() > MAX_TIMESERIES_DB_NAME_BYTES {
+        return Err(LmdbError::Validation(format!(
+            "{label} timeseries DB name length {} exceeds max {MAX_TIMESERIES_DB_NAME_BYTES} bytes",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_multi_db_names(names: &[String], label: &str) -> Result<(), LmdbError> {
     if names.is_empty() {
         return Err(LmdbError::Validation(
@@ -3081,7 +3279,7 @@ fn validate_env_counts(
             "{label} max_readers must be >= 1"
         )));
     }
-    if (max_dbs as usize) < required_user_dbs || max_dbs > u32::MAX - 4 {
+    if (max_dbs as usize) < required_user_dbs || max_dbs > u32::MAX - INTERNAL_RESERVED_DBS {
         return Err(LmdbError::Validation(format!(
             "{label} max_dbs ({max_dbs}) cannot accommodate {required_user_dbs} named DB(s)"
         )));
@@ -3168,24 +3366,7 @@ pub(crate) fn write_env_schema_meta_for_db<T>(
     db_name: &str,
     meta: EnvSchemaMeta,
 ) -> Result<(), LmdbError> {
-    // Round-trip through decode check invariants via explicit field validation.
-    if meta.format_version != SCHEMA_FORMAT_VERSION {
-        return Err(LmdbError::Validation(format!(
-            "unsupported LMDB schema metadata format version {}; expected {SCHEMA_FORMAT_VERSION}",
-            meta.format_version
-        )));
-    }
-    if meta.db_id == 0 {
-        return Err(LmdbError::Validation(
-            "invalid LMDB schema metadata: db_id must be >= 1".to_string(),
-        ));
-    }
-    if meta.min_reader_epoch > meta.schema_epoch {
-        return Err(LmdbError::Validation(format!(
-            "invalid LMDB schema metadata: min_reader_epoch ({}) > schema_epoch ({})",
-            meta.min_reader_epoch, meta.schema_epoch
-        )));
-    }
+    meta.validate()?;
     let required_next = meta.db_id.checked_add(1).ok_or_else(|| {
         LmdbError::Validation("LMDB db_id allocator exhausted (u32::MAX)".to_string())
     })?;
@@ -3213,7 +3394,6 @@ pub(crate) fn write_env_schema_meta_for_db<T>(
 }
 
 #[cfg(feature = "migrations")]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn alloc_or_get_db_id_in_wtxn<T>(
     env: &heed::Env<T>,
     wtxn: &mut heed::RwTxn<'_>,
@@ -3257,28 +3437,6 @@ pub(crate) fn alloc_or_get_db_id_in_wtxn<T>(
 }
 
 #[cfg(feature = "migrations")]
-#[allow(dead_code)]
-pub(crate) fn lookup_series_id_in_txn<T>(
-    env: &heed::Env<T>,
-    rtxn: &heed::RoTxn<'_>,
-    db_id: u32,
-    series_key: &str,
-) -> Result<Option<u64>, LmdbError> {
-    validate_series_key(series_key)?;
-    let Some(meta_db) = env
-        .open_database::<Bytes, Bytes>(rtxn, Some(META_DB_NAME))
-        .map_err(|source| LmdbError::Heed {
-            context: "failed probing LMDB schema meta database".to_string(),
-            source,
-        })?
-    else {
-        return Ok(None);
-    };
-    read_s2i(&meta_db, rtxn, db_id, series_key, "dictionary-lookup")
-}
-
-#[cfg(feature = "migrations")]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn get_or_create_series_id_raw<T>(
     env: &heed::Env<T>,
     wtxn: &mut heed::RwTxn<'_>,
@@ -3296,7 +3454,6 @@ pub(crate) fn get_or_create_series_id_raw<T>(
 }
 
 #[cfg(feature = "migrations")]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_series_count_raw<T>(
     env: &heed::Env<T>,
     wtxn: &mut heed::RwTxn<'_>,
@@ -3314,7 +3471,6 @@ pub(crate) fn write_series_count_raw<T>(
 }
 
 #[cfg(feature = "migrations")]
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::type_complexity)]
 pub(crate) fn load_verified_series_dictionary<T>(
     env: &heed::Env<T>,
@@ -3648,6 +3804,11 @@ const fn i2s_key(db_id: u32, series_id: u64) -> [u8; 16] {
     ]
 }
 
+const fn series_count_db_prefix(db_id: u32) -> [u8; 8] {
+    let d = db_id.to_be_bytes();
+    [b's', b'c', b'3', b':', d[0], d[1], d[2], d[3]]
+}
+
 const fn series_count_meta_key(db_id: u32, series_id: u64) -> [u8; 16] {
     let d = db_id.to_be_bytes();
     let s = series_id.to_be_bytes();
@@ -3655,6 +3816,25 @@ const fn series_count_meta_key(db_id: u32, series_id: u64) -> [u8; 16] {
         b's', b'c', b'3', b':', d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3], s[4], s[5], s[6],
         s[7],
     ]
+}
+
+fn delete_series_counts_for_db(
+    meta_db: heed::Database<Bytes, Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    db_id: u32,
+    label: &str,
+) -> Result<(), LmdbError> {
+    let prefix = series_count_db_prefix(db_id);
+    delete_prefix_in_db(
+        meta_db,
+        wtxn,
+        label,
+        META_DB_NAME,
+        &prefix,
+        None,
+        |_| Ok(()),
+    )
+    .map(|_| ())
 }
 
 fn read_next_series_id(
@@ -3723,6 +3903,7 @@ fn read_s2i(
     Ok(Some(id))
 }
 
+#[cfg(feature = "migrations")]
 fn get_or_create_series_id_in_wtxn(
     meta_db: &heed::Database<Bytes, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
@@ -3733,6 +3914,16 @@ fn get_or_create_series_id_in_wtxn(
     if let Some(id) = read_s2i(meta_db, wtxn, db_id, series_key, label)? {
         return Ok(id);
     }
+    alloc_series_id_in_wtxn(meta_db, wtxn, db_id, series_key, label)
+}
+
+fn alloc_series_id_in_wtxn(
+    meta_db: &heed::Database<Bytes, Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    db_id: u32,
+    series_key: &str,
+    label: &str,
+) -> Result<u64, LmdbError> {
     let series_id = read_next_series_id(meta_db, wtxn, db_id, label)?.unwrap_or(1);
     let next_id = series_id.checked_add(1).ok_or_else(|| {
         LmdbError::Validation(format!(
@@ -3960,7 +4151,6 @@ pub(crate) const fn series_id_bounds(
     )
 }
 
-#[allow(dead_code)]
 pub(crate) fn decode_sample_key(key: &[u8]) -> Result<(u64, u64), LmdbError> {
     if key.len() != 16 {
         return Err(LmdbError::InvalidKey(format!(
@@ -3991,60 +4181,46 @@ pub(crate) fn decode_sample_key_for_series(
     Ok(timestamp_ms)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_rotation_policy(
+struct TrimCtx<'a> {
     db_id: u32,
     series_id: u64,
-    series_key: &str,
+    series_key: &'a str,
+    db: &'a heed::Database<Bytes, Bytes>,
+    meta_db: &'a heed::Database<Bytes, Bytes>,
+    label: &'a str,
+}
+
+fn apply_rotation_policy(
+    ctx: &TrimCtx<'_>,
     policy: RotationPolicy,
     known_count: Option<u64>,
-    db: &heed::Database<Bytes, Bytes>,
-    meta_db: &heed::Database<Bytes, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
-    label: &str,
 ) -> Result<(), LmdbError> {
     match policy {
         RotationPolicy::Forever => Ok(()),
-        RotationPolicy::Circular { max_count } => trim_to_max_count(
-            db_id,
-            series_id,
-            series_key,
-            max_count,
-            known_count,
-            db,
-            meta_db,
-            wtxn,
-            label,
-        ),
-        RotationPolicy::MaxAgeMs { max_age_ms } => trim_to_max_age(
-            db_id,
-            series_id,
-            series_key,
-            max_age_ms,
-            known_count,
-            db,
-            meta_db,
-            wtxn,
-            label,
-        ),
+        RotationPolicy::Circular { max_count } => {
+            trim_to_max_count(ctx, max_count, known_count, wtxn)
+        }
+        RotationPolicy::MaxAgeMs { max_age_ms } => trim_to_max_age(ctx, max_age_ms, wtxn),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trim_to_max_count(
-    db_id: u32,
-    series_id: u64,
-    series_key: &str,
+    ctx: &TrimCtx<'_>,
     max_count: usize,
     known_count: Option<u64>,
-    db: &heed::Database<Bytes, Bytes>,
-    meta_db: &heed::Database<Bytes, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
-    label: &str,
 ) -> Result<(), LmdbError> {
     let current_count = match known_count {
         Some(count) => count,
-        None => get_or_init_series_count(db, meta_db, wtxn, db_id, series_id, label)?,
+        None => get_or_init_series_count(
+            ctx.db,
+            ctx.meta_db,
+            wtxn,
+            ctx.db_id,
+            ctx.series_id,
+            ctx.label,
+        )?,
     };
     let max_count_u64 = max_count as u64;
     if current_count <= max_count_u64 {
@@ -4052,35 +4228,39 @@ fn trim_to_max_count(
     }
 
     let excess = current_count - max_count_u64;
-    let (min_key, max_key) = series_id_bounds(series_id, 0, u64::MAX);
+    let (min_key, max_key) = series_id_bounds(ctx.series_id, 0, u64::MAX);
     let range = (
         Bound::Included(min_key.as_slice()),
         Bound::Included(max_key.as_slice()),
     );
     let mut trimmed = 0_u64;
+    let mut hit_eof = false;
     {
-        let mut iter = db
+        let mut iter = ctx
+            .db
             .remap_data_type::<DecodeIgnore>()
             .range_mut(wtxn, &range)
             .map_err(|source| LmdbError::Heed {
                 context: format!(
-                    "failed to scan {label} rows for trim series_key={}",
-                    sanitize_for_log(series_key)
+                    "failed to scan {} rows for trim series_key={}",
+                    ctx.label,
+                    sanitize_for_log(ctx.series_key)
                 ),
                 source,
             })?;
         while trimmed < excess {
             let Some(row) = iter.next() else {
+                hit_eof = true;
                 break;
             };
             let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                context: format!("failed reading {label} trim row"),
+                context: format!("failed reading {} trim row", ctx.label),
                 source,
             })?;
-            let _ = decode_sample_key_for_series(key, series_id)?;
+            let _ = decode_sample_key_for_series(key, ctx.series_id)?;
             // SAFETY: `key` is not referenced across or after `del_current`.
             if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                context: format!("failed deleting trimmed {label} row"),
+                context: format!("failed deleting trimmed {} row", ctx.label),
                 source,
             })? {
                 trimmed += 1;
@@ -4088,29 +4268,29 @@ fn trim_to_max_count(
         }
     }
 
+    // Self-heal artificially inflated `sc3:` counters: hitting EOF before
+    // `excess` rows were deleted means the series is now empty, so clear `sc3:`.
+    let next_count = if hit_eof {
+        0
+    } else {
+        current_count.saturating_sub(trimmed)
+    };
     write_series_count(
-        meta_db,
+        ctx.meta_db,
         wtxn,
-        db_id,
-        series_id,
-        current_count.saturating_sub(trimmed),
-        label,
+        ctx.db_id,
+        ctx.series_id,
+        next_count,
+        ctx.label,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn trim_to_max_age(
-    db_id: u32,
-    series_id: u64,
-    series_key: &str,
+    ctx: &TrimCtx<'_>,
     max_age_ms: u64,
-    known_count: Option<u64>,
-    db: &heed::Database<Bytes, Bytes>,
-    meta_db: &heed::Database<Bytes, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
-    label: &str,
 ) -> Result<(), LmdbError> {
-    let Some(latest) = latest_series_timestamp(db, wtxn, series_id, label)? else {
+    let Some(latest) = latest_series_timestamp(ctx.db, wtxn, ctx.series_id, ctx.label)? else {
         return Ok(());
     };
     let cutoff = latest.saturating_sub(max_age_ms);
@@ -4118,55 +4298,37 @@ fn trim_to_max_age(
         return Ok(());
     }
 
-    let current_count = match known_count {
-        Some(count) => count,
-        None => get_or_init_series_count(db, meta_db, wtxn, db_id, series_id, label)?,
-    };
-    let (min_key, max_key) = series_id_bounds(series_id, 0, cutoff - 1);
+    let (min_key, max_key) = series_id_bounds(ctx.series_id, 0, cutoff - 1);
     let range = (
         Bound::Included(min_key.as_slice()),
         Bound::Included(max_key.as_slice()),
     );
-    let mut trimmed = 0_u64;
-    {
-        let mut iter = db
-            .remap_data_type::<DecodeIgnore>()
-            .range_mut(wtxn, &range)
-            .map_err(|source| LmdbError::Heed {
-                context: format!(
-                    "failed to scan {label} rows for age trim series_key={}",
-                    sanitize_for_log(series_key)
-                ),
-                source,
-            })?;
-        while let Some(row) = iter.next() {
-            let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                context: format!("failed reading {label} age trim row"),
-                source,
-            })?;
-            let ts = decode_sample_key_for_series(key, series_id)?;
-            if ts >= cutoff {
-                break;
-            }
-            // SAFETY: `key` is no longer referenced once `ts` is decoded.
-            if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                context: format!("failed deleting age-trimmed {label} row"),
-                source,
-            })? {
-                trimmed += 1;
-            }
+    let mut iter = ctx
+        .db
+        .remap_data_type::<DecodeIgnore>()
+        .range_mut(wtxn, &range)
+        .map_err(|source| LmdbError::Heed {
+            context: format!(
+                "failed to scan {} rows for age trim series_key={}",
+                ctx.label,
+                sanitize_for_log(ctx.series_key)
+            ),
+            source,
+        })?;
+    while let Some(row) = iter.next() {
+        let (key, ()) = row.map_err(|source| LmdbError::Heed {
+            context: format!("failed reading {} age trim row", ctx.label),
+            source,
+        })?;
+        let ts = decode_sample_key_for_series(key, ctx.series_id)?;
+        if ts >= cutoff {
+            break;
         }
-    }
-
-    if trimmed > 0 {
-        write_series_count(
-            meta_db,
-            wtxn,
-            db_id,
-            series_id,
-            current_count.saturating_sub(trimmed),
-            label,
-        )?;
+        // SAFETY: `key` is no longer referenced once `ts` is decoded.
+        let _ = unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
+            context: format!("failed deleting age-trimmed {} row", ctx.label),
+            source,
+        })?;
     }
     Ok(())
 }
@@ -4281,7 +4443,15 @@ fn key_for_log(key: &[u8]) -> String {
     {
         return as_utf8.to_string();
     }
-    format!("0x{}", hex_lower(key))
+    if key.len() > MAX_LOG_KEY_HEX_BYTES {
+        format!(
+            "0x{}...({} bytes)",
+            hex_lower(&key[..MAX_LOG_KEY_HEX_BYTES]),
+            key.len()
+        )
+    } else {
+        format!("0x{}", hex_lower(key))
+    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -4737,6 +4907,46 @@ mod tests {
             key_for_log(b"injected\nline"),
             "0x696e6a65637465640a6c696e65"
         );
+        let long_bin = vec![0xab_u8; 100];
+        let logged = key_for_log(&long_bin);
+        assert!(logged.starts_with("0x"));
+        assert!(logged.ends_with("...(100 bytes)"));
+        assert_eq!(
+            logged.len(),
+            2 + MAX_LOG_KEY_HEX_BYTES * 2 + "...(100 bytes)".len()
+        );
+    }
+
+    #[test]
+    fn write_txn_for_env_id_matches_same_env_and_rejects_other_env() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let store_a = LmdbMultiDbStore::open(
+            dir_a.path(),
+            MultiDbStoreConfig::new(["db1"]),
+            "env-id-test-a",
+        )
+        .expect("open a");
+        let store_b = LmdbMultiDbStore::open(
+            dir_b.path(),
+            MultiDbStoreConfig::new(["db1"]),
+            "env-id-test-b",
+        )
+        .expect("open b");
+        let id_a = store_a.env_identity();
+        let path_a = store_a.env_path().to_path_buf();
+        let id_b = store_b.env_identity();
+        let path_b = store_b.env_path().to_path_buf();
+
+        store_a
+            .write_transaction(|txn| {
+                assert!(txn.write_txn_for_env_id(id_a, &path_a).is_some());
+                assert!(txn.write_txn_for_env_id(id_b, &path_b).is_none());
+                assert!(txn.write_txn_for_env_id(id_b, &path_a).is_none());
+                assert!(txn.write_txn_for_env_id(id_a, &path_b).is_none());
+                Ok(())
+            })
+            .expect("verify write_txn_for_env_id");
     }
 
     #[cfg(feature = "postgres-sync")]

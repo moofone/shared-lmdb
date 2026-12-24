@@ -89,7 +89,7 @@ store.read_transaction(|tx| {
   - `ni2:{db_id_be32}` (8 bytes) -> `u64` LE monotonic `next_series_id` (`>= 1`).
   - `s2i:{db_id_be32}{series_key}` (`<= 511` bytes) -> `u64` BE `series_id` (cached in memory **only after `wtxn.commit()` succeeds**; reads, deletes, and empty `replace_history` on unseen series never allocate dictionary entries).
   - `i2s:{db_id_be32}{series_id_be64}` (16 bytes) -> UTF-8 `series_key` bytes.
-  - `sc3:{db_id_be32}{series_id_be64}` (16 bytes) -> `u64` LE sample count for `Circular` and `MaxAgeMs` (deleted when `count == 0`; skipped completely under `RotationPolicy::Forever`).
+  - `sc3:{db_id_be32}{series_id_be64}` (16 bytes) -> `u64` LE sample count maintained **exclusively** for `RotationPolicy::Circular` (deleted when `count == 0`; `Forever` and `MaxAgeMs` perform zero `sc3:` reads/writes, and opening non-`Circular` clears any stale `sc3:` entries automatically).
 - `series_key` validation enforces non-empty UTF-8 with no interior NUL bytes (`\0`) and maximum length **`MAX_SERIES_KEY_BYTES` (`503` bytes)** so `s2i:{db_id_be32}{series_key}` fits within LMDB's 511-byte key limit.
 
 ## Durability Modes
@@ -108,14 +108,15 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 
 `Clone + Send + Sync` (uses `heed::WithoutTls`; reader slots are released when transactions drop, and stale readers are cleared on open).
 
-- Lifecycle: `open`, `env`, `env_path`, `durability`, `force_sync`, `prepare_for_closing`
-- Config helpers: `StoreConfig::new`, `with_durability`, `with_on_disk_map_size`, `with_supported_schema_epoch`, `with_max_future_skew_ms`
+- Lifecycle: `open`, `env`, `env_path`, `durability`, `force_sync`, `clear_series_cache`, `prepare_for_closing`
+- Config helpers: `StoreConfig::new`, `with_durability`, `with_series_cache_capacity` (default `DEFAULT_SERIES_CACHE_CAPACITY = 65_536`), `with_supported_schema_epoch`, `with_max_future_skew_ms`
+- Limits: `MAX_SERIES_KEY_BYTES` (`503` bytes), `MAX_TIMESERIES_DB_NAME_BYTES` (`507` bytes, leaving `4` bytes for the `sm2:` prefix)
 - Writes: `upsert_sample`, `upsert_batch`, `upsert_batch_refs`, `replace_history`, `delete_range`, `delete_timestamps_batch`
 - Reads: `load_from`, `load_from_with_limit`, `walk_from`, `max_timestamp`
 - Retention (`RotationPolicy`):
-  - `Forever` — retain all samples (`upsert_*` and `delete_*` skip counter I/O; `replace_history` removes any stale counter)
-  - `Circular { max_count }` — keep newest `max_count` samples per series (`max_count >= 1` enforced at `open()`; `O(log N + excess)` via `sc3:{db_id_be32}{series_id_be64}` counters in `__shared_lmdb_meta`; zero-count entries are deleted)
-  - `MaxAgeMs { max_age_ms }` — evict samples older than `max_ts - max_age_ms` per series (`O(log N + expired)` reverse-tail seek + range delete); pair with `StoreConfig::with_max_future_skew_ms` to reject runaway future timestamps
+  - `Forever` — retain all samples (zero `sc3:` reads/writes; stale `sc3:` cleared on `open()`)
+  - `Circular { max_count }` — keep newest `max_count` samples per series (`max_count >= 1` enforced at `open()`; `O(log N + excess)` via `sc3:{db_id_be32}{series_id_be64}` counters in `__shared_lmdb_meta`; zero-count entries are deleted and `trim_to_max_count` self-heals on unexpected cursor EOF)
+  - `MaxAgeMs { max_age_ms }` — evict samples older than `max_ts - max_age_ms` per series (`O(log N + expired)` reverse-tail seek + range delete; zero `sc3:` reads/writes; pair with `StoreConfig::with_max_future_skew_ms` to reject runaway future timestamps)
 
 ### `LmdbMultiDbStore`
 
@@ -131,12 +132,12 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 ### `replication` & `replication_store::ReplicatedLmdbStore`
 
 - Protocol & types: `ActiveReplicatorState`, `PassiveReplicaState`, `ClusterMembership`, `PreparedRecord`, `ReplicaAck`, `AckAuthenticator`, `CommitProof` (`BTreeSet<ReplicaId>` with `u16` IDs, `(leader_epoch, index, record_hash)` binding, and writer self-ack exclusion via `effective_ack_count_excluding`), `InFlightCommitGuard`, `SafeShutdownPlan`, `TrafficDrain`, `InMemoryTrafficDrain`, `InMemoryCommittedLog`
-- Two-phase flow: `ActiveReplicatorState::prepare_payload` -> passive ack collection / verification -> `ActiveReplicatorState::finalize_prepared`
-- Catch-up: `FetchOutcome::Batch` and `FetchOutcome::SnapshotRequired` (when older log entries have been compacted away)
+- Two-phase flow: `ActiveReplicatorState::prepare_payload` -> passive `validate_prepared` / `stage_prepared_atomic` & ack collection -> `ActiveReplicatorState::finalize_prepared` -> `confirm_staged_committed_atomic` (or `discard_staged_from` on abort)
+- Catch-up: `FetchOutcome::Batch` and `FetchOutcome::SnapshotRequired` (when older log entries have been compacted away); bounded fetches via `fetch_after_with_byte_limit` (`DEFAULT_MAX_FETCH_BATCH_BYTES = 64 MiB`)
 - Persistent adapter (`replication_store::ReplicatedLmdbStore`):
   - Internal DBs: `__shared_lmdb_repl_meta` (`REPL_META_DB_NAME`) and `__shared_lmdb_repl_log` (`REPL_LOG_DB_NAME`)
-  - Operations: `open`, `from_store`, `fence_active`, `prepare_write`, `commit_prepared_atomic`, `execute_active_write`, `apply_prepared_atomic`, `confirm_staged_committed_atomic`, `apply_committed_batch_atomic`, `trim_log_before`, `install_snapshot_atomic`, `install_snapshot_from_db_atomic`, `restore_passive_state`, `mark_diverged`, `mark_operator_recovery_required`, `clear_persisted_readiness`
-  - Syncs automatically via `force_sync()` under non-`Sync` durability modes before returning fencing handles, passive acks, or commit confirmations
+  - Operations: `open`, `from_store`, `read` / `read_transaction` (readiness-gated), `fence_active` (rejects pending `staged:` proposals with `ReplicationError::PendingStagedProposals`), `prepare_write`, `commit_prepared_atomic`, `execute_active_write`, `stage_prepared_atomic`, `confirm_staged_committed_atomic`, `discard_staged_from`, `apply_committed_batch_atomic`, `fetch_after_with_byte_limit`, `trim_log_before`, `install_snapshot_atomic`, `install_snapshot_from_db_atomic`, `restore_passive_state` (preserves sticky `OperatorRecoveryRequired`), `mark_diverged`, `mark_operator_recovery_required`, `clear_persisted_readiness`
+  - Syncs automatically via `force_sync()` under non-`Sync` durability modes before returning fencing handles, passive acks, or commit confirmations (returning `ReplicationStoreError::SyncAfterCommit` if post-commit `force_sync()` fails)
 
 ### `migrations` *(feature `migrations`)*
 
@@ -148,7 +149,7 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 ### `postgres_sync` *(feature `postgres-sync`)*
 
 - Schema & sync: `ensure_timeseries_schema`, `sync_series_to_postgres` (canonical table OID `pg_advisory_xact_lock`, single-`RoTxn` preflight + streaming chunks)
-- Restore: `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (server-side `NO SCROLL CURSOR`, single atomic LMDB `RwTxn` with `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability)
+- Restore: `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Transaction::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready, `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability)
 - Guardrails: verbatim `series_key` validation, `allow_empty_overwrite` (default `false`) enforced in **both** sync and restore directions
 
 ## Feature Flags
@@ -156,11 +157,11 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 | Flag | Default | Description |
 |---|---|---|
 | *(default)* | yes | Empty default feature set (`LmdbTimeseriesStore`, `LmdbMultiDbStore`, `replication`, `replication_store`) |
-| `postgres-sync` | no | Async PostgreSQL sync/restore (`tokio-postgres`, `tokio` `rt`+`sync`) |
+| `postgres-sync` | no | Async PostgreSQL sync/restore (`tokio-postgres`, `tokio` `rt`+`sync`, `futures-core`) |
 | `migrations` | no | Shadow-env schema migration runner, advisory locking, cutover journal, audit manifests |
 | `migrations-test` | no | Enables `migrations` + `migrations::test_harness::run_fixture_corpus` |
 
-Note: `max_dbs` in `StoreConfig` and `MultiDbStoreConfig` specifies **user-visible** named databases; `INTERNAL_RESERVED_DBS` (`2`) is added transparently for internal metadata/audit/replication DBs. User DB names cannot start with `__shared_lmdb_`.
+Note: `max_dbs` in `StoreConfig` and `MultiDbStoreConfig` specifies **user-visible** named databases; `INTERNAL_RESERVED_DBS` (`4`) is added transparently for `__shared_lmdb_meta`, `__shared_lmdb_migration_audit`, `__shared_lmdb_repl_meta`, and `__shared_lmdb_repl_log`. User DB names cannot start with `__shared_lmdb_`, and all store `open` entrypoints (`LmdbTimeseriesStore` and `LmdbMultiDbStore`) enforce the unfinished `.migration.journal` and active `.migration.lock` guard.
 
 ## Documentation
 

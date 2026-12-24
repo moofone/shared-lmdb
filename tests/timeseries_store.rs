@@ -8,8 +8,9 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 use proptest::prelude::*;
 use shared_lmdb::{
-    DurabilityMode, LmdbError, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME,
-    RotationPolicy, StoreConfig, heed, resolve_data_dir,
+    DurabilityMode, LmdbError, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES,
+    MAX_TIMESERIES_DB_NAME_BYTES, META_DB_NAME, RotationPolicy, StoreConfig, heed,
+    resolve_data_dir,
 };
 
 fn temp_dir(name: &str) -> tempfile::TempDir {
@@ -100,6 +101,60 @@ fn encode_sc3_key(db_id: u32, series_id: u64) -> [u8; 16] {
     key[4..8].copy_from_slice(&db_id.to_be_bytes());
     key[8..16].copy_from_slice(&series_id.to_be_bytes());
     key
+}
+
+fn open_raw_ro(root: &Path) -> heed::Env {
+    // SAFETY: callers drop any existing store handle for `root` first.
+    unsafe {
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.max_dbs(8).flags(heed::EnvFlags::READ_ONLY);
+        opts.open(root)
+    }
+    .expect("open raw read-only env")
+}
+
+fn open_raw_rw(root: &Path) -> heed::Env {
+    // SAFETY: callers own `root` and dropped any prior handle.
+    unsafe {
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.max_dbs(8);
+        opts.open(root)
+    }
+    .expect("open raw read-write env")
+}
+
+fn count_sc3_on_disk(root: &Path) -> usize {
+    let env = open_raw_ro(root);
+    let rtxn = env.read_txn().expect("rtxn");
+    let Some(meta_db) = env
+        .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
+        .expect("open meta")
+    else {
+        return 0;
+    };
+    meta_db
+        .iter(&rtxn)
+        .expect("iter meta")
+        .filter(|r| r.as_ref().unwrap().0.starts_with(b"sc3:"))
+        .count()
+}
+
+fn count_sc3_in_env(env: &heed::Env<heed::WithoutTls>, db_id: u32) -> usize {
+    let rtxn = env.read_txn().expect("rtxn");
+    let Some(meta_db) = env
+        .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
+        .expect("open meta")
+    else {
+        return 0;
+    };
+    let mut prefix = [0_u8; 8];
+    prefix[0..4].copy_from_slice(b"sc3:");
+    prefix[4..8].copy_from_slice(&db_id.to_be_bytes());
+    meta_db
+        .range(&rtxn, &(Bound::Included(&prefix[..]), Bound::Unbounded))
+        .expect("range sc3")
+        .take_while(|r| r.as_ref().unwrap().0.starts_with(&prefix))
+        .count()
 }
 
 fn read_db_id(env: &heed::Env<heed::WithoutTls>, db_name: &str) -> u32 {
@@ -351,13 +406,7 @@ fn non_empty_db_without_per_db_schema_meta_fails_closed() {
     for raw_keys in cases {
         let dir = temp_dir("shared-lmdb-headerless-fail-closed");
         {
-            // SAFETY: this test owns the dedicated temporary directory.
-            let env = unsafe {
-                let mut opts = heed::EnvOpenOptions::new();
-                opts.max_dbs(8);
-                opts.open(dir.path())
-            }
-            .expect("open raw env");
+            let env = open_raw_rw(dir.path());
             let mut wtxn = env.write_txn().expect("raw write txn");
             let db = env
                 .create_database::<heed::types::Bytes, heed::types::Bytes>(&mut wtxn, Some("ts"))
@@ -382,13 +431,7 @@ fn non_empty_db_without_per_db_schema_meta_fails_closed() {
 
         // Confirm metadata DB was not created and raw data remains intact.
         {
-            // SAFETY: rejected open dropped its handle.
-            let env = unsafe {
-                let mut opts = heed::EnvOpenOptions::new();
-                opts.max_dbs(8).flags(heed::EnvFlags::READ_ONLY);
-                opts.open(dir.path())
-            }
-            .expect("inspect raw env");
+            let env = open_raw_ro(dir.path());
             let rtxn = env.read_txn().expect("inspect read txn");
             assert!(
                 env.open_database::<heed::types::Bytes, heed::types::Bytes>(
@@ -519,26 +562,6 @@ fn multi_db_isolation_assigns_distinct_db_ids_and_independent_dictionaries() {
 
 #[test]
 fn forever_skips_sc3_and_zero_count_deletes_sc3_entries() {
-    let count_sc3 = |root: &Path| -> usize {
-        // SAFETY: caller dropped store handle.
-        let env = unsafe {
-            let mut opts = heed::EnvOpenOptions::new();
-            opts.max_dbs(8).flags(heed::EnvFlags::READ_ONLY);
-            opts.open(root)
-        }
-        .expect("open ro env");
-        let rtxn = env.read_txn().expect("rtxn");
-        let meta_db = env
-            .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
-            .expect("open meta")
-            .expect("meta exists");
-        meta_db
-            .iter(&rtxn)
-            .expect("iter meta")
-            .filter(|r| r.as_ref().unwrap().0.starts_with(b"sc3:"))
-            .count()
-    };
-
     let forever_dir = temp_dir("shared-lmdb-forever-no-sc3");
     {
         let store = open_store(forever_dir.path(), RotationPolicy::Forever);
@@ -558,7 +581,7 @@ fn forever_skips_sc3_and_zero_count_deletes_sc3_entries() {
             .replace_history("S1", vec![(10_u64, b"x".as_slice())])
             .expect("replace");
     }
-    assert_eq!(count_sc3(forever_dir.path()), 0);
+    assert_eq!(count_sc3_on_disk(forever_dir.path()), 0);
 
     let bounded_dir = temp_dir("shared-lmdb-zero-count-cleanup");
     {
@@ -570,7 +593,7 @@ fn forever_skips_sc3_and_zero_count_deletes_sc3_entries() {
         store.upsert_sample("S_BATCH", 1, b"a", |_| Ok(())).unwrap();
         store.upsert_sample("S_REPL", 1, b"a", |_| Ok(())).unwrap();
     }
-    assert_eq!(count_sc3(bounded_dir.path()), 3);
+    assert_eq!(count_sc3_on_disk(bounded_dir.path()), 3);
 
     {
         let store = open_store(
@@ -583,9 +606,9 @@ fn forever_skips_sc3_and_zero_count_deletes_sc3_entries() {
             .replace_history("S_REPL", std::iter::empty::<(u64, &[u8])>())
             .unwrap();
     }
-    assert_eq!(count_sc3(bounded_dir.path()), 0);
+    assert_eq!(count_sc3_on_disk(bounded_dir.path()), 0);
 
-    // Reopening under Forever and calling replace_history deletes any stale sc3:.
+    // Reopening under Forever clears any stale sc3: immediately on open.
     {
         let store = open_store(
             bounded_dir.path(),
@@ -593,14 +616,11 @@ fn forever_skips_sc3_and_zero_count_deletes_sc3_entries() {
         );
         store.upsert_sample("S_STALE", 1, b"a", |_| Ok(())).unwrap();
     }
-    assert_eq!(count_sc3(bounded_dir.path()), 1);
+    assert_eq!(count_sc3_on_disk(bounded_dir.path()), 1);
     {
-        let store = open_store(bounded_dir.path(), RotationPolicy::Forever);
-        store
-            .replace_history("S_STALE", vec![(1_u64, b"a".as_slice())])
-            .unwrap();
+        let _store = open_store(bounded_dir.path(), RotationPolicy::Forever);
     }
-    assert_eq!(count_sc3(bounded_dir.path()), 0);
+    assert_eq!(count_sc3_on_disk(bounded_dir.path()), 0);
 }
 
 // ============================================================================
@@ -1068,13 +1088,7 @@ fn raw_sm2_and_next_db_id_corruption_matrix_fails_closed() {
     for (name, raw) in bad_sm2_cases {
         let dir = temp_dir("shared-lmdb-bad-sm2");
         {
-            // SAFETY: dedicated tempdir.
-            let env = unsafe {
-                let mut opts = heed::EnvOpenOptions::new();
-                opts.max_dbs(8);
-                opts.open(dir.path())
-            }
-            .unwrap();
+            let env = open_raw_rw(dir.path());
             let mut wtxn = env.write_txn().unwrap();
             let _ = env
                 .create_database::<heed::types::Bytes, heed::types::Bytes>(&mut wtxn, Some("ts"))
@@ -1500,13 +1514,7 @@ fn error_helpers_schema_epoch_too_new_no_meta_sync_prepare_close_and_journal_gua
 
     // SchemaEpochTooNew enforcement on v2 sm2:ts.
     {
-        // SAFETY: handle closed above.
-        let env = unsafe {
-            let mut opts = heed::EnvOpenOptions::new();
-            opts.max_dbs(8);
-            opts.open(dir.path())
-        }
-        .unwrap();
+        let env = open_raw_rw(dir.path());
         let mut wtxn = env.write_txn().unwrap();
         let meta_db = env
             .create_database::<heed::types::Bytes, heed::types::Bytes>(
@@ -2199,7 +2207,9 @@ enum ModelOp {
     MaxTimestamp {
         series_idx: usize,
     },
-    ReopenStore,
+    ReopenStore {
+        new_policy: RotationPolicy,
+    },
 }
 
 fn oracle_apply_policy(series: &mut BTreeMap<u64, Vec<u8>>, policy: RotationPolicy) {
@@ -2271,7 +2281,7 @@ fn model_op_strategy() -> impl Strategy<Value = ModelOp> {
             }
         }),
         (0_usize..5).prop_map(|series_idx| ModelOp::MaxTimestamp { series_idx }),
-        Just(ModelOp::ReopenStore),
+        model_policy_strategy().prop_map(|new_policy| ModelOp::ReopenStore { new_policy }),
     ]
 }
 
@@ -2280,7 +2290,7 @@ proptest! {
 
     #[test]
     fn stateful_model_matches_btreemap_oracle_across_policies_and_reopens(
-        policy in model_policy_strategy(),
+        mut policy in model_policy_strategy(),
         ops in proptest::collection::vec(model_op_strategy(), 40),
     ) {
         let dir = temp_dir("shared-lmdb-proptest");
@@ -2375,10 +2385,17 @@ proptest! {
                     let expected = oracle.get(key).and_then(|m| m.keys().next_back().copied());
                     prop_assert_eq!(actual, expected);
                 }
-                ModelOp::ReopenStore => {
+                ModelOp::ReopenStore { new_policy } => {
                     drop(store);
+                    policy = new_policy;
                     store = open_store(dir.path(), policy);
                 }
+            }
+
+            // Invariant: `sc3:` exists on disk iff active policy is `Circular`.
+            let db_id = read_db_id(store.env(), "ts");
+            if !matches!(policy, RotationPolicy::Circular { .. }) {
+                prop_assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
             }
 
             // Assert full state equality across every series after EVERY step.
@@ -2394,5 +2411,215 @@ proptest! {
 
         let db_id = read_db_id(store.env(), "ts");
         assert_meta_dictionary_bijective(store.env(), db_id);
+    }
+}
+
+#[test]
+fn rotation_policy_transitions_clear_sc3_and_self_heal_inflated_counter() {
+    // 1. Circular -> Forever (deletes & inserts) -> Circular: zero sc3 under Forever,
+    //    no data loss, and no write black-holing on return to Circular.
+    let dir = temp_dir("shared-lmdb-policy-transitions");
+    {
+        let store = open_store(dir.path(), RotationPolicy::Circular { max_count: 5 });
+        let batch: Vec<(u64, Vec<u8>)> = (1..=5).map(|t| (t, payload(t))).collect();
+        store.upsert_batch("S", &batch, |_, _, _| Ok(())).unwrap();
+        let db_id = read_db_id(store.env(), "ts");
+        assert_eq!(count_sc3_in_env(store.env(), db_id), 1);
+    }
+    {
+        let store = open_store(dir.path(), RotationPolicy::Forever);
+        let db_id = read_db_id(store.env(), "ts");
+        assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
+        store.delete_range("S", 1..=4).unwrap();
+        store
+            .upsert_sample("S", 6, &payload(6), |_| Ok(()))
+            .unwrap();
+        assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
+        assert_eq!(store.load_from("S", 0).unwrap().len(), 2);
+    }
+    {
+        let store = open_store(dir.path(), RotationPolicy::Circular { max_count: 5 });
+        // Only ts=5,6 remain; inserting ts=7,8,9 must keep ALL 5 rows (no premature trim).
+        for t in 7..=9 {
+            store
+                .upsert_sample("S", t, &payload(t), |_| Ok(()))
+                .unwrap();
+        }
+        let ts: Vec<u64> = store
+            .load_from("S", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(ts, vec![5, 6, 7, 8, 9]);
+        // One more row trims only oldest (ts=5).
+        store
+            .upsert_sample("S", 10, &payload(10), |_| Ok(()))
+            .unwrap();
+        let ts: Vec<u64> = store
+            .load_from("S", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(ts, vec![6, 7, 8, 9, 10]);
+    }
+
+    // 2. Circular -> MaxAgeMs -> Circular: zero sc3 keys under MaxAgeMs, exact rebuild on return.
+    {
+        let store = open_store(dir.path(), RotationPolicy::MaxAgeMs { max_age_ms: 2 });
+        let db_id = read_db_id(store.env(), "ts");
+        assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
+        store
+            .upsert_sample("S", 11, &payload(11), |_| Ok(()))
+            .unwrap();
+        assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
+        let ts: Vec<u64> = store
+            .load_from("S", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(ts, vec![9, 10, 11]);
+    }
+    {
+        let store = open_store(dir.path(), RotationPolicy::Circular { max_count: 4 });
+        store
+            .upsert_sample("S", 12, &payload(12), |_| Ok(()))
+            .unwrap();
+        let ts: Vec<u64> = store
+            .load_from("S", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(ts, vec![9, 10, 11, 12]);
+    }
+
+    // 3. Self-heal artificially inflated sc3 counter on EOF instead of persisting stale > 0.
+    let heal_dir = temp_dir("shared-lmdb-sc3-self-heal");
+    let store = open_store(heal_dir.path(), RotationPolicy::Circular { max_count: 5 });
+    store
+        .upsert_sample("H", 1, &payload(1), |_| Ok(()))
+        .unwrap();
+    store
+        .upsert_sample("H", 2, &payload(2), |_| Ok(()))
+        .unwrap();
+    let db_id = read_db_id(store.env(), "ts");
+    {
+        let mut wtxn = store.env().write_txn().unwrap();
+        let meta_db = store
+            .env()
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(META_DB_NAME))
+            .unwrap()
+            .unwrap();
+        meta_db
+            .put(&mut wtxn, &encode_sc3_key(db_id, 1), &100_u64.to_le_bytes())
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    // Inserting ts=3 raises inflated count to 101 (> max_count=5), hits EOF after deleting 3 rows,
+    // and must clear sc3: completely instead of writing 98 onto an empty series.
+    store
+        .upsert_sample("H", 3, &payload(3), |_| Ok(()))
+        .unwrap();
+    assert!(store.load_from("H", 0).unwrap().is_empty());
+    assert_eq!(count_sc3_in_env(store.env(), db_id), 0);
+    // Next write starts fresh with no black-holing.
+    store
+        .upsert_sample("H", 4, &payload(4), |_| Ok(()))
+        .unwrap();
+    assert_eq!(store.load_from("H", 0).unwrap(), vec![(4, payload(4))]);
+}
+
+#[test]
+fn series_cache_capacity_eviction_and_clear_series_cache() {
+    // Bounded cache capacity = 2 handles >2 series cleanly.
+    let dir = temp_dir("shared-lmdb-cache-bounded");
+    let store = LmdbTimeseriesStore::open(
+        dir.path(),
+        StoreConfig::new("ts", RotationPolicy::Forever).with_series_cache_capacity(2),
+        "bounded-cache",
+    )
+    .expect("open bounded cache store");
+
+    for i in 0_u64..10 {
+        let key = format!("s:{i}");
+        store
+            .upsert_sample(&key, i, &payload(i), |_| Ok(()))
+            .expect("upsert");
+    }
+    for i in 0_u64..10 {
+        let key = format!("s:{i}");
+        assert_eq!(store.load_from(&key, 0).unwrap(), vec![(i, payload(i))]);
+    }
+
+    // Zero cache capacity disables caching cleanly.
+    let zero_dir = temp_dir("shared-lmdb-cache-zero");
+    let zero_store = LmdbTimeseriesStore::open(
+        zero_dir.path(),
+        StoreConfig::new("ts", RotationPolicy::Forever).with_series_cache_capacity(0),
+        "zero-cache",
+    )
+    .expect("open zero cache store");
+    zero_store
+        .upsert_sample("A", 1, &payload(1), |_| Ok(()))
+        .unwrap();
+    assert_eq!(zero_store.load_from("A", 0).unwrap(), vec![(1, payload(1))]);
+
+    // Direct env() dictionary mutation becomes visible after clear_series_cache().
+    let db_id = read_db_id(store.env(), "ts");
+    let orig_rows = store.load_from("s:0", 0).unwrap();
+    assert_eq!(orig_rows, vec![(0, payload(0))]);
+    {
+        let mut wtxn = store.env().write_txn().unwrap();
+        let meta_db = store
+            .env()
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(META_DB_NAME))
+            .unwrap()
+            .unwrap();
+        // Remap s:0 to point to s:1's series_id (2).
+        meta_db
+            .put(
+                &mut wtxn,
+                &encode_s2i_key(db_id, "s:0"),
+                &2_u64.to_be_bytes(),
+            )
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    store.clear_series_cache();
+    assert_eq!(store.load_from("s:0", 0).unwrap(), vec![(1, payload(1))]);
+}
+
+#[test]
+fn timeseries_open_rejects_db_names_above_507_bytes() {
+    assert_eq!(MAX_TIMESERIES_DB_NAME_BYTES, 507);
+    let parent = temp_dir("shared-lmdb-ts-dbname-len");
+
+    let ok_name = "d".repeat(MAX_TIMESERIES_DB_NAME_BYTES);
+    let ok_dir = parent.path().join("ok");
+    let store = LmdbTimeseriesStore::open(
+        &ok_dir,
+        StoreConfig::new(&ok_name, RotationPolicy::Forever),
+        "max-ts-db-name",
+    )
+    .expect("507-byte timeseries db_name must succeed");
+    store
+        .upsert_sample("S", 1, &payload(42), |_| Ok(()))
+        .expect("write max db_name");
+    assert_eq!(store.load_from("S", 0).unwrap(), vec![(1, payload(42))]);
+
+    for len in 508..=511 {
+        let too_long = "d".repeat(len);
+        let dir = parent.path().join(format!("too-long-{len}"));
+        let err = LmdbTimeseriesStore::open(
+            &dir,
+            StoreConfig::new(&too_long, RotationPolicy::Forever),
+            "too-long-ts-db-name",
+        )
+        .expect_err("timeseries db_name > 507 bytes must fail");
+        assert!(matches!(err, LmdbError::Validation(_)), "len={len}: {err}");
+        assert!(!dir.exists());
     }
 }

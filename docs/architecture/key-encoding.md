@@ -29,11 +29,11 @@ All schema metadata, ID allocators, bidirectional dictionary mappings, and bound
 | `b"ni2:" \|\| db_id_be32` | 8 bytes | `u64` LE (`>= 1`) | Monotonic per-DB `next_series_id` allocator |
 | `b"s2i:" \|\| db_id_be32 \|\| series_key` | `8 + len(series_key)` (`<= 511`) | `u64` BE `series_id` (`>= 1`) | Forward dictionary (`series_key -> series_id`) |
 | `b"i2s:" \|\| db_id_be32 \|\| series_id_be64` | 16 bytes | UTF-8 `series_key` bytes | Reverse dictionary (`series_id -> series_key`) |
-| `b"sc3:" \|\| db_id_be32 \|\| series_id_be64` | 16 bytes | `u64` LE sample count | Series count for `Circular` & `MaxAgeMs` (deleted at `0`) |
+| `b"sc3:" \|\| db_id_be32 \|\| series_id_be64` | 16 bytes | `u64` LE sample count | Series count maintained **exclusively** for `Circular` (deleted at `0`; cleared on non-`Circular` `open()`) |
 
 ### In-Memory Caching & Allocation Discipline
 
-- `LmdbTimeseriesStore` maintains an in-memory `series_cache: Arc<RwLock<HashMap<String, u64>>>` mapping `series_key -> series_id`.
+- `LmdbTimeseriesStore` maintains a bounded in-memory `series_cache: Arc<RwLock<HashMap<String, u64>>>` mapping `series_key -> series_id` (`DEFAULT_SERIES_CACHE_CAPACITY = 65_536`, configurable via `StoreConfig::with_series_cache_capacity`, clearable via `LmdbTimeseriesStore::clear_series_cache`).
 - New entries are inserted into `series_cache` **strictly after `wtxn.commit()` succeeds** so an aborted or rolled-back write transaction can never poison the cache with an uncommitted `series_id`.
 - Reads (`max_timestamp`, `walk_from`, `load_from`, `load_from_with_limit`), deletes (`delete_range`, `delete_timestamps_batch`), and empty `replace_history` calls on unseen `series_key` values never allocate dictionary entries (`ni2:`, `s2i:`, `i2s:`).
 - Writes insert `s2i:` and `i2s:` with `PutFlags::NO_OVERWRITE` to fail closed on any metadata corruption.

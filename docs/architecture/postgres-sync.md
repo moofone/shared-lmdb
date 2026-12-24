@@ -1,6 +1,6 @@
 # Postgres Sync
 
-Optional feature: `postgres-sync` (enables optional `tokio-postgres 0.7` and `tokio 1` with `features = ["rt", "sync"]`). Gated by `#[cfg(feature = "postgres-sync")]`.
+Optional feature: `postgres-sync` (enables optional `tokio-postgres 0.7`, `tokio 1` with `features = ["rt", "sync"]`, and `futures-core 0.3` with `default-features = false`). Gated by `#[cfg(feature = "postgres-sync")]`.
 
 PostgreSQL sync transfers logical `(series_key, timestamp_ms, payload)` rows, making it the recommended path for **cross-platform** backup/restore (e.g. between 16 KiB Apple Silicon macOS and 4K/16K/64K Linux hosts where raw LMDB `data.mdb` files are incompatible).
 
@@ -63,12 +63,21 @@ Loads rows for `series_key` ordered by `timestamp_ms ASC` from PostgreSQL, valid
 
 ### `restore_series_from_postgres_streaming(store, client, series_key, config) -> Result<usize, LmdbError>`
 
-Streams rows from PostgreSQL using a server-side **`NO SCROLL CURSOR`** over a bounded channel (`RestoreStreamMsg::Batch` / `RestoreStreamMsg::Finish`, capacity `4`) into a **single atomic LMDB `RwTxn`** (`store.restore_series_from_batches`):
+Streams rows incrementally from PostgreSQL via `tokio_postgres::Transaction::query_raw` (`RowStream`, polled with `futures-core`) over a bounded channel (`RestoreStreamMsg::Batch` / `RestoreStreamMsg::Finish`, capacity `4`) into a **single atomic LMDB `RwTxn`** (`store.restore_series_from_batches`):
 
-- In-memory buffering stays bounded by `chunk_size` and `max_chunk_bytes` (with 16-byte per-row framing overhead).
+- Enforces `max_chunk_bytes` row-by-row (with 16-byte per-row framing overhead) so in-memory buffering stays strictly bounded by `chunk_size` and `max_chunk_bytes`.
+- Defers acquiring LMDB's exclusive `RwTxn` writer lock until the first full batch or stream completion is ready, preventing slow PostgreSQL queries from stalling local writers.
 - Local rows remain completely untouched on any fetch error, decode error, missing end-of-stream sentinel, or `CancelOnDrop` cancellation before commit — the uncommitted `RwTxn` simply drops and rolls back.
 - Enforces verbatim `series_key` validation and `allow_empty_overwrite` (default `false`).
 - Bypasses `max_future_skew_ms` and calls `store.force_sync()?` after commit when `store.durability() != DurabilityMode::Sync`.
+
+## Dependencies
+
+| Crate | Version | Purpose |
+|---|---|---|
+| `tokio-postgres` | `0.7` | Async PostgreSQL client & `Transaction::query_raw` / `RowStream` |
+| `tokio` | `1` (`rt`, `sync`) | `spawn_blocking` and bounded streaming channels |
+| `futures-core` | `0.3` (`default-features = false`) | `Stream` trait for polling `RowStream` |
 
 ## Error Variants
 

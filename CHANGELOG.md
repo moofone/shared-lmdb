@@ -28,10 +28,10 @@ Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte 
   - `next_db_id` -> `u32` LE monotonic per-env database ID allocator (`>= 1`).
   - Persisted 20-byte `EnvSchemaMeta` header (`SLMD` magic, `format_version = 2`, 2 zero reserved bytes, `db_id: u32` LE, `schema_epoch: u32` LE, `min_reader_epoch: u32` LE) keyed by `sm2:{db_name}`.
   - Bidirectional per-DB series dictionary: `ni2:{db_id_be32}` (`u64` LE next ID `>= 1`), `s2i:{db_id_be32}{series_key}` (`<= 511` bytes -> `u64` BE `series_id`), and `i2s:{db_id_be32}{series_id_be64}` (16 bytes -> UTF-8 `series_key`).
-  - Post-commit in-memory `series_cache` populated strictly after `wtxn.commit()` succeeds; reads, deletes, and empty `replace_history` on unseen series never allocate dictionary entries.
+  - Post-commit bounded in-memory `series_cache` (`DEFAULT_SERIES_CACHE_CAPACITY = 65_536`, `StoreConfig::with_series_cache_capacity`, `LmdbTimeseriesStore::clear_series_cache`) populated strictly after `wtxn.commit()` succeeds; reads, deletes, and empty `replace_history` on unseen series never allocate dictionary entries.
   - Fixed 16-byte stack-allocated payload keys (`[series_id: u64 BE][timestamp_ms: u64 BE]`) giving zero per-row heap allocations, `2.5x–4x` higher B+ tree fanout, register-width comparisons, and zero child-prefix range overlap regardless of separators.
-  - `StoreConfig::with_supported_schema_epoch(u32)`, `StoreConfig::with_max_future_skew_ms(u64)`, and `StoreConfig::with_on_disk_map_size()`.
-  - DB- and series-ID-scoped counters in `__shared_lmdb_meta` (`sc3:{db_id_be32}{series_id_be64}`) making `Circular` trimming `O(log N + excess)`; zero-count entries are deleted automatically and `Forever` skips counter I/O on normal writes and deletes.
+  - `StoreConfig::with_supported_schema_epoch(u32)`, `StoreConfig::with_max_future_skew_ms(u64)`, `StoreConfig::with_series_cache_capacity(usize)`, and `MAX_TIMESERIES_DB_NAME_BYTES` (`507` bytes for `sm2:` prefix headroom).
+  - DB- and series-ID-scoped counters in `__shared_lmdb_meta` (`sc3:{db_id_be32}{series_id_be64}`) maintained **exclusively** for `RotationPolicy::Circular` (`O(log N + excess)`); zero-count entries are deleted automatically, `trim_to_max_count` self-heals on unexpected cursor EOF, `Forever` and `MaxAgeMs` perform zero `sc3:` reads/writes, and non-`Circular` `open()` clears stale `sc3:` counters automatically.
 - **Durability Controls:**
   - `DurabilityMode::{NoSync, NoMetaSync, Sync}` (default `NoSync` for high throughput).
   - `force_sync()` and `durability()` on both `LmdbTimeseriesStore` and `LmdbMultiDbStore`.
@@ -51,23 +51,24 @@ Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte 
   - `FetchOutcome::SnapshotRequired`, `InMemoryCommittedLog::trim_before`, `SafeShutdownPlan`, `TrafficDrain`.
 - **Persisted Replication Store (`src/replication_store.rs`):**
   - `ReplicatedLmdbStore` wrapping `LmdbMultiDbStore` with reserved internal DBs `__shared_lmdb_repl_meta` and `__shared_lmdb_repl_log`.
-  - Atomic single-`RwTxn` domain + replication metadata/log writes, sticky `PersistedReadiness`, staged proposal recovery, and automatic `force_sync()` under non-`Sync` durability modes.
+  - Stage-only two-phase flow (`stage_prepared_atomic` -> `confirm_staged_committed_atomic` / `discard_staged_from`), `fence_active` rejecting pending `staged:` proposals (`ReplicationError::PendingStagedProposals`), `PassiveReplicaState::validate_prepared` and `apply_prepared_with_membership` (downgrading `FreshReadReplica -> Stale`), `fetch_after_with_byte_limit` (`DEFAULT_MAX_FETCH_BATCH_BYTES = 64 MiB`), readiness-gated `read` / `read_transaction`, `restore_passive_state` preserving `OperatorRecoveryRequired`, `ReplicationStoreError::SyncAfterCommit`, atomic single-`RwTxn` domain + replication metadata/log writes, sticky `PersistedReadiness`, and automatic `force_sync()` under non-`Sync` durability modes.
 - **Migrations (`--features migrations`):**
   - Sibling `.<dir_name>.migration.lock` advisory lock and `.<dir_name>.migration.journal` cutover journal.
   - `recover_interrupted_migration` returning `CutoverRecoveryOutcome::{NoJournal, RolledForward, RolledBack}`.
   - Separated `LossyConsentVerifier`, `compute_source_fingerprint`, and domain-separated 7-arg v2 `compute_lossy_consent_hash`.
   - `checkpoint_v2` with `CheckpointPhase::RowsComplete`, `env.info().last_txn_id` concurrent-write guard, `RunnerPolicies::target_map_size`, and `RunnerPolicies::close_timeout`.
-  - `run_resumable_closing_store` and `run_closing_store` for safe live-handle close before atomic promotion.
+  - Explicit internal-DB allowlist (`__shared_lmdb_meta` and `__shared_lmdb_migration_audit`; fails closed if replication DBs exist), upfront same-filesystem check, post-`wait_timeout` `last_txn_id` TOCTOU verification in `run_closing_store` / `run_resumable_closing_store`, and `.in_progress` sentinel version `"3"`.
+  - `run_resumable_closing_store` and `run_closing_store` for safe live-handle close before atomic promotion (required on Windows).
 - **PostgreSQL Sync (`--features postgres-sync`):**
   - Canonical table OID `pg_advisory_xact_lock` (`COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2`).
   - Single-`RoTxn` `sync_series_to_postgres` preflight + streaming chunks with 16-byte wire framing overhead accounting.
-  - Single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (`NO SCROLL CURSOR`) with `CancelOnDrop` rollback and `force_sync()` when `durability != Sync`.
+  - Single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Transaction::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready) with `CancelOnDrop` rollback and `force_sync()` when `durability != Sync`.
   - `allow_empty_overwrite` guard enforced in both sync and restore directions.
 - **Platform & Packaging Reliability:**
   - `heed 0.22.1` with `WithoutTls` reader slots and `clear_stale_readers()` on open.
   - Runtime `host_page_size()` via `sysconf(_SC_PAGESIZE)` on Unix (supports 16 KiB Apple Silicon and 16K/64K Linux `aarch64`).
   - macOS `posix-sem` feature enabled automatically under `[target.'cfg(target_os = "macos")'.dependencies]`.
-  - `INTERNAL_RESERVED_DBS` (`2`) added transparently to `max_dbs`.
+  - `INTERNAL_RESERVED_DBS` (`4`) added transparently to `max_dbs` to cover `__shared_lmdb_meta`, `__shared_lmdb_migration_audit`, `__shared_lmdb_repl_meta`, and `__shared_lmdb_repl_log` simultaneously.
   - Log-injection sanitization (`key_for_log` / `sanitize_for_log`).
   - Executable `README.md` doctests via `#[cfg(doctest)] mod readme_doctests`.
   - CI hardened with `permissions: contents: read`, MSRV `1.89` check, `windows-latest` check, per-feature `clippy` & `rustdoc`, and `SHARED_LMDB_REQUIRE_POSTGRES=1`.

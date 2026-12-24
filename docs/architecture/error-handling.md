@@ -53,8 +53,8 @@ Use `err.is_map_full()` to detect map exhaustion cleanly without matching `heed:
 
 ## Other Crate Error Enums
 
-- **`ReplicationError`** (`src/replication.rs`): covers empty batches, stale watermarks, log index overflow/gaps, invalid leader epochs/durability policies/cluster membership, `UnknownAckReplica`, hash chain mismatches (`PreviousHashMismatch`, `RecordHashMismatch`), `LeaderEpochRegression`, `InvalidCommitProof`, `CommitProofBindingMismatch`, `InvalidReplicaAck`, `AckAuthenticationFailed`, `PreparedRecordMismatch`, `InsufficientDurability`, and fencing/draining errors.
-- **`ReplicationStoreError`** (`src/replication_store.rs`): wraps `Lmdb(#[from] LmdbError)` and `Replication(#[from] ReplicationError)` for `ReplicatedLmdbStore` operations.
+- **`ReplicationError`** (`src/replication.rs`): covers empty batches, stale watermarks, log index overflow/gaps, invalid leader epochs/durability policies/cluster membership, `UnknownAckReplica`, hash chain mismatches (`PreviousHashMismatch`, `RecordHashMismatch`), `LeaderEpochRegression`, `InvalidCommitProof`, `CommitProofBindingMismatch`, `InvalidReplicaAck`, `AckAuthenticationFailed`, `PreparedRecordMismatch`, `InsufficientDurability`, `PendingStagedProposals`, and fencing/draining errors.
+- **`ReplicationStoreError`** (`src/replication_store.rs`): wraps `Lmdb(#[from] LmdbError)`, `Replication(#[from] ReplicationError)`, and `SyncAfterCommit { committed_watermark, source }` (returned when the LMDB write transaction already committed but the subsequent `force_sync()` barrier failed; in-memory state is reconciled with passive readiness downgraded to `Stale`).
 - **`MigrationError`** (`src/migrations.rs`, `--features migrations`): covers `Registry(#[from] RegistryError)`, `Locked(PathBuf)` (sibling `.{dir_name}.migration.lock` already held), `Io`, `Heed`, `Codec`, `Auth` (including `LossyConsentVerifier` rejections), and `Validation` (including `close_timeout`, `target_map_size` misalignment, concurrent `last_txn_id` changes, and cutover recovery errors).
 
 ## Context & Log Safety

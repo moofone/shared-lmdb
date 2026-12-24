@@ -50,6 +50,8 @@ jobs:
       - name: Check MSRV across feature bounds
         run: |
           cargo check --all-targets --no-default-features
+          cargo check --all-targets --features postgres-sync
+          cargo check --all-targets --features migrations
           cargo check --all-targets --all-features
 
   test-matrix:
@@ -81,11 +83,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check all targets with all features
-        run: cargo check --all-targets --all-features
+      - name: Clippy all targets with all features
+        run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Run tests with no default features
         run: cargo test --no-default-features
+      - name: Run tests with all features
+        run: cargo test --all-features
 
   postgres-integration:
     name: PostgreSQL 16 Integration

@@ -98,15 +98,15 @@ Migrations write into a sibling shadow environment and only replace the live dir
 
 - **Sibling lock & cutover journal (in the *parent* directory of the live dir, NOT inside it):**
   - `.{dir_name}.migration.lock` — advisory OS lock file preventing concurrent migration or recovery runs against the same directory.
-  - `.{dir_name}.migration.journal` — cutover journal (version `1`) written before promoting `shadow_dir` over the live directory. If a crash interrupts cutover, `LmdbTimeseriesStore::open` detects this sibling journal and fails closed until recovery runs.
+  - `.{dir_name}.migration.journal` — cutover journal (version `1`) written before promoting `shadow_dir` over the live directory. If a crash interrupts cutover, all store `open` entrypoints (`LmdbTimeseriesStore::open` and `LmdbMultiDbStore::open`) detect the unfinished `.migration.journal` or active `.migration.lock` and fail closed until recovery runs.
 - **Artifacts inside the shadow / live directory:**
-  - `.in_progress` — sentinel (version `"2"`) written in the shadow directory while a migration is running; `verify_migration_artifacts` rejects any environment where this file is still present.
+  - `.in_progress` — sentinel (version `"3"`) written in the shadow directory while a migration is running; `verify_migration_artifacts` rejects any environment where this file is still present.
   - `.migration.manifest` — signed/authenticated metadata of the most recent completed migration (including explicit record counts and series keys).
   - `.migration.manifest.history` — append-only history of completed migration manifests.
   - `__shared_lmdb_migration_audit` — internal LMDB database storing `manifest_hash` (must match `.migration.manifest`) and resumable `checkpoint_v2` progress (including `CheckpointPhase::RowsComplete`).
-- **Pre-upgrade backup:** `backup_dir` receives the previous live environment directory via atomic rename during promotion. Do not place `backup_dir` or `shadow_dir` on a different filesystem mount (cross-device `rename` fails with `EXDEV`).
+- **Pre-upgrade backup & filesystem checks:** `backup_dir` receives the previous live environment directory via atomic rename during promotion. An upfront same-filesystem check rejects `backup_dir` or `shadow_dir` placed on a different mount before work begins (avoiding late `EXDEV` rename failures). Migrations use an explicit internal-DB allowlist (`__shared_lmdb_meta` and `__shared_lmdb_migration_audit`) and fail closed if replication DBs (`__shared_lmdb_repl_meta` / `__shared_lmdb_repl_log`) are present in the source environment.
 - **Resuming & handling concurrent writes:**
-  - Prefer `MigrationRunner::run_resumable_closing_store` (or `run_closing_store`) when you own an `LmdbTimeseriesStore`: it checks `env.info().last_txn_id` to detect concurrent writes, waits up to `RunnerPolicies::close_timeout` (default 30s) for all clones to drop via `prepare_for_closing()`, and then atomically promotes `shadow_dir`.
+  - Prefer `MigrationRunner::run_resumable_closing_store` (or `run_closing_store`) when you own an `LmdbTimeseriesStore`: it checks `env.info().last_txn_id` to detect concurrent writes, waits up to `RunnerPolicies::close_timeout` (default 30s) for all clones to drop via `prepare_for_closing()`, performs a post-`wait_timeout` `last_txn_id` TOCTOU verification before promoting, and then atomically promotes `shadow_dir`. On **Windows**, `run_closing_store` / `run_resumable_closing_store` are required because renaming directories containing open memory-mapped files fails (`run` and `run_resumable` return `MigrationError::Validation`).
   - If the runner dies **before** cutover begins (no `.{dir_name}.migration.journal` exists), the live directory is untouched; re-run with `run_resumable()` / `run_resumable_closing_store()`.
 - **Interrupted cutover recovery:**
   - If `LmdbTimeseriesStore::open` reports an unfinished `.{dir_name}.migration.journal`, call:
@@ -135,7 +135,7 @@ Migrations write into a sibling shadow environment and only replace the live dir
 ## 7. Quick Pre-Deploy Checklist
 
 - [ ] `map_size_bytes` (and `target_map_size`) is aligned to runtime `host_page_size()` and `>= 2x` working set if using self-replacing `install_snapshot_from_db`.
-- [ ] `max_dbs` accounts for user-visible DBs (internal reserved DBs `+2` are added automatically).
+- [ ] `max_dbs` accounts for user-visible DBs (`INTERNAL_RESERVED_DBS = 4` is added automatically for `__shared_lmdb_meta`, `__shared_lmdb_migration_audit`, `__shared_lmdb_repl_meta`, and `__shared_lmdb_repl_log`).
 - [ ] Existing on-disk `sm2:{db_name}` headers match `format_version = 2` (fixed 16-byte dictionary-interned format) and `supported_schema_epoch`.
 - [ ] `DurabilityMode` chosen intentionally (`Sync` or explicit `force_sync()` where durable acks are required).
 - [ ] `shadow_dir`, `backup_dir`, and live dir share the same local POSIX mount.
