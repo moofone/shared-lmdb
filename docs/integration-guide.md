@@ -123,11 +123,14 @@ fn lookup_embedding(
         if !raw.len().is_multiple_of(4) {
             return Err(LmdbError::Validation("corrupt embedding byte length".into()));
         }
-        Ok(Some(
-            raw.chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect(),
-        ))
+        let mut out = Vec::with_capacity(raw.len() / 4);
+        for chunk in raw.chunks_exact(4) {
+            let bytes: [u8; 4] = chunk
+                .try_into()
+                .map_err(|_| LmdbError::Validation("corrupt embedding byte length".into()))?;
+            out.push(f32::from_le_bytes(bytes));
+        }
+        Ok(Some(out))
     })
 }
 ```
@@ -201,8 +204,10 @@ Remember the `series_key` limit: **`MAX_SERIES_KEY_BYTES` (`503` bytes)**, non-e
 ## Rotation Strategies
 
 - **`RotationPolicy::Circular { max_count }`**: Rolling context window per `series_key` (`max_count >= 1`). Maintained via `sc3:{db_id_be32}{series_id_be64}` counters in `__shared_lmdb_meta` (`O(log N + excess)`).
-- **`RotationPolicy::MaxAgeMs { max_age_ms }`**: Evicts samples older than `newest_ts - max_age_ms` per `series_key`. Combine with `StoreConfig::with_max_future_skew_ms(skew_ms)` so a bad future clock jump cannot wipe valid history (also checks sorted-adjacent gaps on empty-series batch writes).
-- **`RotationPolicy::Forever`**: Unlimited retention for audit logs or permanent memory (skips counter reads/writes on normal writes and deletes).
+- **`RotationPolicy::MaxAgeMs { max_age_ms }`**: Evicts samples older than `newest_ts - max_age_ms` per `series_key` with zero `sc3:` reads/writes. Combine with `StoreConfig::with_max_future_skew_ms(skew_ms)` so a bad future clock jump cannot wipe valid history (also checks sorted-adjacent gaps on empty-series batch writes).
+- **`RotationPolicy::Forever`**: Unlimited retention for audit logs or permanent memory with zero `sc3:` reads/writes.
+
+> **Map size headroom for full-series restores:** When calling `replace_history`, self-replacing snapshot installs, or PostgreSQL restores on large series, provision at least **`2x` the largest working set** in `map_size_bytes` because LMDB retains old pages under copy-on-write until the replacement transaction commits.
 
 ## Batch Ingestion & Conflict Resolution
 

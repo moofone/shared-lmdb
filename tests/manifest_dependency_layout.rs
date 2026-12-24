@@ -16,12 +16,43 @@ use std::collections::BTreeMap;
 
 const MANIFEST: &str = include_str!("../Cargo.toml");
 
+fn strip_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape_next = false;
+    for (idx, ch) in line.char_indices() {
+        if escape_next {
+            escape_next = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escape_next = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
 fn parse_sections() -> BTreeMap<String, Vec<&'static str>> {
     let mut sections: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
     let mut current = String::new();
     for raw_line in MANIFEST.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let trimmed = strip_inline_comment(raw_line).trim();
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -78,7 +109,14 @@ fn dependencies_and_dev_dependencies_stay_outside_platform_tables() {
         .get("dev-dependencies")
         .expect("[dev-dependencies] table must exist");
 
-    for required in ["heed", "thiserror", "blake3", "tokio-postgres", "tokio"] {
+    for required in [
+        "heed",
+        "thiserror",
+        "blake3",
+        "tokio-postgres",
+        "tokio",
+        "futures-core",
+    ] {
         assert!(
             has_dep_key(deps, required),
             "`{required}` must be declared in plain `[dependencies]`"
@@ -98,7 +136,14 @@ fn dependencies_and_dev_dependencies_stay_outside_platform_tables() {
 
     for (section, entries) in &sections {
         if section.starts_with("target.") {
-            for forbidden in ["blake3", "tokio-postgres", "tokio", "proptest", "tempfile"] {
+            for forbidden in [
+                "blake3",
+                "tokio-postgres",
+                "tokio",
+                "futures-core",
+                "proptest",
+                "tempfile",
+            ] {
                 assert!(
                     !has_dep_key(entries, forbidden),
                     "`{forbidden}` leaked into platform table `[{section}]`"
@@ -152,12 +197,34 @@ fn postgres_sync_dependencies_stay_optional() {
         .get("dependencies")
         .expect("[dependencies] table must exist");
 
-    for optional_dep in ["tokio-postgres", "tokio"] {
+    for optional_dep in ["tokio-postgres", "tokio", "futures-core"] {
         let line = find_dep_line(deps, optional_dep)
             .unwrap_or_else(|| panic!("`{optional_dep}` missing from [dependencies]"));
         assert!(
             line.contains("optional = true"),
             "`{optional_dep}` must remain `optional = true` in [dependencies]: {line}"
+        );
+    }
+
+    let features = sections
+        .get("features")
+        .expect("[features] table must exist");
+    let pg_feature =
+        find_dep_line(features, "postgres-sync").expect("`postgres-sync` missing from [features]");
+    for required_dep_syntax in [
+        "\"dep:tokio-postgres\"",
+        "\"dep:tokio\"",
+        "\"dep:futures-core\"",
+    ] {
+        assert!(
+            pg_feature.contains(required_dep_syntax),
+            "`postgres-sync` must use explicit dep: syntax ({required_dep_syntax}): {pg_feature}"
+        );
+    }
+    if let Some(mig_test) = find_dep_line(features, "migrations-test") {
+        assert!(
+            !mig_test.contains("proptest"),
+            "`migrations-test` must not pull `proptest`: {mig_test}"
         );
     }
 }

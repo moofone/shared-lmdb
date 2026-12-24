@@ -28,6 +28,14 @@ where
     F: FnOnce(tokio_postgres::Client, PostgresTimeseriesConfig) -> Fut,
     Fut: Future<Output = ()>,
 {
+    run_with_postgres_url(tag, |client, config, _url| f(client, config));
+}
+
+fn run_with_postgres_url<F, Fut>(tag: &str, f: F)
+where
+    F: FnOnce(tokio_postgres::Client, PostgresTimeseriesConfig, String) -> Fut,
+    Fut: Future<Output = ()>,
+{
     let require_pg = std::env::var("SHARED_LMDB_REQUIRE_POSTGRES").as_deref() == Ok("1");
     let db_url = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => url,
@@ -68,7 +76,7 @@ where
                 .await
                 .expect("ensure schema");
 
-            f(client, config).await;
+            f(client, config, db_url.clone()).await;
 
             let _ = conn_task.await;
         });
@@ -397,6 +405,8 @@ fn live_max_chunk_bytes_splits_chunks_and_handles_oversized_row() {
                 .expect("sync byte-split chunks"),
             expected.len()
         );
+        let stream_dst_dir = tempfile::tempdir().expect("stream dst tempdir");
+        let stream_dst = open_test_store(&stream_dst_dir, DurabilityMode::NoSync);
         assert_eq!(
             restore_series_from_postgres(&dst, &client, key, &cfg)
                 .await
@@ -404,6 +414,16 @@ fn live_max_chunk_bytes_splits_chunks_and_handles_oversized_row() {
             expected.len()
         );
         assert_eq!(dst.load_from(key, 0).expect("load dst"), expected);
+        assert_eq!(
+            restore_series_from_postgres_streaming(&stream_dst, &mut client, key, &cfg)
+                .await
+                .expect("streaming restore"),
+            expected.len()
+        );
+        assert_eq!(
+            stream_dst.load_from(key, 0).expect("load stream dst"),
+            expected
+        );
     });
 }
 
@@ -734,5 +754,58 @@ fn live_qualified_and_unqualified_table_roundtrip_and_advisory_lock() {
             stream_dst.load_from(key, 0).expect("load stream_dst"),
             expected
         );
+    });
+}
+
+#[test]
+fn live_concurrent_advisory_lock_serializes_sync() {
+    run_with_postgres_url("lockser", |mut client_a, base_cfg, db_url| async move {
+        let (mut client_b, conn_b) =
+            tokio_postgres::connect(db_url.as_str(), tokio_postgres::NoTls)
+                .await
+                .expect("connect second client");
+        let conn_b_task = tokio::spawn(async move {
+            let _ = conn_b.await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_test_store(&dir, DurabilityMode::NoSync);
+        let key = "lock:concurrent";
+        store
+            .upsert_batch_refs(key, &[(1, b"a"), (2, b"b")], |_, _, _| Ok(()))
+            .expect("seed local");
+
+        let unqualified_quoted = format!("\"{}\"", base_cfg.table_name);
+        let tx_a = client_a.transaction().await.expect("begin tx_a");
+        tx_a.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2, 0))",
+            &[&unqualified_quoted, &key],
+        )
+        .await
+        .expect("acquire advisory lock on tx_a");
+
+        let qualified_cfg =
+            PostgresTimeseriesConfig::new(format!("public.{}", base_cfg.table_name));
+        let mut sync_task = tokio::spawn(async move {
+            let count = sync_series_to_postgres(&store, &mut client_b, key, &qualified_cfg).await;
+            (count, client_b)
+        });
+
+        // While client_a holds the canonical OID lock, client_b's qualified sync must block.
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(200), &mut sync_task)
+            .await
+            .is_err();
+        assert!(
+            blocked,
+            "qualified sync must block behind unqualified advisory lock"
+        );
+
+        // Releasing tx_a allows client_b to finish cleanly.
+        tx_a.rollback().await.expect("rollback tx_a");
+        let (sync_res, client_b) = sync_task.await.expect("join sync task");
+        assert_eq!(sync_res.expect("sync succeeds after unlock"), 2);
+
+        drop(client_b);
+        let _ = conn_b_task.await;
     });
 }

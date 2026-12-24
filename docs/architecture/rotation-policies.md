@@ -15,9 +15,9 @@ pub enum RotationPolicy {
 
 | Variant | Behavior | Complexity |
 |---|---|---|
-| `Forever` | Retain all samples indefinitely (skips counter reads/writes on normal writes/deletes) | `O(1)` metadata overhead |
+| `Forever` | Retain all samples indefinitely (zero `sc3:` reads/writes) | `O(1)` metadata overhead |
 | `Circular { max_count }` | Keep newest `max_count` samples per `series_key` (`max_count >= 1` enforced at `open()`) | `O(log N + excess)` |
-| `MaxAgeMs { max_age_ms }` | Evict samples strictly older than `newest_ts.saturating_sub(max_age_ms)` per `series_key` | `O(log N + expired)` |
+| `MaxAgeMs { max_age_ms }` | Evict samples strictly older than `newest_ts.saturating_sub(max_age_ms)` per `series_key` (zero `sc3:` reads/writes) | `O(log N + expired)` |
 
 ## Invocation Points
 
@@ -28,7 +28,7 @@ pub enum RotationPolicy {
 - `replace_history`
 - `restore_series_from_batches` (internal path for `postgres-sync`)
 
-`delete_range` and `delete_timestamps_batch` also keep DB-scoped counters in sync when rows are removed (when `rotation_policy != RotationPolicy::Forever`).
+`delete_range` and `delete_timestamps_batch` also keep DB-scoped counters in sync when rows are removed (exclusively when `rotation_policy` is `RotationPolicy::Circular`).
 
 ## Implementation Details
 
@@ -41,20 +41,19 @@ pub enum RotationPolicy {
   with little-endian `u64` count values.
 - Scoping by `(db_id, series_id)` guarantees multiple timeseries DBs in the same environment never collide on counters for identical `series_key` strings, with no hashing overhead.
 - **Zero-count deletion:** When a series count drops to `0`, `write_series_count` **deletes** the `sc3:` entry from `__shared_lmdb_meta` instead of storing `0`, preventing unbounded metadata growth for ephemeral series.
-- **`Forever` fast path:** `upsert_sample`, `upsert_batch_refs`, `delete_range`, and `delete_timestamps_batch` skip counter reads and writes completely when `rotation_policy == RotationPolicy::Forever` (`O(1)` metadata overhead). `replace_history` and `restore_series_from_batches` clear any stale `sc3:` entry if one existed from an earlier policy.
+- **Non-`Circular` fast path:** `sc3:` counters are maintained **exclusively** for `RotationPolicy::Circular`. Both `RotationPolicy::Forever` and `RotationPolicy::MaxAgeMs` perform zero `sc3:` reads or writes during mutations and deletes, and `LmdbTimeseriesStore::open` clears any stale `sc3:` entries automatically when opening a non-`Circular` store.
 
 ### `Circular { max_count }`
 
 - `LmdbTimeseriesStore::open` rejects `max_count == 0` with `LmdbError::Validation`.
 - If an existing series has no `sc3:` counter yet, `get_or_init_series_count` performs a one-time key-only (`DecodeIgnore`) count within `series_id_bounds(series_id, 0, u64::MAX)`. Subsequent writes read and update the counter in `O(log N)`.
-- `trim_to_max_count` checks `current_count <= max_count` first (fast no-op). Only when `excess > 0` does it open a forward `range_mut` cursor with `DecodeIgnore` and delete the oldest `excess` matching keys using `del_current()` in `O(1)` auxiliary memory.
+- `trim_to_max_count` checks `current_count <= max_count` first (fast no-op). Only when `excess > 0` does it open a forward `range_mut` cursor with `DecodeIgnore` and delete the oldest `excess` matching keys using `del_current()` in `O(1)` auxiliary memory. If the cursor hits EOF before `excess` rows are deleted, `trim_to_max_count` self-heals by clearing the artificially inflated `sc3:` counter.
 
 ### `MaxAgeMs { max_age_ms }`
 
 1. `latest_series_timestamp` calls `rev_range` within `series_id_bounds(series_id, 0, u64::MAX)` using `DecodeIgnore`, returning the newest timestamp in `O(log N)`.
 2. Compute `cutoff = latest.saturating_sub(max_age_ms)`. If `cutoff == 0`, return immediately.
-3. Open a forward `range_mut` cursor bounded to `series_id_bounds(series_id, 0, cutoff - 1)` with `DecodeIgnore` and delete matching keys via `del_current()`.
-4. Update (or delete, if `0`) the `sc3:` series counter in `__shared_lmdb_meta`.
+3. Open a forward `range_mut` cursor bounded to `series_id_bounds(series_id, 0, cutoff - 1)` with `DecodeIgnore` and delete matching keys via `del_current()` (no `sc3:` counter I/O).
 
 ### Future Timestamp Skew Guard
 

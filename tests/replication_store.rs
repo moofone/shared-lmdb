@@ -177,6 +177,7 @@ fn two_node_require_passive_acks_survives_close_and_reopen() {
         ));
 
         let mut committed = Vec::new();
+        let mut expected_index = 0_u64;
         for (k, v) in [
             (b"alpha".as_slice(), b"one".as_slice()),
             (b"beta".as_slice(), b"two".as_slice()),
@@ -186,11 +187,21 @@ fn two_node_require_passive_acks_survives_close_and_reopen() {
                 .prepare_write(&active, encode_kv_payload(k, v))
                 .expect("prepare write");
             let ack = passive_store
-                .apply_prepared_atomic(&mut passive, &prepared, |txn, p| {
-                    let (pk, pv) = decode_kv_payload(&p.payload);
-                    txn.put(KV_DB, pk, pv)
-                })
-                .expect("passive atomic prepare+apply+sync");
+                .stage_prepared_atomic(&passive, &prepared, Some(&membership))
+                .expect("passive stage-only prepare");
+            // Idempotent re-stage returns the same ack without mutating state.
+            let ack_again = passive_store
+                .stage_prepared_atomic(&passive, &prepared, Some(&membership))
+                .expect("idempotent re-stage");
+            assert_eq!(ack, ack_again);
+            // P0-2: zero dirty reads and watermarks do NOT advance during stage phase.
+            assert_eq!(passive_store.read(KV_DB, k).unwrap(), None);
+            assert_eq!(
+                passive_store.watermark().unwrap().committed_index,
+                expected_index
+            );
+            assert_eq!(passive.watermark().committed_index, expected_index);
+
             let proof = CommitProof::from_acks(&prepared, &[ack]).expect("build commit proof");
 
             // Active commits only with passive ack proof.
@@ -201,14 +212,48 @@ fn two_node_require_passive_acks_survives_close_and_reopen() {
                 })
                 .expect("active atomic commit+sync");
 
-            // Passive promotes staged proposal into its committed log.
+            // Passive atomically applies domain + promotes staged proposal into committed log + advances watermark.
             passive_store
-                .confirm_staged_committed_atomic(&rec, policy, Some(&membership))
-                .expect("passive promote staged to committed log");
-            // Idempotent re-confirm succeeds.
+                .confirm_staged_committed_atomic(
+                    &mut passive,
+                    &rec,
+                    policy,
+                    Some(&membership),
+                    |txn, r| {
+                        let (pk, pv) = decode_kv_payload(&r.payload);
+                        txn.put(KV_DB, pk, pv)
+                    },
+                )
+                .expect("passive atomic confirm+apply");
+            expected_index += 1;
+            assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
+            assert_eq!(passive.watermark().committed_index, expected_index);
+            assert_eq!(passive_store.read(KV_DB, k).unwrap().as_deref(), Some(v));
+
+            // Idempotent re-confirm does NOT re-run apply_domain and monotonically merges new ack_replicas.
+            let mut rec_with_extra_ack = rec.clone();
+            rec_with_extra_ack.proof = CommitProof::from_ack_replicas(
+                rec.leader_epoch,
+                rec.index,
+                rec.record_hash,
+                [2, 3],
+            );
+            let extended_membership = ClusterMembership::new([1, 2, 3]).unwrap();
             passive_store
-                .confirm_staged_committed_atomic(&rec, policy, Some(&membership))
-                .expect("idempotent confirm");
+                .confirm_staged_committed_atomic(
+                    &mut passive,
+                    &rec_with_extra_ack,
+                    policy,
+                    Some(&extended_membership),
+                    |_, _| panic!("apply_domain must not re-run on idempotent confirm"),
+                )
+                .expect("idempotent confirm merges acks");
+            let stored_passive = passive_store.read_log_record(rec.index).unwrap().unwrap();
+            assert_eq!(
+                stored_passive.proof.ack_replicas,
+                [2, 3].into_iter().collect()
+            );
+            assert_eq!(stored_passive.proof.durable_ack_count, 2);
 
             committed.push(rec);
         }
@@ -245,12 +290,17 @@ fn two_node_require_passive_acks_survives_close_and_reopen() {
                 .as_ref(),
             Some(expected)
         );
-        assert_eq!(
-            passive_reopened
-                .read_log_record(expected.index)
-                .unwrap()
-                .as_ref(),
-            Some(expected)
+        let passive_rec = passive_reopened
+            .read_log_record(expected.index)
+            .unwrap()
+            .unwrap();
+        assert_eq!(passive_rec.record_hash, expected.record_hash);
+        assert_eq!(passive_rec.payload, expected.payload);
+        assert!(
+            passive_rec
+                .proof
+                .ack_replicas
+                .is_superset(&expected.proof.ack_replicas)
         );
     }
 }
@@ -323,6 +373,22 @@ fn sticky_diverged_and_operator_recovery_persist_across_reopen() {
             ))
         ));
         assert!(matches!(
+            reopened.read(KV_DB, b"k"),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::ReplicaNotEligible {
+                    readiness: ReplicaReadiness::Diverged
+                }
+            ))
+        ));
+        assert!(matches!(
+            reopened.read_transaction(|txn| txn.get(KV_DB, b"k")),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::ReplicaNotEligible {
+                    readiness: ReplicaReadiness::Diverged
+                }
+            ))
+        ));
+        assert!(matches!(
             reopened.fence_active(2, 1, DurabilityPolicy::LocalOnly, None),
             Err(ReplicationStoreError::Replication(
                 ReplicationError::ReplicaNotEligible {
@@ -347,15 +413,26 @@ fn sticky_diverged_and_operator_recovery_persist_across_reopen() {
         reopened.ensure_read_eligible().unwrap();
     }
 
-    // 2. OperatorRecoveryRequired persists across reopen and blocks even snapshot install.
+    // 2. OperatorRecoveryRequired persists across reopen, restores onto passive, and blocks even snapshot install.
     let op_dir = TempDir::new().unwrap();
     {
         let store = open_store(op_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
-        store.mark_operator_recovery_required().unwrap();
+        let mut passive = store.restore_passive_state(2).unwrap();
+        store
+            .mark_operator_recovery_required(Some(&mut passive))
+            .unwrap();
+        assert_eq!(
+            passive.readiness(),
+            ReplicaReadiness::OperatorRecoveryRequired
+        );
     }
     {
         let reopened = open_store(op_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
         let mut passive = reopened.restore_passive_state(2).unwrap();
+        assert_eq!(
+            passive.readiness(),
+            ReplicaReadiness::OperatorRecoveryRequired
+        );
         assert_eq!(
             reopened.persisted_readiness().unwrap(),
             PersistedReadiness::OperatorRecoveryRequired
@@ -583,6 +660,276 @@ fn corrupted_log_record_detected_by_blake3_checksum() {
                 &rtxn,
                 Some(REPL_META_DB_NAME),
             )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn staged_proposal_membership_overwrite_fence_discard_and_snapshot_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let membership = ClusterMembership::new([1, 2, 3]).unwrap();
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    // 1. stage_prepared_atomic rejects writer outside ClusterMembership (P1-H).
+    let rogue_payload = encode_kv_payload(b"r", b"x");
+    let rogue_hash =
+        shared_lmdb::replication::compute_record_hash(1, 1, [0; 32], 99, &rogue_payload);
+    let rogue = shared_lmdb::replication::PreparedRecord {
+        leader_epoch: 1,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: rogue_hash,
+        writer_replica_id: 99,
+        payload: rogue_payload,
+    };
+    assert!(matches!(
+        store.stage_prepared_atomic(&passive, &rogue, Some(&membership)),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::UnknownAckReplica {
+                index: 1,
+                replica_id: 99,
+            }
+        ))
+    ));
+    assert!(store.list_staged_prepared().unwrap().is_empty());
+
+    // 2. Stage proposal from leader 1 at epoch 1.
+    let p1_payload = encode_kv_payload(b"k1", b"epoch1");
+    let p1_hash = shared_lmdb::replication::compute_record_hash(1, 1, [0; 32], 1, &p1_payload);
+    let p1 = shared_lmdb::replication::PreparedRecord {
+        leader_epoch: 1,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: p1_hash,
+        writer_replica_id: 1,
+        payload: p1_payload,
+    };
+    store
+        .stage_prepared_atomic(&passive, &p1, Some(&membership))
+        .expect("stage epoch 1");
+
+    // 3. fence_active fails closed while staged proposal is pending (P0-2).
+    assert!(matches!(
+        store.fence_active(2, 2, DurabilityPolicy::LocalOnly, None),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::PendingStagedProposals { first_index: 1 }
+        ))
+    ));
+
+    // 4. Equal-epoch conflicting proposal at same index is rejected.
+    let conflict_payload = encode_kv_payload(b"k1", b"conflict");
+    let conflict_hash =
+        shared_lmdb::replication::compute_record_hash(1, 1, [0; 32], 1, &conflict_payload);
+    let conflict = shared_lmdb::replication::PreparedRecord {
+        leader_epoch: 1,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: conflict_hash,
+        writer_replica_id: 1,
+        payload: conflict_payload,
+    };
+    assert!(matches!(
+        store.stage_prepared_atomic(&passive, &conflict, Some(&membership)),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ConflictingRecord { index: 1 }
+        ))
+    ));
+
+    // 5. Higher leader_epoch overwrites dead leader's uncommitted staged proposal.
+    let p2_payload = encode_kv_payload(b"k1", b"epoch2");
+    let p2_hash = shared_lmdb::replication::compute_record_hash(2, 1, [0; 32], 3, &p2_payload);
+    let p2 = shared_lmdb::replication::PreparedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: p2_hash,
+        writer_replica_id: 3,
+        payload: p2_payload,
+    };
+    store
+        .stage_prepared_atomic(&passive, &p2, Some(&membership))
+        .expect("epoch 2 overwrites uncommitted epoch 1 staged proposal");
+    assert_eq!(store.read_staged_prepared(1).unwrap().as_ref(), Some(&p2));
+
+    // 6. install_snapshot_atomic at index 0 clears pending staged proposal at index 1.
+    store
+        .install_snapshot_atomic(
+            &mut passive,
+            shared_lmdb::replication::SyncWatermark::default(),
+            |_| Ok(()),
+        )
+        .expect("snapshot clears pending staged proposal");
+    assert!(store.list_staged_prepared().unwrap().is_empty());
+
+    // 7. Re-stage epoch 1, discard via discard_staged_from, then fence_active at epoch 2 succeeds.
+    store
+        .stage_prepared_atomic(&passive, &p1, Some(&membership))
+        .unwrap();
+    assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+    assert!(store.list_staged_prepared().unwrap().is_empty());
+    let _active = store
+        .fence_active(2, 2, DurabilityPolicy::LocalOnly, Some(membership.clone()))
+        .expect("fence succeeds after discard");
+
+    // 8. confirm_staged_committed_atomic rejects leader_epoch < highest_fenced_epoch (P1-F).
+    let stale_committed = p1.into_committed(CommitProof::from_ack_replicas(1, 1, p1_hash, [2]));
+    assert!(matches!(
+        store.confirm_staged_committed_atomic(
+            &mut passive,
+            &stale_committed,
+            DurabilityPolicy::RequirePassiveAcks { min_acks: 1 },
+            Some(&membership),
+            |_, _| Ok(()),
+        ),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::LeaderEpochRegression {
+                previous: 2,
+                actual: 1,
+            }
+        ))
+    ));
+}
+
+#[test]
+fn trim_log_before_refuses_compaction_on_diverged_and_operator_recovery() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    for i in 1..=3_u64 {
+        let key = format!("k{i}");
+        let val = format!("v{i}");
+        store
+            .execute_active_write(
+                &mut active,
+                encode_kv_payload(key.as_bytes(), val.as_bytes()),
+                |txn, p| {
+                    let (pk, pv) = decode_kv_payload(&p.payload);
+                    txn.put(KV_DB, pk, pv)
+                },
+            )
+            .unwrap();
+    }
+
+    store.mark_diverged(None).unwrap();
+    assert!(store.trim_log_before(2).is_err());
+    assert!(store.read_log_record(1).unwrap().is_some());
+
+    store.mark_operator_recovery_required(None).unwrap();
+    assert!(store.trim_log_before(2).is_err());
+    assert!(store.read_log_record(1).unwrap().is_some());
+
+    store.clear_persisted_readiness().unwrap();
+    assert_eq!(store.trim_log_before(2).unwrap(), 1);
+    assert_eq!(store.read_log_record(1).unwrap(), None);
+    assert!(store.read_log_record(2).unwrap().is_some());
+}
+
+#[test]
+fn fetch_after_with_byte_limit_enforces_budget_and_forward_progress() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let big_val = vec![0x42_u8; 1024];
+    for i in 1..=3_u64 {
+        let key = format!("k{i}");
+        store
+            .execute_active_write(
+                &mut active,
+                encode_kv_payload(key.as_bytes(), &big_val),
+                |txn, p| {
+                    let (pk, pv) = decode_kv_payload(&p.payload);
+                    txn.put(KV_DB, pk, pv)
+                },
+            )
+            .unwrap();
+    }
+
+    let wm0 = shared_lmdb::replication::SyncWatermark::default();
+    // Tiny budget still returns 1 record so oversized single entries make forward progress.
+    match store.fetch_after_with_byte_limit(wm0, 10, 100).unwrap() {
+        FetchOutcome::Batch(b) => assert_eq!(b.records.len(), 1),
+        other => panic!("expected Batch, got {other:?}"),
+    }
+    // Budget fitting 2 records stops before the 3rd.
+    match store.fetch_after_with_byte_limit(wm0, 10, 2500).unwrap() {
+        FetchOutcome::Batch(b) => {
+            assert_eq!(b.records.len(), 2);
+            assert_eq!(b.first_index(), Some(1));
+            assert_eq!(b.last_index(), Some(2));
+        }
+        other => panic!("expected Batch, got {other:?}"),
+    }
+    // Generous budget returns all 3 records.
+    match store.fetch_after_with_byte_limit(wm0, 10, 10_000).unwrap() {
+        FetchOutcome::Batch(b) => assert_eq!(b.records.len(), 3),
+        other => panic!("expected Batch, got {other:?}"),
+    }
+}
+
+#[test]
+fn internal_reserved_dbs_fits_all_four_internal_dbs_with_max_dbs_one() {
+    use shared_lmdb::heed::types::Bytes;
+    use shared_lmdb::{INTERNAL_RESERVED_DBS, META_DB_NAME};
+
+    assert_eq!(INTERNAL_RESERVED_DBS, 4);
+
+    let dir = TempDir::new().unwrap();
+    // Opens KV_DB (1 user DB) plus REPL_META_DB_NAME and REPL_LOG_DB_NAME with max_dbs = 1.
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    // Also create the remaining two reserved internal DBs (schema meta + migration audit)
+    // in the same environment to prove all 5 named DBs coexist without MDB_DBS_FULL.
+    const AUDIT_DB_NAME: &str = "__shared_lmdb_migration_audit";
+    let env = store.env();
+    let mut wtxn = env.write_txn().unwrap();
+    let schema_meta_db = env
+        .create_database::<Bytes, Bytes>(&mut wtxn, Some(META_DB_NAME))
+        .expect("create schema meta db within reserved slots");
+    let audit_db = env
+        .create_database::<Bytes, Bytes>(&mut wtxn, Some(AUDIT_DB_NAME))
+        .expect("create migration audit db within reserved slots");
+    schema_meta_db.put(&mut wtxn, b"m", b"1").unwrap();
+    audit_db.put(&mut wtxn, b"a", b"1").unwrap();
+    wtxn.commit().unwrap();
+
+    let rtxn = env.read_txn().unwrap();
+    assert_eq!(
+        schema_meta_db.get(&rtxn, b"m").unwrap(),
+        Some(b"1".as_slice())
+    );
+    assert_eq!(audit_db.get(&rtxn, b"a").unwrap(), Some(b"1".as_slice()));
+    drop(rtxn);
+    assert_eq!(store.read(KV_DB, b"k1").unwrap(), Some(b"v1".to_vec()));
+    assert!(store.read_log_record(1).unwrap().is_some());
+    assert!(
+        store
+            .env()
+            .open_database::<Bytes, Bytes>(
+                &store.env().read_txn().unwrap(),
+                Some(REPL_META_DB_NAME)
+            )
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .env()
+            .open_database::<Bytes, Bytes>(&store.env().read_txn().unwrap(), Some(REPL_LOG_DB_NAME))
             .unwrap()
             .is_some()
     );

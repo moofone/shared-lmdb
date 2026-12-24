@@ -20,7 +20,7 @@ LMDB Environment (heed::Env<heed::WithoutTls>)
   |     - "s2i:" || db_id_be32 || series_key (<= 511 bytes): u64 BE series_id
   |     - "i2s:" || db_id_be32 || series_id_be64 (16 bytes): UTF-8 series_key bytes
   |     - "sc3:" || db_id_be32 || series_id_be64 (16 bytes):
-  |       u64 LE sample count for Circular/MaxAgeMs rotation (deleted when count == 0)
+  |       u64 LE sample count maintained exclusively for Circular rotation (deleted when count == 0)
   |
   +-- __shared_lmdb_migration_audit (internal, created by migrations feature)
   |     - "manifest_hash": hex BLAKE3 digest of last completed migration manifest
@@ -37,11 +37,11 @@ LMDB Environment (heed::Env<heed::WithoutTls>)
         - index_be (8 bytes): RLCR frame (CommittedRecord + CommitProof + trailing BLAKE3)
 ```
 
-`INTERNAL_RESERVED_DBS` (`2`) is transparently added to `config.max_dbs`, so `max_dbs` always represents user-visible named databases. User DB names must be non-empty, contain no interior NUL bytes, be `<= 511` bytes, and must not start with `__shared_lmdb_`.
+`INTERNAL_RESERVED_DBS` (`4`) is transparently added to `config.max_dbs` to cover `__shared_lmdb_meta`, `__shared_lmdb_migration_audit`, `__shared_lmdb_repl_meta`, and `__shared_lmdb_repl_log` simultaneously, so `max_dbs` always represents user-visible named databases. User DB names must be non-empty, contain no interior NUL bytes, be `<= 511` bytes (`MAX_TIMESERIES_DB_NAME_BYTES = 507` for timeseries DBs to leave 4 bytes for the `sm2:` prefix), and must not start with `__shared_lmdb_`.
 
 Sibling migration coordination files live in the **parent directory** of the live environment:
 - `.{dir_name}.migration.lock` — OS advisory lock
-- `.{dir_name}.migration.journal` — cutover journal checked on `LmdbTimeseriesStore::open`
+- `.{dir_name}.migration.journal` — cutover journal checked on all store `open` entrypoints (`LmdbTimeseriesStore::open` and `LmdbMultiDbStore::open`)
 
 ## Core Storage Engines
 
@@ -51,8 +51,8 @@ Stores binary payloads keyed by fixed 16-byte dictionary-interned binary keys (`
 
 | Method | Txn | Behavior |
 |---|---|---|
-| `open(root, config, label)` | write | Validates limits (`max_count >= 1`, `host_page_size()` alignment), checks sibling cutover journal, clears stale readers, checks/inits `sm2:{db_name}` and `db_id` |
-| `upsert_sample(series_key, ts, value, validate)` | write | Resolves/allocates `series_id` (cached post-commit), upserts single 16-byte key row with conflict callback and skew check |
+| `open(root, config, label)` | write | Validates limits (`max_count >= 1`, `MAX_TIMESERIES_DB_NAME_BYTES = 507`, `host_page_size()` alignment), checks sibling cutover journal/lock, clears stale readers, checks/inits `sm2:{db_name}` and `db_id`, clears stale `sc3:` counters if non-`Circular` |
+| `upsert_sample(series_key, ts, value, validate)` | write | Resolves/allocates `series_id` (cached post-commit in bounded `series_cache`), upserts single 16-byte key row with conflict callback and skew check |
 | `upsert_batch` / `upsert_batch_refs` | write | Atomic batch upsert with per-row conflict callback and empty-series adjacent-gap skew check |
 | `replace_history(series_key, samples)` | write | Delete series range and insert replacements atomically (bypasses skew check; empty replace on unseen series does not allocate) |
 | `load_from(series_key, start_ms)` | read | Load all samples `>= start_ms` in ascending order (unseen series returns empty without allocating) |
@@ -61,7 +61,7 @@ Stores binary payloads keyed by fixed 16-byte dictionary-interned binary keys (`
 | `max_timestamp(series_key)` | read | `O(log N)` reverse-tail seek for newest timestamp |
 | `delete_range(series_key, range)` | write | `O(1)` memory cursor deletion for any `RangeBounds<u64>` (unseen series is a no-op) |
 | `delete_timestamps_batch(series_key, timestamps)` | write | Bulk exact-timestamp delete (`O(M log N)`) (unseen series is a no-op) |
-| `force_sync()` / `durability()` | — | Flush dirty pages (`fsync`), inspect config |
+| `force_sync()` / `durability()` / `clear_series_cache()` | — | Flush dirty pages (`fsync`), inspect config, or clear bounded `series_cache` (`DEFAULT_SERIES_CACHE_CAPACITY = 65_536`) |
 | `env()` / `env_path()` / `prepare_for_closing()` | — | Access underlying `WithoutTls` env or begin clean close |
 
 ### `LmdbMultiDbStore`
@@ -79,10 +79,10 @@ Manages multiple named `Database<Bytes, Bytes>` instances inside one environment
 
 ## Additional Modules
 
-- **`replication`** (always enabled): Two-phase protocol (`PreparedRecord`, `ReplicaAck`, `AckAuthenticator`, bound `CommitProof` with `BTreeSet<ReplicaId>` / `u16` IDs and writer self-ack exclusion), `ClusterMembership`, RAII `InFlightCommitGuard`, `ActiveReplicatorState` (`begin_commit`, `prepare_payload`, `finalize_prepared`), `PassiveReplicaState` (`apply_batch`, `apply_batch_with_membership`, `apply_prepared`), `validate_committed_batch` / `validate_committed_batch_with_membership`, `compute_record_hash`, `compute_ack_digest`, `FetchOutcome::SnapshotRequired`, `SafeShutdownPlan`, `TrafficDrain`, `InMemoryCommittedLog`, `InMemoryTrafficDrain`.
-- **`replication_store`** (always enabled): `ReplicatedLmdbStore` wrapping `LmdbMultiDbStore` with `__shared_lmdb_repl_meta` and `__shared_lmdb_repl_log`, sticky `PersistedReadiness`, atomic single-`RwTxn` domain + replication writes, staged proposal recovery, and automatic `force_sync()` when `durability != DurabilityMode::Sync`.
-- **`migrations`** (`--features migrations`): Shadow-env batch runner with sibling `.{dir_name}.migration.lock` and `.{dir_name}.migration.journal`, `recover_interrupted_migration`, `MigrationRunner::{run, run_resumable, dry_run, run_closing_store, run_resumable_closing_store}`, `checkpoint_v2` (`RowsComplete`), `last_txn_id` concurrency check, `RunnerPolicies::{target_map_size, close_timeout}`, `verify_migration_artifacts` (verifies `s2i:` / `i2s:` bijection), separated `LossyConsentVerifier`, `compute_source_fingerprint`, and domain-separated 7-arg v2 `compute_lossy_consent_hash`. (`migrations-test` adds `test_harness::run_fixture_corpus`.)
-- **`postgres_sync`** (`--features postgres-sync`): Async PostgreSQL sync/restore with verbatim `series_key` validation, canonical table OID `pg_advisory_xact_lock`, single-`RoTxn` sync preflight with 16-byte wire framing overhead, single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (`NO SCROLL CURSOR`) with `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability, and `allow_empty_overwrite` guard (default `false`) enforced in both directions.
+- **`replication`** (always enabled): Two-phase protocol (`PreparedRecord`, `ReplicaAck`, `AckAuthenticator`, bound `CommitProof` with `BTreeSet<ReplicaId>` / `u16` IDs and writer self-ack exclusion), `ClusterMembership`, RAII `InFlightCommitGuard`, `ActiveReplicatorState` (`begin_commit`, `prepare_payload`, `finalize_prepared`), `PassiveReplicaState` (`validate_prepared`, `apply_batch`, `apply_batch_with_membership`, `apply_prepared`, `apply_prepared_with_membership` downgrading `FreshReadReplica -> Stale`), `validate_committed_batch` / `validate_committed_batch_with_membership`, `compute_record_hash`, `compute_ack_digest`, `FetchOutcome::SnapshotRequired`, `fetch_after_with_byte_limit` (`DEFAULT_MAX_FETCH_BATCH_BYTES = 64 MiB`), `SafeShutdownPlan`, `TrafficDrain`, `InMemoryCommittedLog`, `InMemoryTrafficDrain`.
+- **`replication_store`** (always enabled): `ReplicatedLmdbStore` wrapping `LmdbMultiDbStore` with `__shared_lmdb_repl_meta` and `__shared_lmdb_repl_log`, stage-only two-phase flow (`stage_prepared_atomic` -> `confirm_staged_committed_atomic` / `discard_staged_from`), `fence_active` rejecting pending `staged:` proposals (`ReplicationError::PendingStagedProposals`), readiness-gated `read` / `read_transaction`, `restore_passive_state` preserving `OperatorRecoveryRequired`, sticky `PersistedReadiness`, atomic single-`RwTxn` domain + replication writes (borrowing `wtxn` syscall-free via `write_txn_for_env_id`), and automatic `force_sync()` when `durability != DurabilityMode::Sync` (returning `ReplicationStoreError::SyncAfterCommit` on post-commit sync failure).
+- **`migrations`** (`--features migrations`): Shadow-env batch runner with sibling `.{dir_name}.migration.lock` and `.{dir_name}.migration.journal`, upfront same-filesystem check, explicit internal-DB allowlist (`__shared_lmdb_meta` and `__shared_lmdb_migration_audit`; fails closed if replication DBs exist), `.in_progress` sentinel version `"3"`, `recover_interrupted_migration`, `MigrationRunner::{run, run_resumable, dry_run, run_closing_store, run_resumable_closing_store}` (closing variants required on Windows), `checkpoint_v2` (`RowsComplete`), pre- and post-`wait_timeout` `last_txn_id` TOCTOU verification, `RunnerPolicies::{target_map_size, close_timeout}`, `verify_migration_artifacts` (verifies `s2i:` / `i2s:` bijection), separated `LossyConsentVerifier`, `compute_source_fingerprint`, and domain-separated 7-arg v2 `compute_lossy_consent_hash`. (`migrations-test` adds `test_harness::run_fixture_corpus`.)
+- **`postgres_sync`** (`--features postgres-sync`): Async PostgreSQL sync/restore with verbatim `series_key` validation, canonical table OID `pg_advisory_xact_lock`, single-`RoTxn` sync preflight with 16-byte wire framing overhead, single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Transaction::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready) with `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability, and `allow_empty_overwrite` guard (default `false`) enforced in both directions.
 
 ## Thread Safety & Concurrency
 
@@ -112,5 +112,6 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 | `libc` | `0.2` | Unix only | `sysconf(_SC_PAGESIZE)` and Unix filesystem/env identity checks |
 | `tokio-postgres` | `0.7` | `postgres-sync` | Optional PostgreSQL client (`optional = true`) |
 | `tokio` | `1` | `postgres-sync` | Optional `rt` + `sync` for `spawn_blocking` / streaming (`optional = true`) |
+| `futures-core` | `0.3` | `postgres-sync` | Optional `Stream` trait for `RowStream` polling (`default-features = false`, `optional = true`) |
 
 Optional dependencies live in the plain `[dependencies]` table (never beneath a `[target.*]` header) to avoid silently dropping them on non-matching targets; guarded by `tests/manifest_dependency_layout.rs`.

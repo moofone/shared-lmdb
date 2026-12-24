@@ -149,12 +149,21 @@ impl Drop for ChildGuard {
 }
 
 fn assert_reclaims_killed_readers(root: &Path, kind: &str) {
+    // Hold all 4 reader slots simultaneously before killing any child so the
+    // verifier proves `clear_stale_readers()` reclaims a completely full table
+    // rather than reusing a single slot sequentially.
+    let mut children = Vec::with_capacity(4);
     for slot in 0..4 {
         let marker = root.join(format!("reader-{kind}-{slot}.ready"));
         let mut command = child_command(root, "hold-read", kind);
         command.env(READY_ENV, &marker);
-        let mut child = ChildGuard(command.spawn().expect("spawn reader child"));
-        wait_until_ready(&mut child.0, &marker);
+        let child = ChildGuard(command.spawn().expect("spawn reader child"));
+        children.push((child, marker));
+    }
+    for (child, marker) in &mut children {
+        wait_until_ready(&mut child.0, marker);
+    }
+    for (mut child, _) in children {
         child.0.kill().expect("kill reader child");
         child.0.wait().expect("reap reader child");
     }

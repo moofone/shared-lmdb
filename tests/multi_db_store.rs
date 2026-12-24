@@ -637,12 +637,14 @@ fn domain_and_current_rows_share_commit_and_rollback() {
     let other = open_store(other_dir.path());
     other
         .write_transaction(|txn| {
+            assert!(!txn.belongs_to_env(&env));
             assert!(txn.write_txn_for(&env).is_none());
             Ok(())
         })
         .unwrap();
     for fail in [true, false] {
         let result = store.write_transaction(|txn| {
+            assert!(txn.belongs_to_env(&env));
             observations
                 .put(txn.write_txn_for(&env).unwrap(), b"interval", b"candle")
                 .expect("write through borrowed transaction");
@@ -1152,38 +1154,43 @@ fn snapshot_install_serializes_concurrent_writer_without_lost_update_and_validat
         })
         .expect("seed");
 
-    let (started_tx, started_rx) = mpsc::channel();
+    let start_barrier = Arc::new(Barrier::new(2));
     let (writer_done_tx, writer_done_rx) = mpsc::channel();
     let writer_store = Arc::clone(&store);
+    let writer_barrier = Arc::clone(&start_barrier);
     let writer = std::thread::spawn(move || {
-        started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("wait for snapshot install start");
+        // Wait until `install_snapshot_from_db` is already holding LMDB's write txn.
+        writer_barrier.wait();
         let res =
             writer_store.write_transaction(|txn| txn.put("raft_log", b"0002", b"concurrent-write"));
         writer_done_tx.send(res).expect("report writer completion");
     });
 
+    let mut checked_contention = false;
     store
         .install_snapshot_from_db(
             "raft_log",
             &["raft_log", "auth_events"],
             |txn, key, value| {
-                let _ = started_tx.send(());
-                // Concurrent writer must block on the write lock held by install_snapshot_from_db.
-                assert!(
-                    matches!(
-                        writer_done_rx.recv_timeout(Duration::from_millis(50)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ),
-                    "concurrent writer committed before snapshot install released write txn"
-                );
+                if !checked_contention {
+                    checked_contention = true;
+                    start_barrier.wait();
+                    // Concurrent writer must block on the write lock held by install_snapshot_from_db.
+                    assert!(
+                        matches!(
+                            writer_done_rx.recv_timeout(Duration::from_millis(50)),
+                            Err(mpsc::RecvTimeoutError::Timeout)
+                        ),
+                        "concurrent writer committed before snapshot install released write txn"
+                    );
+                }
                 txn.put("raft_log", key, value)?;
                 txn.put("auth_events", key, value)
             },
             |txn| txn.put("watermarks", b"installed", b"0001"),
         )
         .expect("install snapshot");
+    assert!(checked_contention);
 
     writer_done_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1512,4 +1519,229 @@ fn on_disk_map_size_and_prepare_for_closing_and_renamed_dir_double_open_guard() 
             Some(b"still-alive".to_vec())
         );
     }
+}
+
+#[test]
+fn multi_db_open_guards_against_migration_journal_and_lock() {
+    let parent = temp_dir("shared-lmdb-multidb-mig-guard");
+    let target = parent.path().join("mydb");
+    let seed = open_store(&target);
+    seed.write_transaction(|txn| txn.put("raft_log", b"k", b"v"))
+        .expect("seed");
+    seed.force_sync().expect("sync");
+    seed.prepare_for_closing().wait();
+
+    let journal = parent.path().join(".mydb.migration.journal");
+    std::fs::write(&journal, b"cutover-in-progress").expect("write journal");
+
+    for res in [
+        LmdbMultiDbStore::open(
+            &target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "rw-journal-blocked",
+        ),
+        LmdbMultiDbStore::open_existing_read_only(
+            &target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "ro-journal-blocked",
+        ),
+    ] {
+        assert!(matches!(res, Err(LmdbError::Validation(_))));
+    }
+
+    // Symlink to the same directory must NOT bypass the journal check.
+    #[cfg(unix)]
+    {
+        let link = parent.path().join("mydb-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink mydb");
+        assert!(matches!(
+            LmdbMultiDbStore::open(&link, MultiDbStoreConfig::new(["raft_log"]), "link-rw"),
+            Err(LmdbError::Validation(_))
+        ));
+        assert!(matches!(
+            LmdbMultiDbStore::open_existing_read_only(
+                &link,
+                MultiDbStoreConfig::new(["raft_log"]),
+                "link-ro"
+            ),
+            Err(LmdbError::Validation(_))
+        ));
+    }
+
+    // Child process opening "." must also detect the canonical sibling journal.
+    let child_env = "SHARED_LMDB_DOT_JOURNAL_CHILD";
+    let status = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .args([
+            "--exact",
+            "multi_db_open_dot_with_journal_child",
+            "--nocapture",
+        ])
+        .current_dir(&target)
+        .env(child_env, "1")
+        .status()
+        .expect("spawn dot-journal child");
+    assert!(status.success(), "dot-journal child failed: {status}");
+
+    std::fs::remove_file(&journal).expect("remove journal");
+
+    // Held exclusive sibling `.mydb.migration.lock` must block both rw and ro opens.
+    let lock_path = parent.path().join(".mydb.migration.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("create migration lock");
+    lock_file.try_lock().expect("acquire exclusive lock");
+    assert!(matches!(
+        LmdbMultiDbStore::open(&target, MultiDbStoreConfig::new(["raft_log"]), "rw-locked"),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        LmdbMultiDbStore::open_existing_read_only(
+            &target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "ro-locked"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+    drop(lock_file);
+
+    // After lock is released and journal is gone, open succeeds cleanly.
+    let reopened = open_store(&target);
+    assert_eq!(
+        reopened.read("raft_log", b"k").unwrap(),
+        Some(b"v".to_vec())
+    );
+}
+
+#[test]
+fn multi_db_open_dot_with_journal_child() {
+    if std::env::var("SHARED_LMDB_DOT_JOURNAL_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let dot = std::path::Path::new(".");
+    assert!(matches!(
+        LmdbMultiDbStore::open(dot, MultiDbStoreConfig::new(["raft_log"]), "dot-rw"),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        LmdbMultiDbStore::open_existing_read_only(
+            dot,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "dot-ro"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+}
+
+#[test]
+fn verify_and_extract_rejects_forged_payload_len_live_env_and_supports_rw_reopen() {
+    let dir = temp_dir("shared-lmdb-extract-hardening");
+    let src_dir = dir.path().join("src");
+    let store = open_store(&src_dir);
+    store
+        .write_transaction(|txn| txn.put("raft_log", b"k1", b"v1"))
+        .expect("seed");
+
+    let envelope_path = dir.path().join("snap.slmb");
+    let header = store
+        .export_snapshot_envelope(&envelope_path)
+        .expect("export envelope");
+
+    // 1. Forged payload_len larger than file length fails before creating any temp file.
+    let forged_path = dir.path().join("forged.slmb");
+    let mut forged = std::fs::read(&envelope_path).expect("read valid envelope");
+    let fake_len = header
+        .payload_len
+        .saturating_add(u64::from(header.page_size));
+    forged[24..32].copy_from_slice(&fake_len.to_le_bytes());
+    std::fs::write(&forged_path, &forged).expect("write forged envelope");
+
+    let forged_out_dir = dir.path().join("forged-out");
+    std::fs::create_dir_all(&forged_out_dir).expect("create forged-out dir");
+    let forged_err =
+        verify_and_extract_snapshot_envelope(&forged_path, &forged_out_dir.join("data.mdb"), None)
+            .expect_err("forged payload_len must fail");
+    assert!(matches!(forged_err, LmdbError::Validation(_)));
+    assert!(directory_entries(&forged_out_dir).is_empty());
+
+    // 2. On Unix, extracting over live data.mdb, lock.mdb, or hardlinks to them fails closed.
+    #[cfg(unix)]
+    {
+        let live_data = store.env_path().join("data.mdb");
+        let live_lock = store.env_path().join("lock.mdb");
+        let data_link = dir.path().join("live-data-link.mdb");
+        let lock_link = dir.path().join("live-lock-link.mdb");
+        std::fs::hard_link(&live_data, &data_link).expect("hardlink data.mdb");
+        std::fs::hard_link(&live_lock, &lock_link).expect("hardlink lock.mdb");
+
+        for target in [&live_data, &live_lock, &data_link, &lock_link] {
+            let err = verify_and_extract_snapshot_envelope(&envelope_path, target, None)
+                .expect_err("must refuse extracting over live env file");
+            assert!(
+                matches!(err, LmdbError::Validation(_)),
+                "target {}: got {err}",
+                target.display()
+            );
+        }
+    }
+
+    // 3. Valid extracted data.mdb can be reopened read-write and mutated cleanly.
+    let rw_dir = dir.path().join("reopened-rw");
+    std::fs::create_dir_all(&rw_dir).expect("create rw dir");
+    verify_and_extract_snapshot_envelope(&envelope_path, &rw_dir.join("data.mdb"), None)
+        .expect("extract valid snapshot");
+    let rw = open_store(&rw_dir);
+    assert_eq!(rw.read("raft_log", b"k1").unwrap(), Some(b"v1".to_vec()));
+    rw.write_transaction(|txn| txn.put("raft_log", b"k2", b"v2"))
+        .expect("mutate extracted rw store");
+    assert_eq!(rw.read("raft_log", b"k2").unwrap(), Some(b"v2".to_vec()));
+}
+
+#[cfg(unix)]
+#[test]
+fn from_env_registers_open_env_identity_guard() {
+    let dir = temp_dir("shared-lmdb-from-env-guard");
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    std::fs::create_dir_all(&dir_a).expect("create dir_a");
+
+    // SAFETY: dedicated tempdir, single open.
+    let env = unsafe {
+        shared_lmdb::heed::EnvOpenOptions::new()
+            .read_txn_without_tls()
+            .max_dbs(4)
+            .open(&dir_a)
+            .expect("open env")
+    };
+    let live = LmdbMultiDbStore::from_env(env.clone(), ["db1"], "from-env-live")
+        .expect("wrap with from_env");
+    // Re-wrapping the same canonical path increments refcount cleanly.
+    let live_dup =
+        LmdbMultiDbStore::from_env(env, ["db1"], "from-env-dup").expect("second from_env");
+    live.write_transaction(|txn| txn.put("db1", b"k", b"v"))
+        .expect("write");
+
+    std::fs::rename(&dir_a, &dir_b).expect("rename dir_a -> dir_b");
+    let err = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["db1"]), "reopen-b")
+        .expect_err("different-path reopen of from_env store must fail");
+    assert!(matches!(err, LmdbError::Validation(_)));
+
+    assert_eq!(live_dup.read("db1", b"k").unwrap(), Some(b"v".to_vec()));
+    drop(live_dup);
+    // Still blocked while first handle is alive.
+    let err2 = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["db1"]), "reopen-b-2")
+        .expect_err("still blocked while first from_env handle is alive");
+    assert!(matches!(err2, LmdbError::Validation(_)));
+
+    live.prepare_for_closing().wait();
+    let reopened = LmdbMultiDbStore::open(
+        &dir_b,
+        MultiDbStoreConfig::new(["db1"]),
+        "reopen-after-close",
+    )
+    .expect("reopen succeeds after close");
+    assert_eq!(reopened.read("db1", b"k").unwrap(), Some(b"v".to_vec()));
 }

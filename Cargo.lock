@@ -1081,6 +1081,7 @@ name = "shared-lmdb"
 version = "0.2.0"
 dependencies = [
  "blake3",
+ "futures-core",
  "heed",
  "libc",
  "proptest",
