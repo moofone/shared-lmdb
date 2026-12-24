@@ -13,9 +13,6 @@ publish = false
 [features]
 default = []
 postgres-sync = ["dep:tokio-postgres", "dep:tokio"]
-# Deprecated additive no-op kept for workspace compatibility; configure
-# `StoreConfig::with_key_encoding(KeyEncoding::BinaryBe64)` at runtime instead.
-binary-keys = []
 migrations = []
 migrations-test = ["migrations"]
 
@@ -40,3 +37,6 @@ proptest = { version = "1" }
 # write_txn fails EINVAL. posix-sem names the lock with a 64-bit FNV hash.
 [target.'cfg(target_os = "macos")'.dependencies]
 heed = { version = "0.22.1", default-features = false, features = ["posix-sem"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -42,6 +42,18 @@ fn has_dep_key(entries: &[&str], dep_name: &str) -> bool {
     })
 }
 
+fn find_dep_line<'a>(entries: &[&'a str], dep_name: &str) -> Option<&'a str> {
+    entries.iter().copied().find(|line| {
+        line.split_once('=')
+            .map(|(k, _)| k.trim() == dep_name)
+            .unwrap_or(false)
+    })
+}
+
+fn dep_key_name(line: &str) -> Option<&str> {
+    line.split_once('=').map(|(k, _)| k.trim())
+}
+
 fn extract_heed_version<'a>(entries: &[&'a str]) -> Option<&'a str> {
     entries.iter().find_map(|line| {
         let (k, v) = line.split_once('=')?;
@@ -119,4 +131,50 @@ fn macos_posix_sem_heed_override_stays_target_scoped_and_version_matched() {
         base_ver, macos_ver,
         "heed version mismatch between [dependencies] and macOS target table"
     );
+}
+
+#[test]
+fn removed_binary_keys_feature_stays_absent() {
+    let sections = parse_sections();
+    let features = sections
+        .get("features")
+        .expect("[features] table must exist");
+    assert!(
+        !has_dep_key(features, "binary-keys"),
+        "`binary-keys` feature must stay removed; KeyEncoding is runtime-only"
+    );
+}
+
+#[test]
+fn postgres_sync_dependencies_stay_optional() {
+    let sections = parse_sections();
+    let deps = sections
+        .get("dependencies")
+        .expect("[dependencies] table must exist");
+
+    for optional_dep in ["tokio-postgres", "tokio"] {
+        let line = find_dep_line(deps, optional_dep)
+            .unwrap_or_else(|| panic!("`{optional_dep}` missing from [dependencies]"));
+        assert!(
+            line.contains("optional = true"),
+            "`{optional_dep}` must remain `optional = true` in [dependencies]: {line}"
+        );
+    }
+}
+
+#[test]
+fn unix_target_dependencies_only_contain_approved_crates() {
+    let sections = parse_sections();
+    let unix_deps = sections
+        .get("target.'cfg(unix)'.dependencies")
+        .expect("Unix target dependencies table must exist");
+    let approved = ["libc"];
+    for line in unix_deps {
+        let key = dep_key_name(line)
+            .unwrap_or_else(|| panic!("unexpected entry in Unix target dependencies: {line}"));
+        assert!(
+            approved.contains(&key),
+            "unapproved dependency `{key}` in [target.'cfg(unix)'.dependencies]"
+        );
+    }
 }

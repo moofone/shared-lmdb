@@ -1208,3 +1208,308 @@ fn snapshot_install_serializes_concurrent_writer_without_lost_update_and_validat
         Some(b"0001".to_vec())
     );
 }
+
+#[test]
+fn snapshot_targets_reject_live_lock_mdb_hardlinks_and_env_dir() {
+    let dir = temp_dir("shared-lmdb-lock-protect");
+    let src_dir = dir.path().join("src");
+    let store = open_store(&src_dir);
+    store
+        .write_transaction(|txn| txn.put("raft_log", b"0001", b"val"))
+        .expect("seed");
+
+    let live_data = store.env_path().join("data.mdb");
+    let live_lock = store.env_path().join("lock.mdb");
+    let env_dir = store.env_path().to_path_buf();
+
+    for target in [&live_data, &live_lock, &env_dir] {
+        assert!(
+            matches!(
+                store.copy_env_image_fast(target),
+                Err(LmdbError::Validation(_))
+            ),
+            "copy_env_image_fast must reject {}",
+            target.display()
+        );
+        assert!(
+            matches!(
+                store.export_snapshot_envelope(target),
+                Err(LmdbError::Validation(_))
+            ),
+            "export_snapshot_envelope must reject {}",
+            target.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let data_link = dir.path().join("hardlink-data.mdb");
+        let lock_link = dir.path().join("hardlink-lock.mdb");
+        std::fs::hard_link(&live_data, &data_link).expect("hardlink data.mdb");
+        std::fs::hard_link(&live_lock, &lock_link).expect("hardlink lock.mdb");
+
+        for target in [&data_link, &lock_link] {
+            assert!(
+                matches!(
+                    store.copy_env_image_fast(target),
+                    Err(LmdbError::Validation(_))
+                ),
+                "copy_env_image_fast must reject hardlink {}",
+                target.display()
+            );
+            assert!(
+                matches!(
+                    store.export_snapshot_envelope(target),
+                    Err(LmdbError::Validation(_))
+                ),
+                "export_snapshot_envelope must reject hardlink {}",
+                target.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_permissions_long_filename_and_malformed_envelopes() {
+    let dir = temp_dir("shared-lmdb-snap-hardening");
+    let src_dir = dir.path().join("src");
+    let store = open_store(&src_dir);
+    store
+        .write_transaction(|txn| txn.put("raft_log", b"k", b"secret"))
+        .expect("seed");
+
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    // 245-byte filename must not hit ENAMETOOLONG when creating sibling temp file.
+    let long_name = format!("{}.slmb", "s".repeat(240));
+    assert_eq!(long_name.len(), 245);
+    let long_env_path = out_dir.join(&long_name);
+    let header = store
+        .export_snapshot_envelope(&long_env_path)
+        .expect("export envelope with 245-byte filename");
+    assert!(long_env_path.is_file());
+
+    let copy_path = out_dir.join("copy.mdb");
+    store
+        .copy_env_image_fast(&copy_path)
+        .expect("fast copy snapshot");
+
+    let extracted_path = out_dir.join("extracted.mdb");
+    let verified = verify_and_extract_snapshot_envelope(&long_env_path, &extracted_path, None)
+        .expect("extract with host default page size");
+    assert_eq!(verified, header);
+
+    // Check 0o600 permissions on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&long_env_path, &copy_path, &extracted_path] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on {}", path.display());
+        }
+    }
+
+    // Malformed headers and payloads must fail closed without leaving partial files.
+    let valid_bytes = std::fs::read(&long_env_path).expect("read valid envelope");
+    let mut bad_magic = valid_bytes.clone();
+    bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+    let mut bad_ver = valid_bytes.clone();
+    bad_ver[8..10].copy_from_slice(&2_u16.to_le_bytes());
+    let mut bad_endian = valid_bytes.clone();
+    bad_endian[10] = 9;
+    let mut bad_ptr = valid_bytes.clone();
+    bad_ptr[11] = 16;
+    let mut bad_page = valid_bytes.clone();
+    bad_page[12..16].copy_from_slice(&3000_u32.to_le_bytes());
+    let mut bad_payload_small = valid_bytes.clone();
+    bad_payload_small[24..32].copy_from_slice(&u64::from(header.page_size).to_le_bytes());
+    let mut bad_payload_align = valid_bytes.clone();
+    bad_payload_align[24..32].copy_from_slice(&(u64::from(header.page_size) * 2 + 1).to_le_bytes());
+    let mut bad_map_small = valid_bytes.clone();
+    bad_map_small[16..24].copy_from_slice(&u64::from(header.page_size).to_le_bytes());
+    let mut bad_map_align = valid_bytes.clone();
+    bad_map_align[16..24].copy_from_slice(&(header.map_size + 1).to_le_bytes());
+    let truncated = valid_bytes[..valid_bytes.len() - 1].to_vec();
+    let mut trailing = valid_bytes.clone();
+    trailing.push(0xaa);
+
+    for (name, bytes) in [
+        ("bad_magic", bad_magic),
+        ("bad_ver", bad_ver),
+        ("bad_endian", bad_endian),
+        ("bad_ptr", bad_ptr),
+        ("bad_page", bad_page),
+        ("bad_payload_small", bad_payload_small),
+        ("bad_payload_align", bad_payload_align),
+        ("bad_map_small", bad_map_small),
+        ("bad_map_align", bad_map_align),
+        ("truncated", truncated),
+        ("trailing", trailing),
+    ] {
+        let env_file = dir.path().join(format!("{name}.slmb"));
+        std::fs::write(&env_file, &bytes).unwrap();
+        let target_dir = dir.path().join(format!("out-{name}"));
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target = target_dir.join("data.mdb");
+        let err = verify_and_extract_snapshot_envelope(&env_file, &target, Some(header.page_size))
+            .expect_err(&format!("{name} must fail"));
+        assert!(
+            matches!(err, LmdbError::Validation(_)),
+            "{name}: expected Validation, got {err}"
+        );
+        assert!(
+            directory_entries(&target_dir).is_empty(),
+            "{name} left files behind"
+        );
+    }
+}
+
+#[test]
+fn all_0xff_prefix_walks_and_deletes_work_without_overflow() {
+    let dir = temp_dir("shared-lmdb-0xff-prefix");
+    let store = open_store(dir.path());
+    let p_ff = [0xff_u8, 0xff];
+    let k1 = [0xff_u8, 0xff, 0x01];
+    let k2 = [0xff_u8, 0xff, 0x02];
+    let k3 = [0xff_u8, 0xfe, 0xff];
+
+    store
+        .write_transaction(|txn| {
+            txn.put("raft_log", &k3, b"before")?;
+            txn.put("raft_log", &k1, b"one")?;
+            txn.put("raft_log", &k2, b"two")
+        })
+        .unwrap();
+
+    let scanned = store
+        .scan_prefix_with_limit("raft_log", &p_ff, b"", 10)
+        .unwrap();
+    assert_eq!(
+        scanned,
+        vec![
+            (k1.to_vec(), b"one".to_vec()),
+            (k2.to_vec(), b"two".to_vec()),
+        ]
+    );
+
+    store
+        .read_transaction(|txn| {
+            let mut seen = Vec::new();
+            txn.walk_prefix("raft_log", &p_ff, &p_ff, |k, _| {
+                seen.push(k.to_vec());
+                Ok(())
+            })?;
+            assert_eq!(seen, vec![k1.to_vec(), k2.to_vec()]);
+            Ok(())
+        })
+        .unwrap();
+
+    let deleted = store
+        .write_transaction(|txn| txn.delete_prefix("raft_log", &p_ff))
+        .unwrap();
+    assert_eq!(deleted, 2);
+    assert_eq!(
+        store.scan("raft_log").unwrap(),
+        vec![(k3.to_vec(), b"before".to_vec())]
+    );
+}
+
+#[test]
+fn infer_durability_handles_map_async_and_all_modes() {
+    use shared_lmdb::DurabilityMode;
+
+    let cases = [
+        (heed::EnvFlags::MAP_ASYNC, DurabilityMode::NoSync),
+        (heed::EnvFlags::NO_SYNC, DurabilityMode::NoSync),
+        (heed::EnvFlags::NO_META_SYNC, DurabilityMode::NoMetaSync),
+        (heed::EnvFlags::empty(), DurabilityMode::Sync),
+    ];
+
+    for (flags, expected) in cases {
+        let dir = temp_dir("shared-lmdb-infer-durability");
+        // SAFETY: dedicated tempdir, single open.
+        let env = unsafe {
+            let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
+            opts.max_dbs(4);
+            if !flags.is_empty() {
+                opts.flags(flags);
+            }
+            opts.open(dir.path())
+        }
+        .expect("open env");
+        let store = LmdbMultiDbStore::from_env(env, ["db1"], "infer-test").expect("from_env");
+        assert_eq!(store.durability(), expected, "flags={flags:?}");
+    }
+}
+
+#[test]
+fn on_disk_map_size_and_prepare_for_closing_and_renamed_dir_double_open_guard() {
+    let dir = temp_dir("shared-lmdb-ondisk-mapsize");
+    let custom_map_size = 64 * 1024 * 1024;
+    let img_dir = dir.path().join("img");
+
+    // Read-write open must reject with_on_disk_map_size() (map_size_bytes == 0).
+    let rw_err = LmdbMultiDbStore::open(
+        &img_dir,
+        MultiDbStoreConfig::new(["db1"]).with_on_disk_map_size(),
+        "rw-zero",
+    )
+    .expect_err("rw open must reject zero map size");
+    assert!(matches!(rw_err, LmdbError::Validation(_)));
+
+    let mut cfg = MultiDbStoreConfig::new(["db1"]);
+    cfg.map_size_bytes = custom_map_size;
+    let store = LmdbMultiDbStore::open(&img_dir, cfg, "custom-map").expect("open custom map");
+    store
+        .write_transaction(|txn| txn.put("db1", b"k", b"v"))
+        .expect("seed");
+    store.force_sync().expect("sync");
+    store.prepare_for_closing().wait();
+
+    // Open read-only adopting the on-disk map size.
+    let ro = LmdbMultiDbStore::open_existing_read_only(
+        &img_dir,
+        MultiDbStoreConfig::new(["db1"]).with_on_disk_map_size(),
+        "ro-ondisk",
+    )
+    .expect("open read-only with on-disk map size");
+    assert_eq!(ro.read("db1", b"k").unwrap(), Some(b"v".to_vec()));
+    drop(ro);
+
+    // On Unix, opening the same (dev, ino) via a renamed directory while open must fail.
+    #[cfg(unix)]
+    {
+        let dir_a = dir.path().join("dir_a");
+        let dir_b = dir.path().join("dir_b");
+        let live = LmdbMultiDbStore::open(&dir_a, MultiDbStoreConfig::new(["db1"]), "live-a")
+            .expect("open dir_a");
+        live.write_transaction(|txn| txn.put("db1", b"k", b"still-alive"))
+            .unwrap();
+        std::fs::rename(&dir_a, &dir_b).expect("rename open env dir");
+
+        let double_open_err =
+            LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["db1"]), "reopen-b")
+                .expect_err("different-path reopen of same (dev, ino) must fail");
+        assert!(matches!(double_open_err, LmdbError::Validation(_)));
+
+        // Original handle remains usable and unaffected.
+        assert_eq!(
+            live.read("db1", b"k").unwrap(),
+            Some(b"still-alive".to_vec())
+        );
+        live.prepare_for_closing().wait();
+
+        // After closing the original handle, opening dir_b succeeds.
+        let reopened = LmdbMultiDbStore::open(
+            &dir_b,
+            MultiDbStoreConfig::new(["db1"]),
+            "reopen-after-close",
+        )
+        .expect("reopen after close");
+        assert_eq!(
+            reopened.read("db1", b"k").unwrap(),
+            Some(b"still-alive".to_vec())
+        );
+    }
+}
