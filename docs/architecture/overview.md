@@ -1,106 +1,90 @@
 # Architecture Overview
 
-## What It Is
+`shared-lmdb` is a Rust 2024 library (MSRV `1.89`) wrapping LMDB via `heed 0.22.1`. It provides two storage engines plus replication, shadow-env migrations, and PostgreSQL sync.
 
-`shared-lmdb` is a Rust library providing a timeseries key-value store backed by LMDB via the `heed` crate. It maps `(series_key, timestamp_ms)` pairs to opaque binary payloads, with built-in rotation policies for data retention.
+## Layout on Disk
 
-## Architecture
-
-```
-LMDB Environment (heed::Env)
+```text
+LMDB Environment (heed::Env<heed::WithoutTls>)
   |
-  +-- Database (heed::Database<Bytes, Bytes>)
-        |
-        +-- Key: "SYMBOL|TIMESTAMP"  (binary-keys) or "SYMBOL:TIMESTAMP" (default)
-        +-- Value: raw bytes
+  +-- User named DB(s) (heed::Database<Bytes, Bytes>)
+  |     - LmdbTimeseriesStore: 1 payload DB keyed by (series_key, timestamp_ms)
+  |     - LmdbMultiDbStore:   1..N named byte-keyed DBs
+  |
+  +-- __shared_lmdb_meta (META_DB_NAME, internal)
+  |     - "schema_meta_v1": 16-byte EnvSchemaMeta header (encoding, schema epochs)
+  |     - "sc1:" || blake3(series_key): u64 LE sample count for Circular rotation
+  |
+  +-- __shared_lmdb_migration_audit (internal, created by migrations feature)
+        - "manifest_hash": hex BLAKE3 digest of last completed migration manifest
 ```
 
-A single `heed::Env` is opened against a directory on disk. One named database is created inside it. All data is stored in a single `Database<Bytes, Bytes>` instance with series_key-prefixed keys, enabling prefix iteration per series_key.
+`INTERNAL_RESERVED_DBS` (`2`) is transparently added to `config.max_dbs`, so `max_dbs` always represents user-visible named databases. User DB names must be non-empty, contain no interior NUL bytes, be `<= 511` bytes, and must not start with `__shared_lmdb_`.
 
-## Data Model
+## Core Storage Engines
 
-Each record is:
+### `LmdbTimeseriesStore`
 
-- **Key**: series_key string + separator + encoded timestamp.
-  - Default (string keys): `"{series_key}:{timestamp_ms:020}"` -- zero-padded 20-digit timestamp for lexicographic ordering.
-  - `binary-keys` feature: `series_key_bytes | 0x7C | timestamp_ms.to_be_bytes()` -- compact 8-byte big-endian timestamp.
-- **Value**: arbitrary `&[u8]`.
+Stores binary payloads keyed by `(series_key, timestamp_ms)` with persisted `KeyEncoding` validation, `DurabilityMode`, optional `max_future_skew_ms` guard, and automatic `RotationPolicy` trimming.
 
-Keys are sorted by LMDB's native byte comparison. Prefix iteration with `series_key + separator` yields all rows for a given series_key in timestamp order.
-
-## Public API
-
-```rust
-// Main store handle. Clone is cheap -- shares the underlying Env.
-pub struct LmdbTimeseriesStore { /* env, db, label, rotation_policy */ }
-
-// Configuration passed to LmdbTimeseriesStore::open.
-pub struct StoreConfig {
-    pub db_name: String,
-    pub map_size_bytes: usize,       // default 2 GB
-    pub max_dbs: u32,                // default 8
-    pub max_readers: u32,            // default 256
-    pub rotation_policy: RotationPolicy,
-}
-
-// Rotation policies applied after every write.
-pub enum RotationPolicy {
-    Forever,
-    Circular { max_count: usize },
-    MaxAgeMs { max_age_ms: u64 },
-}
-```
-
-Key methods on `LmdbTimeseriesStore`:
-
-| Method | Txn Type | Description |
+| Method | Txn | Behavior |
 |---|---|---|
-| `open(root, config, label)` | write | Create env + database |
-| `replace_history(series_key, samples)` | write | Delete all rows for series_key, insert new ones |
-| `upsert_sample(series_key, ts, value, validate)` | write | Insert or update a single row with conflict callback |
-| `upsert_batch(series_key, samples, validate)` | write | Batch upsert with per-row conflict callback |
-| `load_from(series_key, start_ms)` | read | Read rows for series_key with optional start offset |
+| `open(root, config, label)` | write | Validates limits (`max_count >= 1`, alignment), clears stale readers, checks/inits `EnvSchemaMeta` |
+| `upsert_sample(series_key, ts, value, validate)` | write | Upsert single row with conflict callback and skew check |
+| `upsert_batch` / `upsert_batch_refs` | write | Atomic batch upsert with per-row conflict callback |
+| `replace_history(series_key, samples)` | write | Delete series range and insert replacements atomically |
+| `load_from(series_key, start_ms)` | read | Load all samples `>= start_ms` in ascending order |
+| `load_from_with_limit(series_key, start_ms, limit)` | read | Bounded ascending scan allocating `O(limit)` |
+| `walk_from(series_key, start_ms, visit)` | read | Streaming cursor walk with `ControlFlow<()>` |
+| `max_timestamp(series_key)` | read | `O(log N)` reverse-tail seek for newest timestamp |
+| `delete_range(series_key, range)` | write | `O(1)` memory cursor deletion for any `RangeBounds<u64>` |
+| `delete_timestamps_batch(series_key, timestamps)` | write | Bulk exact-timestamp delete (`O(M log N)`) |
+| `force_sync()` / `durability()` / `key_encoding()` | — | Flush dirty pages (`fsync`), inspect config |
+| `env()` / `env_path()` / `prepare_for_closing()` | — | Access underlying `WithoutTls` env or close cleanly |
 
-Utility:
+### `LmdbMultiDbStore`
 
-```rust
-pub fn resolve_data_dir(default_root: &Path, env_var: &str) -> PathBuf;
-```
+Manages multiple named `Database<Bytes, Bytes>` instances inside one environment with atomic cross-DB transactions and snapshot helpers.
 
-Returns the path from the environment variable if set and non-empty, otherwise `default_root`.
+| Group | Methods |
+|---|---|
+| Lifecycle | `open`, `from_env`, `open_existing_read_only`, `env_path`, `durability`, `force_sync` |
+| Convenience | `read`, `scan`, `scan_prefix_with_limit`, `delete_keys_batch` |
+| `read_transaction` | `get_borrowed`, `get`, `walk_prefix`, `walk_prefix_while` |
+| `write_transaction` | `write_txn_for` *(checks `(dev, ino)` env identity on Unix)*, `get`, `walk_prefix`, `put`, `delete`, `delete_prefix`, `delete_prefix_with_callback`, `delete_prefix_bounded` |
+| Snapshots | `install_snapshot_from_db` *(write-txn-first)*, `copy_env_image_fast`, `export_snapshot_envelope`, `verify_and_extract_snapshot_envelope` |
 
-## Rotation Policies
+## Additional Modules
 
-Applied synchronously after every write operation within the same write transaction:
+- **`replication`** (always enabled): `ActiveReplicatorState`, `PassiveReplicaState`, `validate_committed_batch`, `compute_record_hash`, `CommitProof` (`BTreeSet<ReplicaId>` with `u16` IDs and writer self-ack exclusion), `FetchOutcome::SnapshotRequired`, `SafeShutdownPlan`, `TrafficDrain`, `InMemoryCommittedLog`, `InMemoryTrafficDrain`.
+- **`migrations`** (`--features migrations`): shadow-env batch runner with advisory `.migration.lock`, `run`, `run_resumable`, `run_closing_store`, `dry_run`, `verify_migration_artifacts`, and `require_admin_signature_for_lossy` with `lossy_consent_tag`. (`migrations-test` adds `test_harness::run_fixture_corpus`.)
+- **`postgres_sync`** (`--features postgres-sync`): async PostgreSQL sync/restore with verbatim `series_key` validation, `max_chunk_bytes` streaming (16 MiB default), `allow_empty_overwrite` guard (default `false`), `pg_advisory_xact_lock`, `restore_series_from_postgres`, and `restore_series_from_postgres_streaming`.
 
-- **Forever**: no trimming.
-- **Circular**: keeps the newest `max_count` rows, deletes the rest.
-- **MaxAgeMs**: deletes rows older than `newest_timestamp - max_age_ms`.
+## Thread Safety & Concurrency
 
-## Feature Flags
+Both `LmdbTimeseriesStore` and `LmdbMultiDbStore` are **`Clone + Send + Sync`**. Cloning is cheap and shares the underlying `heed::Env<heed::WithoutTls>`.
 
-| Flag | Default | Description |
-|---|---|---|
-| (none) | yes | String-based keys with zero-padded timestamps |
-| `binary-keys` | no | Compact binary key encoding (`series_key\|u64_be`) |
-| `postgres-sync` | no | Sync/restore per-series_key data to/from PostgreSQL |
+- **`WithoutTls` reader slots:** Reader slots are bound to transaction handles rather than OS threads, so they are released immediately when a transaction drops — safe for async/work-stealing runtimes like Tokio.
+- **Stale reader reclamation:** `open()` and `from_env()` call `env.clear_stale_readers()` automatically.
+- **MVCC concurrency:** Multiple concurrent readers run without blocking each other or writers; writes are serialized by LMDB's single-writer lock.
+- **macOS locking:** `heed/posix-sem` is enabled automatically on macOS to avoid SysV `ftok` 16-bit inode collisions (see [docs/operations.md](../operations.md) for `SIGKILL` recovery).
 
-The `postgres-sync` feature adds the `postgres_sync` module with `sync_series_to_postgres` and `restore_series_from_postgres` functions. It pulls in `tokio-postgres` and `tokio`.
+## Durability Model
 
-## Thread Safety
+Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` (`MDB_NOSYNC`):
 
-`LmdbTimeseriesStore` is `Clone` (not `Sync`). Cloning shares the same `heed::Env` handle. LMDB's concurrency model is:
-
-- **Multiple concurrent readers**: each `read_txn` is isolated and does not block writers.
-- **Single writer**: `write_txn` is exclusive. Callers must ensure no concurrent writes from the same thread or coordinate externally.
-
-The `postgres-sync` module bridges the synchronous LMDB API with async tokio-postgres by using `tokio::task::spawn_blocking` for LMDB operations.
+- `NoSync` *(default)*: committed pages reside in the OS page cache immediately (process-crash safe); call `force_sync()` before external durable acknowledgements.
+- `NoMetaSync`: data pages synced on commit, meta page sync skipped (`MDB_NOMETASYNC`).
+- `Sync`: full per-commit `fsync` of data and meta pages.
 
 ## Dependencies
 
 | Crate | Version | Required | Purpose |
 |---|---|---|---|
-| `heed` | 0.20 | yes | LMDB wrapper |
-| `thiserror` | 2 | yes | Error derive macros |
-| `tokio-postgres` | 0.7 | no (`postgres-sync`) | PostgreSQL client |
-| `tokio` | 1 | no (`postgres-sync`) | Runtime for spawn_blocking |
+| `heed` | `0.22.1` | yes | LMDB wrapper (`default-features = false`; `posix-sem` on macOS) |
+| `thiserror` | `2` | yes | Error derive macros |
+| `blake3` | `1` | yes | Record hashes, snapshot envelopes, series counter keys |
+| `tokio-postgres` | `0.7` | `postgres-sync` | PostgreSQL client |
+| `tokio` | `1` | `postgres-sync` | `rt` + `sync` for `spawn_blocking` / streaming |
+
+Optional dependencies live in the plain `[dependencies]` table (never beneath a `[target.*]` header) to avoid silently dropping them on non-matching targets; guarded by `tests/manifest_dependency_layout.rs`.

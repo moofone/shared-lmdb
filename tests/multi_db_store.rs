@@ -1,5 +1,9 @@
-use shared_lmdb::{LmdbError, LmdbMultiDbStore, MultiDbStoreConfig};
-use std::sync::{Arc, Barrier};
+use shared_lmdb::{
+    LmdbError, LmdbMultiDbStore, MultiDbStoreConfig, verify_and_extract_snapshot_envelope,
+};
+use std::ops::ControlFlow;
+use std::sync::{Arc, Barrier, mpsc};
+use std::time::Duration;
 
 fn temp_dir(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -660,4 +664,547 @@ fn domain_and_current_rows_share_commit_and_rollback() {
             (!fail).then(|| b"position".to_vec())
         );
     }
+}
+
+#[test]
+fn empty_prefix_and_start_key_work_across_all_five_prefix_apis() {
+    let dir = temp_dir("shared-lmdb-empty-prefix");
+    let store = open_store(dir.path());
+
+    // 1) Empty DB behavior across all 5 prefix APIs.
+    assert!(
+        store
+            .scan_prefix_with_limit("raft_log", b"", b"", 10)
+            .expect("empty scan_prefix_with_limit")
+            .is_empty()
+    );
+    store
+        .read_transaction(|txn| {
+            txn.walk_prefix_while("raft_log", b"", b"", |_, _| {
+                panic!("empty DB must not yield rows in walk_prefix_while")
+            })?;
+            txn.walk_prefix("raft_log", b"", b"", |_, _| {
+                panic!("empty DB must not yield rows in walk_prefix")
+            })
+        })
+        .expect("empty read_txn prefix walks");
+    store
+        .write_transaction(|txn| {
+            txn.walk_prefix("raft_log", b"", b"", |_, _| {
+                panic!("empty DB must not yield rows in write walk_prefix")
+            })?;
+            assert_eq!(txn.delete_prefix("raft_log", b"")?, 0);
+            Ok(())
+        })
+        .expect("empty write_txn prefix walk and delete");
+
+    // 2) Populated DB behavior across all 5 prefix APIs.
+    let expected = vec![
+        (b"a".to_vec(), b"one".to_vec()),
+        (b"b".to_vec(), b"two".to_vec()),
+        (b"c".to_vec(), b"three".to_vec()),
+    ];
+    store
+        .write_transaction(|txn| {
+            for (k, v) in &expected {
+                txn.put("raft_log", k, v)?;
+            }
+            Ok(())
+        })
+        .expect("seed rows");
+
+    assert_eq!(
+        store
+            .scan_prefix_with_limit("raft_log", b"", b"", 10)
+            .expect("populated scan_prefix_with_limit"),
+        expected
+    );
+    assert_eq!(
+        store
+            .scan_prefix_with_limit("raft_log", b"", b"b", 10)
+            .expect("scan_prefix_with_limit empty prefix with start_key"),
+        expected[1..].to_vec()
+    );
+
+    store
+        .read_transaction(|txn| {
+            let mut while_rows = Vec::new();
+            txn.walk_prefix_while("raft_log", b"", b"", |k, v| {
+                while_rows.push((k.to_vec(), v.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })?;
+            assert_eq!(while_rows, expected);
+
+            let mut while_seek = Vec::new();
+            txn.walk_prefix_while("raft_log", b"", b"b", |k, v| {
+                while_seek.push((k.to_vec(), v.to_vec()));
+                Ok(ControlFlow::Continue(()))
+            })?;
+            assert_eq!(while_seek, expected[1..].to_vec());
+
+            let mut walk_rows = Vec::new();
+            txn.walk_prefix("raft_log", b"", b"", |k, v| {
+                walk_rows.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(walk_rows, expected);
+            Ok(())
+        })
+        .expect("populated read_txn prefix walks");
+
+    let deleted = store
+        .write_transaction(|txn| {
+            let mut walk_rows = Vec::new();
+            txn.walk_prefix("raft_log", b"", b"", |k, v| {
+                walk_rows.push((k.to_vec(), v.to_vec()));
+                Ok(())
+            })?;
+            assert_eq!(walk_rows, expected);
+            txn.delete_prefix("raft_log", b"")
+        })
+        .expect("populated write_txn walk_prefix and delete_prefix");
+    assert_eq!(deleted, 3);
+    assert!(
+        store
+            .scan("raft_log")
+            .expect("scan after delete")
+            .is_empty()
+    );
+}
+
+#[test]
+fn delete_prefix_with_callback_and_bounded_record_tombstones_and_rollback() {
+    let dir = temp_dir("shared-lmdb-prefix-delete-callback-bounded");
+    let store = open_store(dir.path());
+    store
+        .write_transaction(|txn| {
+            for key in [&b"p/1"[..], b"p/2", b"p/3", b"p/4", b"p/5", b"q/1"] {
+                txn.put("raft_log", key, b"val")?;
+            }
+            Ok(())
+        })
+        .expect("seed rows");
+
+    // Callback error must roll back deletions already executed earlier in the cursor loop.
+    let err = store
+        .write_transaction(|txn| {
+            let mut tombstones = Vec::new();
+            txn.delete_prefix_with_callback("raft_log", b"p/", |key| {
+                tombstones.push(key.to_vec());
+                if key == b"p/2" {
+                    return Err(LmdbError::Conflict("abort tombstone".to_string()));
+                }
+                Ok(())
+            })
+        })
+        .expect_err("callback failure must abort");
+    assert!(matches!(err, LmdbError::Conflict(msg) if msg == "abort tombstone"));
+    assert_eq!(
+        store.scan("raft_log").expect("scan after rollback").len(),
+        6
+    );
+
+    // Bounded delete validation & zero bound.
+    store
+        .write_transaction(|txn| {
+            assert!(matches!(
+                txn.delete_prefix_bounded("unknown", b"p/", 0),
+                Err(LmdbError::InvalidKey(_))
+            ));
+            assert!(txn.delete_prefix_bounded("raft_log", b"p/", 0)?.is_empty());
+            Ok(())
+        })
+        .expect("bounded delete zero/invalid checks");
+
+    // Bounded delete removes at most max_delete keys and returns them in order.
+    let first_batch = store
+        .write_transaction(|txn| txn.delete_prefix_bounded("raft_log", b"p/", 2))
+        .expect("first bounded delete");
+    assert_eq!(first_batch, vec![b"p/1".to_vec(), b"p/2".to_vec()]);
+
+    // Successful delete_prefix_with_callback on remaining p/ keys records every tombstone.
+    let tombstones = store
+        .write_transaction(|txn| {
+            let mut deleted_keys = Vec::new();
+            let count = txn.delete_prefix_with_callback("raft_log", b"p/", |key| {
+                deleted_keys.push(key.to_vec());
+                Ok(())
+            })?;
+            assert_eq!(count, 3);
+            Ok(deleted_keys)
+        })
+        .expect("delete remaining prefix with callback");
+    assert_eq!(
+        tombstones,
+        vec![b"p/3".to_vec(), b"p/4".to_vec(), b"p/5".to_vec()]
+    );
+
+    // Empty-prefix bounded delete drains the remaining row.
+    let final_batch = store
+        .write_transaction(|txn| txn.delete_prefix_bounded("raft_log", b"", 10))
+        .expect("bounded delete empty prefix");
+    assert_eq!(final_batch, vec![b"q/1".to_vec()]);
+    assert!(store.scan("raft_log").expect("scan empty").is_empty());
+}
+
+#[test]
+fn scan_prefix_with_limit_and_delete_keys_batch_edge_cases() {
+    let dir = temp_dir("shared-lmdb-scan-limit-delete-batch");
+    let store = open_store(dir.path());
+
+    // Invalid db_name must fail even when limit == 0 or keys is empty.
+    assert!(matches!(
+        store.scan_prefix_with_limit("missing", b"", b"", 0),
+        Err(LmdbError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        store.delete_keys_batch("missing", &[]),
+        Err(LmdbError::InvalidKey(_))
+    ));
+
+    assert!(
+        store
+            .scan_prefix_with_limit("raft_log", b"k/", b"", 0)
+            .expect("limit 0 valid db")
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .delete_keys_batch("raft_log", &[])
+            .expect("empty delete valid db"),
+        0
+    );
+
+    store
+        .write_transaction(|txn| {
+            for key in [&b"k/1"[..], b"k/2", b"k/3", b"k/4", b"k/5", b"z/1"] {
+                txn.put("raft_log", key, key)?;
+            }
+            Ok(())
+        })
+        .expect("seed rows");
+
+    // Multi-page pagination using exclusive cursor advance (`last_key || 0x00`).
+    let mut start = Vec::new();
+    let mut paged_keys = Vec::new();
+    loop {
+        let page = store
+            .scan_prefix_with_limit("raft_log", b"k/", &start, 2)
+            .expect("scan page");
+        if page.is_empty() {
+            break;
+        }
+        let mut next = page.last().expect("non-empty page").0.clone();
+        next.push(0);
+        paged_keys.extend(page.into_iter().map(|(k, _)| k));
+        start = next;
+    }
+    assert_eq!(
+        paged_keys,
+        vec![
+            b"k/1".to_vec(),
+            b"k/2".to_vec(),
+            b"k/3".to_vec(),
+            b"k/4".to_vec(),
+            b"k/5".to_vec(),
+        ]
+    );
+
+    // Mixed present, absent, and duplicate keys.
+    let deleted = store
+        .delete_keys_batch(
+            "raft_log",
+            &[
+                b"k/2".to_vec(),
+                b"k/2".to_vec(),
+                b"k/4".to_vec(),
+                b"absent".to_vec(),
+            ],
+        )
+        .expect("bulk delete mixed keys");
+    assert_eq!(deleted, 2);
+    let remaining = store
+        .scan("raft_log")
+        .expect("scan remaining")
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        remaining,
+        vec![
+            b"k/1".to_vec(),
+            b"k/3".to_vec(),
+            b"k/5".to_vec(),
+            b"z/1".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn multi_db_open_rejects_invalid_db_names_without_creating_directory() {
+    let parent = temp_dir("shared-lmdb-multi-db-name-validation");
+    let invalid_cases: [(&str, Vec<&str>); 5] = [
+        ("empty-list", vec![]),
+        ("empty-name", vec![""]),
+        ("interior-nul", vec!["a\0b"]),
+        ("duplicate-names", vec!["dup", "dup"]),
+        ("reserved-prefix", vec!["__shared_lmdb_x"]),
+    ];
+
+    for (case, names) in invalid_cases {
+        let target = parent.path().join(case);
+        let err = LmdbMultiDbStore::open(&target, MultiDbStoreConfig::new(names), case)
+            .expect_err("invalid DB names must fail");
+        assert!(
+            matches!(err, LmdbError::Validation(_)),
+            "{case}: unexpected error {err}"
+        );
+        assert!(
+            !target.exists(),
+            "{case}: validation error must not create target directory"
+        );
+    }
+}
+
+#[test]
+fn copy_env_image_fast_rejects_invalid_targets_and_copies_openable_image() {
+    let dir = temp_dir("shared-lmdb-fast-copy");
+    let src_dir = dir.path().join("src");
+    let store = open_store(&src_dir);
+    store
+        .write_transaction(|txn| {
+            txn.put("raft_log", b"0001", b"entry-1")?;
+            txn.put("watermarks", b"applied", b"0001")
+        })
+        .expect("seed source store");
+
+    // Reject overwriting live data.mdb.
+    let live_data = store.env_path().join("data.mdb");
+    let self_err = store
+        .copy_env_image_fast(&live_data)
+        .expect_err("must refuse to overwrite live data.mdb");
+    assert!(matches!(self_err, LmdbError::Validation(_)));
+
+    // Reject directory target.
+    let subdir = dir.path().join("target-dir");
+    std::fs::create_dir_all(&subdir).expect("create target dir");
+    let dir_err = store
+        .copy_env_image_fast(&subdir)
+        .expect_err("must reject directory target");
+    assert!(matches!(dir_err, LmdbError::Validation(_)));
+
+    // Reject symlink target on Unix.
+    #[cfg(unix)]
+    {
+        let backing = dir.path().join("backing.mdb");
+        std::fs::write(&backing, b"keep").expect("create backing file");
+        let link = dir.path().join("link.mdb");
+        std::os::unix::fs::symlink(&backing, &link).expect("create symlink");
+        let link_err = store
+            .copy_env_image_fast(&link)
+            .expect_err("must reject symlink target");
+        assert!(matches!(link_err, LmdbError::Validation(_)));
+        assert_eq!(std::fs::read(&backing).expect("read backing"), b"keep");
+    }
+
+    // Valid atomic copy opens cleanly in a new directory.
+    let copy_dir = dir.path().join("copied");
+    std::fs::create_dir_all(&copy_dir).expect("create copy dir");
+    let copy_data = copy_dir.join("data.mdb");
+    store
+        .copy_env_image_fast(&copy_data)
+        .expect("copy env image");
+    assert!(copy_data.is_file());
+
+    let reopened = LmdbMultiDbStore::open_existing_read_only(
+        &copy_dir,
+        MultiDbStoreConfig::new(["raft_log", "auth_events", "watermarks"]),
+        "copied-ro",
+    )
+    .expect("open copied env read-only");
+    assert_eq!(
+        reopened.read("raft_log", b"0001").expect("read copied log"),
+        Some(b"entry-1".to_vec())
+    );
+    assert_eq!(
+        reopened
+            .read("watermarks", b"applied")
+            .expect("read copied watermark"),
+        Some(b"0001".to_vec())
+    );
+}
+
+#[test]
+fn snapshot_envelope_round_trips_and_fails_closed_on_tamper_or_page_mismatch() {
+    let dir = temp_dir("shared-lmdb-snapshot-envelope");
+    let src_dir = dir.path().join("src");
+    let store = open_store(&src_dir);
+    store
+        .write_transaction(|txn| {
+            txn.put("raft_log", b"0001", b"envelope-row-1")?;
+            txn.put("auth_events", b"e1", b"envelope-event-1")
+        })
+        .expect("seed source");
+
+    let envelope_path = dir.path().join("snapshot.slmb");
+    let exported = store
+        .export_snapshot_envelope(&envelope_path)
+        .expect("export snapshot envelope");
+    assert_eq!(exported.format_version, 1);
+    assert!(exported.page_size > 0);
+    assert!(exported.payload_len > 0);
+
+    // Valid extraction opens cleanly.
+    let extracted_dir = dir.path().join("extracted");
+    std::fs::create_dir_all(&extracted_dir).expect("create extracted dir");
+    let extracted_data = extracted_dir.join("data.mdb");
+    let verified = verify_and_extract_snapshot_envelope(
+        &envelope_path,
+        &extracted_data,
+        Some(exported.page_size),
+    )
+    .expect("verify and extract valid envelope");
+    assert_eq!(verified, exported);
+
+    let reopened = LmdbMultiDbStore::open_existing_read_only(
+        &extracted_dir,
+        MultiDbStoreConfig::new(["raft_log", "auth_events", "watermarks"]),
+        "envelope-ro",
+    )
+    .expect("open extracted snapshot");
+    assert_eq!(
+        reopened.read("raft_log", b"0001").expect("read log"),
+        Some(b"envelope-row-1".to_vec())
+    );
+    assert_eq!(
+        reopened.read("auth_events", b"e1").expect("read event"),
+        Some(b"envelope-event-1".to_vec())
+    );
+
+    // Mismatched expected_page_size fails closed without leaving partial output.
+    let bad_page_dir = dir.path().join("bad-page");
+    std::fs::create_dir_all(&bad_page_dir).expect("create bad-page dir");
+    let bad_page_data = bad_page_dir.join("data.mdb");
+    let page_err = verify_and_extract_snapshot_envelope(
+        &envelope_path,
+        &bad_page_data,
+        Some(exported.page_size.saturating_add(4096)),
+    )
+    .expect_err("page size mismatch must fail");
+    assert!(matches!(page_err, LmdbError::Validation(_)));
+    assert!(!bad_page_data.exists());
+    assert!(directory_entries(&bad_page_dir).is_empty());
+
+    // Flipped payload byte fails BLAKE3 verification without leaving partial output.
+    let tampered_path = dir.path().join("tampered.slmb");
+    let mut envelope_bytes = std::fs::read(&envelope_path).expect("read envelope bytes");
+    assert!(envelope_bytes.len() > 64);
+    envelope_bytes[64] ^= 0xff;
+    std::fs::write(&tampered_path, &envelope_bytes).expect("write tampered envelope");
+
+    let tampered_dir = dir.path().join("tampered-out");
+    std::fs::create_dir_all(&tampered_dir).expect("create tampered-out dir");
+    let tampered_data = tampered_dir.join("data.mdb");
+    let tamper_err = verify_and_extract_snapshot_envelope(
+        &tampered_path,
+        &tampered_data,
+        Some(exported.page_size),
+    )
+    .expect_err("tampered payload must fail BLAKE3 check");
+    assert!(matches!(tamper_err, LmdbError::Validation(_)));
+    assert!(!tampered_data.exists());
+    assert!(directory_entries(&tampered_dir).is_empty());
+}
+
+#[test]
+fn snapshot_install_serializes_concurrent_writer_without_lost_update_and_validates_args() {
+    let dir = temp_dir("shared-lmdb-snapshot-concurrent-errors");
+    let store = Arc::new(open_store(dir.path()));
+
+    // Error paths: empty destinations, duplicate destinations, unknown source/dest.
+    assert!(matches!(
+        store.install_snapshot_from_db("raft_log", &[], |_, _, _| Ok(()), |_| Ok(())),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        store.install_snapshot_from_db(
+            "raft_log",
+            &["auth_events", "auth_events"],
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        store.install_snapshot_from_db("missing", &["auth_events"], |_, _, _| Ok(()), |_| Ok(()),),
+        Err(LmdbError::InvalidKey(_))
+    ));
+    assert!(matches!(
+        store.install_snapshot_from_db("raft_log", &["missing"], |_, _, _| Ok(()), |_| Ok(()),),
+        Err(LmdbError::InvalidKey(_))
+    ));
+
+    // Seed source DB before concurrent install + writer race.
+    store
+        .write_transaction(|txn| {
+            txn.put("raft_log", b"0001", b"snapshot-v1")?;
+            txn.put("auth_events", b"stale", b"old")
+        })
+        .expect("seed");
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (writer_done_tx, writer_done_rx) = mpsc::channel();
+    let writer_store = Arc::clone(&store);
+    let writer = std::thread::spawn(move || {
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wait for snapshot install start");
+        let res =
+            writer_store.write_transaction(|txn| txn.put("raft_log", b"0002", b"concurrent-write"));
+        writer_done_tx.send(res).expect("report writer completion");
+    });
+
+    store
+        .install_snapshot_from_db(
+            "raft_log",
+            &["raft_log", "auth_events"],
+            |txn, key, value| {
+                let _ = started_tx.send(());
+                // Concurrent writer must block on the write lock held by install_snapshot_from_db.
+                assert!(
+                    matches!(
+                        writer_done_rx.recv_timeout(Duration::from_millis(50)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ),
+                    "concurrent writer committed before snapshot install released write txn"
+                );
+                txn.put("raft_log", key, value)?;
+                txn.put("auth_events", key, value)
+            },
+            |txn| txn.put("watermarks", b"installed", b"0001"),
+        )
+        .expect("install snapshot");
+
+    writer_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent writer must finish after install")
+        .expect("concurrent writer commit");
+    writer.join().expect("join writer");
+
+    // No lost update: the concurrent write landed after the snapshot install.
+    assert_eq!(
+        store.scan("raft_log").expect("scan raft_log"),
+        vec![
+            (b"0001".to_vec(), b"snapshot-v1".to_vec()),
+            (b"0002".to_vec(), b"concurrent-write".to_vec()),
+        ]
+    );
+    assert_eq!(
+        store.scan("auth_events").expect("scan auth_events"),
+        vec![(b"0001".to_vec(), b"snapshot-v1".to_vec())]
+    );
+    assert_eq!(
+        store.read("watermarks", b"installed").expect("read wm"),
+        Some(b"0001".to_vec())
+    );
 }

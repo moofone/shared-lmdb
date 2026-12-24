@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    name: Format, Clippy & Rustdoc
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy across feature matrix
+        run: |
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --features binary-keys -- -D warnings
+          cargo clippy --all-targets --features postgres-sync -- -D warnings
+          cargo clippy --all-targets --features migrations -- -D warnings
+          cargo clippy --all-targets --features migrations-test -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --all-features
+
+  test-matrix:
+    name: Test (${{ matrix.os }} / ${{ matrix.features || 'default' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        features:
+          - ""
+          - "--features binary-keys"
+          - "--features migrations"
+          - "--features migrations-test"
+          - "--features postgres-sync"
+          - "--all-features"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit, integration, and doc tests
+        run: cargo test ${{ matrix.features }}
+      - name: Check examples compile
+        run: cargo check --examples ${{ matrix.features }}
+
+  postgres-integration:
+    name: PostgreSQL 16 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: shared_lmdb_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d shared_lmdb_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run live PostgreSQL sync/restore tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/shared_lmdb_test
+        run: cargo test --features postgres-sync --test postgres_sync

@@ -1,80 +1,98 @@
 # Key Encoding
 
-Timeseries keys in `shared-lmdb` are composed of a **series_key** string and a **timestamp** (milliseconds, `u64`). The encoding is selected at compile time via the `binary-keys` Cargo feature.
+Timeseries keys in `LmdbTimeseriesStore` combine a `series_key` string, a 1-byte separator, and an encoded `u64` millisecond timestamp.
+
+In `v0.2.0`, key encoding is configured **at runtime** via `KeyEncoding` and persisted inside `__shared_lmdb_meta` (`META_DB_NAME`). The `binary-keys` Cargo feature is a deprecated additive no-op.
 
 ## Modes
 
-### String mode (default)
-
-Enabled when the `binary-keys` feature is **not** set.
-
 ```rust
-// Format: "{series_key}:{timestamp_ms:020}" as UTF-8 bytes
-let key = format!("{series_key}:{timestamp_ms:020}").into_bytes();
-
-// Example: series_key = "BTCUSDT", ts = 1_234_567_890
-// b"BTCUSDT:00000000001234567890"
+#[non_exhaustive]
+#[repr(u8)]
+pub enum KeyEncoding {
+    AsciiPadded20 = 1, // default
+    BinaryBe64 = 2,
+}
 ```
 
-- Separator: `b':'` (0x3A)
-- Timestamp: zero-padded to 20 decimal digits
-- Lexicographic byte order matches chronological order (monotonically increasing timestamp within a series_key)
+### `KeyEncoding::AsciiPadded20` (default)
 
-### Binary mode (`feature = "binary-keys"`)
-
-```rust
-// Format: series_key_bytes | 0x7C | timestamp_ms.to_be_bytes()
-let mut out = Vec::with_capacity(series_key.len() + 1 + 8);
-out.extend_from_slice(series_key.as_bytes());
-out.push(b'|');
-out.extend_from_slice(&timestamp_ms.to_be_bytes());
-
-// Example: series_key = "BTCUSDT", ts = 42
-// b"BTCUSDT|\x00\x00\x00\x00\x00\x00\x00\x2A"
+```text
+"{series_key}:{timestamp_ms:020}"  (UTF-8 bytes)
+Example: b"BTCUSDT:00000000001234567890"
 ```
 
-- Separator: `b'|'` (0x7C)
-- Timestamp: 8 bytes, big-endian `u64`
-- Big-endian preserves chronological ordering under byte comparison
+- Separator: `b':'` (`0x3A`)
+- Timestamp: 20 zero-padded ASCII decimal digits
+
+### `KeyEncoding::BinaryBe64`
+
+```text
+series_key_bytes | 0x7C | timestamp_ms.to_be_bytes()
+Example (ts = 42): b"BTCUSDT|\x00\x00\x00\x00\x00\x00\x00\x2A"
+```
+
+- Separator: `b'|'` (`0x7C`)
+- Timestamp: 8-byte big-endian `u64`
+
+Select with `StoreConfig::new_binary(db_name, policy)` or `StoreConfig::new(db_name, policy).with_key_encoding(KeyEncoding::BinaryBe64)`.
 
 ## Comparison
 
-| Property              | String mode                     | Binary mode                          |
-|-----------------------|---------------------------------|--------------------------------------|
-| Feature flag          | *(default)*                     | `binary-keys`                        |
-| Separator byte        | `:` (0x3A)                      | `\|` (0x7C)                          |
-| Timestamp width       | 20 bytes (zero-padded decimal)  | 8 bytes (big-endian `u64`)           |
-| Total key size        | `symbol_len + 1 + 20` bytes     | `symbol_len + 1 + 8` bytes           |
-| Human-readable        | Yes                             | No                                   |
-| Chronological sort    | Yes                             | Yes                                  |
-| Encode/decode cost    | `format!` / `str::parse`        | `to_be_bytes` / `from_be_bytes`      |
+| Property | `AsciiPadded20` | `BinaryBe64` |
+|---|---|---|
+| Discriminant tag | `1` | `2` |
+| Separator byte | `:` (`0x3A`) | `\|` (`0x7C`) |
+| Timestamp width | 20 bytes | 8 bytes |
+| Total key size | `series_key.len() + 21` | `series_key.len() + 9` |
+| Human-readable | Yes | No |
+| Lexicographic == chronological | Yes | Yes |
+| Encode/decode cost | `format!` / `str::parse` | `to_be_bytes` / `from_be_bytes` |
 
-## Internal API
+## Persistence & Legacy Probing
 
-Four functions handle key encoding, all in `src/lib.rs`:
+`LmdbTimeseriesStore::open` reads `schema_meta_v1` (`EnvSchemaMeta`, 16 bytes, magic `SLMD`) from `__shared_lmdb_meta`:
+
+1. **Header exists:** If `on_disk != requested`, `open()` fails closed with `LmdbError::KeyEncodingMismatch`.
+2. **No header (new or `v0.1.0` DB):** If the payload DB is non-empty, `detect_legacy_encoding_in_txn` samples up to 64 keys. If they unambiguously match `AsciiPadded20` or `BinaryBe64` and disagree with the requested encoding, `open()` returns `LmdbError::KeyEncodingMismatch`. Otherwise it initializes `EnvSchemaMeta` with the requested encoding.
+
+## Internal Key Helpers (`src/lib.rs`)
 
 ```rust
-// Compose a full key from series_key and timestamp.
-fn encode_key(series_key: &str, timestamp_ms: u64) -> Vec<u8>;
+pub(crate) fn encode_key_with(
+    series_key: &str,
+    timestamp_ms: u64,
+    encoding: KeyEncoding,
+) -> Vec<u8>;
 
-// Return series_key bytes + separator byte, used as a prefix for LMDB prefix iteration.
-fn series_prefix(series_key: &str) -> Vec<u8>;
+pub(crate) fn series_prefix_with(series_key: &str, encoding: KeyEncoding) -> Vec<u8>;
 
-// Extract the timestamp from an encoded key. Validates prefix and length in binary mode.
-fn parse_timestamp_from_key(key: &[u8], series_key: &str) -> Result<u64, LmdbError>;
+pub(crate) fn series_bounds_with(
+    series_key: &str,
+    start_ms: u64,
+    end_ms: u64,
+    encoding: KeyEncoding,
+) -> (Vec<u8>, Vec<u8>);
 
-// Debug display: returns the key as a UTF-8 string, or falls back to "0x" + hex.
-fn key_for_log(key: &[u8]) -> String;
+pub(crate) fn parse_timestamp_from_key_with(
+    key: &[u8],
+    series_key: &str,
+    encoding: KeyEncoding,
+) -> Result<Option<u64>, LmdbError>;
 ```
 
-## Prefix iteration
+### Key Range Seeking
 
-Both modes construct the scan prefix as `series_key.as_bytes() + [separator_byte]`. This is passed to `heed::Database::prefix_iter` to retrieve all entries for a given series_key, which underpins range queries, rotation policies (`Circular`, `MaxAgeMs`), and enumeration endpoints.
+`series_bounds_with(series_key, start_ms, end_ms, encoding)` constructs exact inclusive bounds `[encode_key_with(series_key, start_ms, encoding)..=encode_key_with(series_key, end_ms, encoding)]`. Full-series scans and `latest_series_timestamp` seek directly within `[encode_key(0)..=encode_key(u64::MAX)]` rather than scanning unrelated keys.
 
-## Tests (binary mode only)
+### Safe Parsing (`Result<Option<u64>, LmdbError>`)
 
-Three tests are gated behind `#[cfg(feature = "binary-keys")]`:
+`parse_timestamp_from_key_with` returns:
 
-- `binary_key_roundtrip_timestamp_parse` -- encode then decode, assert timestamp matches
-- `binary_key_parse_rejects_invalid_prefix` -- encoding with one series_key, parsing with another returns `InvalidKey`
-- `binary_key_parse_rejects_invalid_length` -- a key shorter than `prefix_len + 8` returns `InvalidKey`
+- `Ok(Some(ts))` — key starts with `series_key + separator` and has an exact-width valid timestamp suffix (8 bytes for `BinaryBe64`, 20 ASCII digits for `AsciiPadded20`).
+- `Ok(None)` — key belongs to a different prefix, has the wrong suffix length, or contains non-digit bytes (e.g., `+000...` or child-series keys). Scan loops skip these cleanly instead of failing.
+- `Err(LmdbError::InvalidKey(_))` — unexpected UTF-8 or integer overflow on a 20-digit all-ASCII-digit suffix (e.g. `> u64::MAX`).
+
+### Log Safety
+
+`key_for_log(key)` and `sanitize_for_log(input)` return plain UTF-8 only when free of control characters; otherwise they emit `"0x"`-prefixed lowercase hex to prevent log injection.
