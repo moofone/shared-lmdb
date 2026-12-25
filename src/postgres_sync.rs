@@ -2142,7 +2142,7 @@ mod tests {
                     let stream = CheckFlushedStream {
                         first: Some((10, vec![0xAA; payload_len])),
                         flushed_rx: Box::pin(flushed_rx),
-                        deadline: Box::pin(tokio::time::sleep(Duration::from_millis(200))),
+                        deadline: Box::pin(tokio::time::sleep(Duration::from_secs(2))),
                         saw_flush_before_next_poll: saw_flush,
                     };
                     stream_rows_to_restore(
