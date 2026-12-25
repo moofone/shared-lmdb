@@ -4863,7 +4863,6 @@ fn dry_run_acquires_shared_lock_allowing_concurrent_store_opens_while_blocking_c
     struct SharedLockProbeSink {
         lock_path: PathBuf,
         live_dir: PathBuf,
-        shadow_dir: PathBuf,
         backup_dir: PathBuf,
         probed: AtomicBool,
     }
@@ -4887,12 +4886,14 @@ fn dry_run_acquires_shared_lock_allowing_concurrent_store_opens_while_blocking_c
                     .expect("shared lock must succeed alongside active dry_run");
                 drop(lock_file);
 
-                // Recovery requires an exclusive lock and must see Locked during dry_run.
+                // Recovery requires an exclusive lock and must see Locked during dry_run
+                // (use a distinct shadow path so the open-shadow-env guard does not preempt the lock).
                 let codec = AadRecordingCodec::default();
                 let auth = TestManifestAuth::default();
+                let other_shadow = self.live_dir.with_file_name("other.shadow");
                 let rec_err = recover_interrupted_migration(
                     &self.live_dir,
-                    &self.shadow_dir,
+                    &other_shadow,
                     &self.backup_dir,
                     &codec,
                     &auth,
@@ -4919,7 +4920,6 @@ fn dry_run_acquires_shared_lock_allowing_concurrent_store_opens_while_blocking_c
     let sink = SharedLockProbeSink {
         lock_path: paths.lock(),
         live_dir: paths.live.clone(),
-        shadow_dir: paths.shadow.clone(),
         backup_dir: paths.backup.clone(),
         probed: AtomicBool::new(false),
     };
@@ -5129,4 +5129,447 @@ fn incremental_manifest_budget_fails_fast_during_build_before_shadow_validation(
         target_decodes, 0,
         "manifest budget failure must abort before validate_shadow_payloads runs"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn recover_rejects_symlink_prev_dir_without_touching_victim() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let report = run_closing(
+        &registry,
+        open_store(&paths.live),
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .expect("promote live");
+
+    let victim_dir = paths.dir.path().join("victim_dir");
+    std::fs::create_dir_all(&victim_dir).expect("create victim dir");
+    let precious = victim_dir.join("precious.txt");
+    std::fs::write(&precious, b"do-not-delete").expect("write precious file");
+
+    let prev_link = paths.dir.path().join(".live.preupgrade.prev.1.1");
+    std::os::unix::fs::symlink(&victim_dir, &prev_link).expect("symlink prev_link -> victim_dir");
+    write_test_journal(
+        &paths,
+        Some(&prev_link),
+        &report.manifest.manifest_hash_hex(),
+        "",
+    );
+
+    let err =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("symlink prev_dir must be rejected");
+    assert!(
+        matches!(err, MigrationError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert!(
+        precious.exists(),
+        "victim_dir/precious.txt must not be deleted"
+    );
+    assert_eq!(
+        std::fs::read(&precious).expect("read precious"),
+        b"do-not-delete"
+    );
+}
+
+#[test]
+fn recover_rolls_back_same_epoch_resize_pre_cutover_crashes() {
+    let registry = MigrationRegistry::new();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    // Case 1: crash after backup -> prev, before live -> backup (H2 == H1).
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let mut policy_4m = run_policy();
+        policy_4m.target_map_size = Some(4 * 1024 * 1024);
+        let report1 = run_closing(
+            &registry,
+            open_store(&paths.live),
+            &paths,
+            &["auth"],
+            1,
+            1,
+            &codec,
+            &auth,
+            policy_4m,
+        )
+        .expect("first identity resize 4 MiB");
+        let marker = paths.backup.join("backup-marker.txt");
+        std::fs::write(&marker, b"keep-backup").expect("write backup marker");
+
+        let mut policy_8m = run_policy();
+        policy_8m.target_map_size = Some(8 * 1024 * 1024);
+        let report2 = {
+            let store = open_store(&paths.live);
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                1,
+                &codec,
+                &auth,
+                policy_8m,
+            )
+            .dry_run()
+            .expect("second identity resize dry_run 8 MiB")
+        };
+        assert_eq!(
+            report1.manifest.manifest_hash, report2.manifest.manifest_hash,
+            "same-epoch identity resize produces identical manifest hash H2 == H1"
+        );
+
+        let prev = paths.dir.path().join(".live.preupgrade.prev.1.1");
+        std::fs::rename(&paths.backup, &prev).expect("simulate backup -> prev");
+        let journal = write_test_journal(
+            &paths,
+            Some(&prev),
+            &report2.manifest.manifest_hash_hex(),
+            "",
+        );
+
+        assert_eq!(
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect("recover pre-cutover post-backup->prev"),
+            CutoverRecoveryOutcome::RolledBack
+        );
+        assert!(marker.exists(), "backup marker must be restored");
+        assert!(!prev.exists(), "prev dir must be restored to backup");
+        assert!(!journal.exists(), "journal must be removed");
+    }
+
+    // Case 2: crash right after journal write, before backup -> prev (H2 == H1).
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let mut policy_4m = run_policy();
+        policy_4m.target_map_size = Some(4 * 1024 * 1024);
+        let report1 = run_closing(
+            &registry,
+            open_store(&paths.live),
+            &paths,
+            &["auth"],
+            1,
+            1,
+            &codec,
+            &auth,
+            policy_4m,
+        )
+        .expect("first identity resize 4 MiB");
+        let marker = paths.backup.join("backup-marker.txt");
+        std::fs::write(&marker, b"keep-backup").expect("write backup marker");
+
+        let mut policy_8m = run_policy();
+        policy_8m.target_map_size = Some(8 * 1024 * 1024);
+        let report2 = {
+            let store = open_store(&paths.live);
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                1,
+                &codec,
+                &auth,
+                policy_8m,
+            )
+            .dry_run()
+            .expect("second identity resize dry_run 8 MiB")
+        };
+        assert_eq!(
+            report1.manifest.manifest_hash,
+            report2.manifest.manifest_hash
+        );
+
+        let prev = paths.dir.path().join(".live.preupgrade.prev.1.2");
+        let journal = write_test_journal(
+            &paths,
+            Some(&prev),
+            &report2.manifest.manifest_hash_hex(),
+            "",
+        );
+
+        assert_eq!(
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect("recover pre-cutover pre-backup->prev"),
+            CutoverRecoveryOutcome::RolledBack
+        );
+        assert!(marker.exists(), "backup marker must be preserved");
+        assert!(!prev.exists());
+        assert!(!journal.exists(), "journal must be removed");
+    }
+}
+
+#[test]
+fn dry_run_registers_shadow_env_blocking_nested_dry_run_and_snapshot() {
+    struct NestedDryRunSink<'a> {
+        registry: &'a MigrationRegistry,
+        store: &'a LmdbTimeseriesStore,
+        shadow_dir: &'a Path,
+        backup_dir: &'a Path,
+        snapshot_dir: &'a Path,
+        codec: &'a AadRecordingCodec,
+        auth: &'a TestManifestAuth,
+        nested_err: Mutex<Option<String>>,
+        snapshot_err: Mutex<Option<String>>,
+    }
+
+    impl ProgressSink for NestedDryRunSink<'_> {
+        fn on_event(&self, event: ProgressEvent<'_>) {
+            if matches!(event, ProgressEvent::Started { .. }) {
+                let err = MigrationRunner {
+                    registry: self.registry,
+                    source_env: self.store.env(),
+                    shadow_dir: self.shadow_dir,
+                    backup_dir: self.backup_dir,
+                    series_keys: &["auth"],
+                    source_epoch: 1,
+                    target_epoch: 2,
+                    codec_in: self.codec,
+                    codec_out: self.codec,
+                    manifest_auth: self.auth,
+                    lossy_consent_verifier: None,
+                    progress: None,
+                    policies: run_policy(),
+                }
+                .dry_run()
+                .expect_err("nested dry_run targeting open shadow_dir must fail");
+                *self.nested_err.lock().expect("nested_err") = Some(format!("{err:?}"));
+
+                let snap_store = LmdbMultiDbStore::open(
+                    self.snapshot_dir,
+                    MultiDbStoreConfig::new(["db1"]),
+                    "snap-src",
+                )
+                .expect("open snap src");
+                let snap_err = snap_store
+                    .copy_env_image_fast(&self.shadow_dir.join("data.mdb"))
+                    .expect_err("snapshot targeting open shadow_dir/data.mdb must fail");
+                *self.snapshot_err.lock().expect("snapshot_err") = Some(format!("{snap_err:?}"));
+            }
+        }
+    }
+
+    let paths = TestPaths::new();
+    let snap_dir = paths.dir.path().join("snap_src");
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let store = open_store(&paths.live);
+    let sink = NestedDryRunSink {
+        registry: &registry,
+        store: &store,
+        shadow_dir: &paths.shadow,
+        backup_dir: &paths.backup,
+        snapshot_dir: &snap_dir,
+        codec: &codec,
+        auth: &auth,
+        nested_err: Mutex::new(None),
+        snapshot_err: Mutex::new(None),
+    };
+
+    let report = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &paths.shadow,
+        backup_dir: &paths.backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        lossy_consent_verifier: None,
+        progress: Some(&sink),
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect("outer dry_run must still succeed");
+    assert_eq!(report.records_out, 1);
+
+    let nested_err = sink
+        .nested_err
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("nested callback ran");
+    assert!(
+        nested_err.contains("Validation"),
+        "expected nested dry_run Validation error, got {nested_err}"
+    );
+    let snapshot_err = sink
+        .snapshot_err
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("snapshot callback ran");
+    assert!(
+        snapshot_err.contains("Validation"),
+        "expected snapshot Validation error, got {snapshot_err}"
+    );
+}
+
+fn encode_raw_checkpoint(
+    phase: u8,
+    records_in: u64,
+    records_out: u64,
+    batch_index: u64,
+    series_idx: u64,
+    last_key: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![
+        2, // CHECKPOINT_FORMAT_VERSION
+        phase, 0, // lossy_consent_verified
+        0, // dropped_any
+    ];
+    out.extend_from_slice(&records_in.to_le_bytes());
+    out.extend_from_slice(&records_out.to_le_bytes());
+    out.extend_from_slice(&batch_index.to_le_bytes());
+    out.extend_from_slice(&series_idx.to_le_bytes());
+    out.extend_from_slice(&(last_key.len() as u32).to_le_bytes());
+    out.extend_from_slice(last_key);
+    out.extend_from_slice(&0_u32.to_le_bytes()); // output_series_keys count
+    out
+}
+
+#[test]
+fn resumable_rejects_corrupt_checkpoint_bypassing_lossy_check() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+    let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
+    let ok_codec = AadRecordingCodec::default();
+    let rows = vec![
+        (1_u64, b"ok-1".as_slice()),
+        (2_u64, b"ok-2".as_slice()),
+        (3_u64, b"ok-3".as_slice()),
+        (4_u64, b"ok-4".as_slice()),
+        (5_u64, b"fail-5".as_slice()),
+    ];
+    seed_store_at_epoch(&paths.live, &[("auth", rows)], 1);
+    let store = open_store(&paths.live);
+
+    // Create a resumable shadow directory with `.in_progress` and `audit_db`.
+    assert!(
+        commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &failing_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
+        )
+        .is_err()
+    );
+
+    // Tamper with checkpoint: empty `ts` DB and claim 5 records_in, 0 records_out, dropped_any=false.
+    for (phase, series_idx, label) in [
+        (2_u8, 0_u64, "RowsComplete with zero output"),
+        (1_u8, 99_u64, "Streaming with out-of-bounds series_idx"),
+    ] {
+        let cp = encode_raw_checkpoint(phase, 5, 0, 1, series_idx, &[]);
+        let shadow_env = open_raw_shadow(&paths.shadow);
+        let mut wtxn = shadow_env.write_txn().expect("wtxn");
+        let ts_db = shadow_env
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some("ts"))
+            .expect("open ts")
+            .expect("ts db");
+        ts_db.clear(&mut wtxn).expect("clear ts");
+        let audit_db = shadow_env
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(AUDIT_DB_NAME))
+            .expect("open audit")
+            .expect("audit db");
+        audit_db
+            .put(&mut wtxn, b"checkpoint_v2", cp.as_slice())
+            .expect("write tampered cp");
+        wtxn.commit().expect("commit tampered cp");
+        shadow_env.prepare_for_closing().wait();
+
+        let err = commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &ok_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
+        )
+        .expect_err(label);
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "{label}: expected Validation, got {err:?}"
+        );
+    }
+
+    // Live data must remain completely intact.
+    assert_eq!(store.load_from("auth", 0).expect("load live").len(), 5);
+}
+
+#[cfg(feature = "migrations-test")]
+#[test]
+fn fixture_harness_sets_nonzero_source_epoch_metadata() {
+    use shared_lmdb::migrations::test_harness::{MigrationFixtureSpec, run_fixture_corpus};
+
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let report = run_fixture_corpus(MigrationFixtureSpec {
+        registry: &registry,
+        series_key: "auth",
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &TestManifestAuth::default(),
+        lossy_consent_verifier: None,
+        input_rows: vec![(1_u64, b"alice".to_vec()), (2, b"bob".to_vec())],
+        expected_rows: vec![(1_u64, b"v2:alice".to_vec()), (2, b"v2:bob".to_vec())],
+        policies: run_policy(),
+    })
+    .expect("fixture corpus with nonzero source_epoch");
+
+    assert_eq!(report.records_in, 2);
+    assert_eq!(report.records_out, 2);
 }

@@ -174,6 +174,16 @@ impl OpenEnvRegistry {
         canon_root: &Path,
     ) -> Result<(), LmdbError> {
         self.reap_retired();
+        if let (Some(dk), Some(lk)) = (data_key, lock_key)
+            && dk == lk
+        {
+            return Err(LmdbError::Validation(format!(
+                "LMDB environment data.mdb and lock file share the same inode (dev={}, ino={}) at {}; refusing to open",
+                dk.0,
+                dk.1,
+                canon_root.display()
+            )));
+        }
         if let Some(dk) = data_key {
             Self::check_kind_conflict(
                 &self.data_inodes,
@@ -183,6 +193,24 @@ impl OpenEnvRegistry {
                 canon_root,
                 |entry| entry.data_key == dk,
             )?;
+            if let Some((existing_path, _)) = self.lock_inodes.get(&dk) {
+                return Err(LmdbError::Validation(format!(
+                    "LMDB environment data.mdb (dev={}, ino={}) collides with open lock file at {}; refusing to open {}",
+                    dk.0,
+                    dk.1,
+                    existing_path.display(),
+                    canon_root.display()
+                )));
+            }
+            if let Some(entry) = self.retired.iter().find(|entry| entry.lock_key == Some(dk)) {
+                return Err(LmdbError::Validation(format!(
+                    "LMDB environment data.mdb (dev={}, ino={}) collides with retired lock file at {}; refusing to open {}",
+                    dk.0,
+                    dk.1,
+                    entry.canon_root.display(),
+                    canon_root.display()
+                )));
+            }
         }
         if let Some(lk) = lock_key {
             Self::check_kind_conflict(
@@ -193,6 +221,24 @@ impl OpenEnvRegistry {
                 canon_root,
                 |entry| entry.lock_key == Some(lk),
             )?;
+            if let Some((existing_path, _)) = self.data_inodes.get(&lk) {
+                return Err(LmdbError::Validation(format!(
+                    "LMDB environment lock file (dev={}, ino={}) collides with open data.mdb at {}; refusing to open {}",
+                    lk.0,
+                    lk.1,
+                    existing_path.display(),
+                    canon_root.display()
+                )));
+            }
+            if let Some(entry) = self.retired.iter().find(|entry| entry.data_key == lk) {
+                return Err(LmdbError::Validation(format!(
+                    "LMDB environment lock file (dev={}, ino={}) collides with retired data.mdb at {}; refusing to open {}",
+                    lk.0,
+                    lk.1,
+                    entry.canon_root.display(),
+                    canon_root.display()
+                )));
+            }
         }
         Ok(())
     }
@@ -1448,6 +1494,24 @@ pub(crate) fn open_recovery_env_guarded(
         max_user_dbs,
         DEFAULT_LMDB_MAX_READERS,
         heed::EnvFlags::READ_ONLY,
+    )?;
+    Ok((env, open_guard))
+}
+
+#[cfg(feature = "migrations")]
+pub(crate) fn open_shadow_env_guarded(
+    dir: &Path,
+    map_size_bytes: usize,
+    max_user_dbs: u32,
+    max_readers: u32,
+) -> Result<(heed::Env<heed::WithoutTls>, OpenEnvHandle), LmdbError> {
+    let (env, _env_id, open_guard) = open_env_guarded(
+        dir,
+        "migration-shadow",
+        map_size_bytes,
+        max_user_dbs,
+        max_readers,
+        heed::EnvFlags::NO_SYNC,
     )?;
     Ok((env, open_guard))
 }

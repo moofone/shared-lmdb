@@ -8,18 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use heed::types::{Bytes, DecodeIgnore, Str};
-use heed::{Database, Env, EnvFlags, EnvOpenOptions, PutFlags, RoTxn, WithoutTls};
+use heed::{Database, Env, PutFlags, RoTxn, WithoutTls};
 use thiserror::Error;
 
 use crate::{
-    ByteCursor, DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, INTERNAL_RESERVED_DBS, LmdbError,
-    LmdbTimeseriesStore, META_DB_NAME, OpenEnvHandle, SeriesDictionary, alloc_or_get_db_id_in_wtxn,
-    bounded_meta_basename, decode_sample_key, decode_sample_key_for_series, encode_sample_key,
+    ByteCursor, DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, LmdbError, LmdbTimeseriesStore, META_DB_NAME,
+    OpenEnvHandle, SeriesDictionary, alloc_or_get_db_id_in_wtxn, bounded_meta_basename,
+    decode_sample_key, decode_sample_key_for_series, encode_sample_key,
     ensure_dir_not_open_in_process, fsync_dir_io, get_or_create_series_id_raw, hex_lower,
     host_page_size, load_verified_series_dictionary, migration_cutover_journal_path,
     migration_lock_path, open_recovery_env_guarded, open_regular_file_nofollow,
-    open_regular_file_rw_create_nofollow, path_starts_with_target, paths_equal_target,
-    read_env_schema_meta_for_db, series_id_bounds, validate_series_key,
+    open_regular_file_rw_create_nofollow, open_shadow_env_guarded, path_starts_with_target,
+    paths_equal_target, read_env_schema_meta_for_db, series_id_bounds, validate_series_key,
     write_env_schema_meta_for_db, write_file_atomically, write_series_count_raw,
 };
 
@@ -722,6 +722,7 @@ pub fn recover_interrupted_migration(
     let backup_parent = parent_dir_or_dot(&backup_norm)?;
 
     let prev_norm = if let Some(prev_dir) = journal.prev_dir.as_deref() {
+        reject_leaf_symlink(prev_dir, "previous backup dir")?;
         let prev_norm = normalize_path(prev_dir)?;
         reject_overlap("prev_dir", &prev_norm, "source_dir", &source_norm)?;
         reject_overlap("prev_dir", &prev_norm, "shadow_dir", &shadow_norm)?;
@@ -741,46 +742,62 @@ pub fn recover_interrupted_migration(
     };
 
     if path_exists(&source_norm, "source dir")? {
-        // Distinguish a promoted target environment carrying `journal.manifest_hash`
-        // (whose verification errors MUST fail closed and preserve the journal)
-        // from an untouched pre-cutover directory (absent manifest or earlier generation).
-        match probe_source_manifest(&source_norm, journal.manifest_hash)? {
-            SourceManifestProbe::MatchesJournal => {
-                let (env, guard) = open_recovery_env(&source_norm)?;
-                let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
-                close_recovery_env(env, guard);
-                let verified = verified?;
-                if verified.manifest.manifest_hash != journal.manifest_hash {
-                    return Err(MigrationError::Validation(
-                        "promoted source manifest hash changed during recovery verification"
-                            .to_string(),
-                    ));
-                }
-                cleanup_prev_and_journal(
-                    prev_norm.as_deref(),
-                    backup_parent,
-                    &journal_path,
-                    source_parent,
-                    &distinct_parents,
-                )?;
-                return Ok(CutoverRecoveryOutcome::RolledForward);
-            }
-            SourceManifestProbe::Absent | SourceManifestProbe::DifferentHash => {
-                if probe_source_audit_matches(&source_norm, journal.manifest_hash)? {
-                    return Err(MigrationError::Validation(format!(
-                        "promoted source dir {} LMDB audit record matches journal manifest hash {}, but manifest file is missing or mismatched; refusing rollback",
-                        source_norm.display(),
-                        hex_lower(&journal.manifest_hash)
-                    )));
-                }
-            }
-        }
-
         let backup_exists = path_exists(&backup_norm, "backup dir")?;
         let prev_exists = match prev_norm.as_deref() {
             Some(p) => path_exists(p, "previous backup dir")?,
             None => false,
         };
+        let shadow_exists = path_exists(&shadow_norm, "shadow dir")?;
+        let is_pre_cutover_with_ready_shadow = prev_norm.is_some()
+            && backup_exists
+            && !prev_exists
+            && shadow_exists
+            && !path_exists(&shadow_norm.join(SENTINEL_FILE), "shadow sentinel")?
+            && env_matches_journal(
+                &shadow_norm,
+                journal.manifest_hash,
+                codec_out,
+                manifest_auth,
+            )?;
+
+        // Distinguish a promoted target environment carrying `journal.manifest_hash`
+        // (whose verification errors MUST fail closed and preserve the journal)
+        // from an untouched pre-cutover directory (absent manifest or earlier generation).
+        // A post-cutover promoted state always has `backup_exists == true` and cannot
+        // match the pre-`backup->prev` ready-shadow state.
+        if backup_exists && !is_pre_cutover_with_ready_shadow {
+            match probe_source_manifest(&source_norm, journal.manifest_hash)? {
+                SourceManifestProbe::MatchesJournal => {
+                    let (env, guard) = open_recovery_env(&source_norm)?;
+                    let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
+                    close_recovery_env(env, guard);
+                    let verified = verified?;
+                    if verified.manifest.manifest_hash != journal.manifest_hash {
+                        return Err(MigrationError::Validation(
+                            "promoted source manifest hash changed during recovery verification"
+                                .to_string(),
+                        ));
+                    }
+                    cleanup_prev_and_journal(
+                        prev_norm.as_deref(),
+                        backup_parent,
+                        &journal_path,
+                        source_parent,
+                        &distinct_parents,
+                    )?;
+                    return Ok(CutoverRecoveryOutcome::RolledForward);
+                }
+                SourceManifestProbe::Absent | SourceManifestProbe::DifferentHash => {
+                    if probe_source_audit_matches(&source_norm, journal.manifest_hash)? {
+                        return Err(MigrationError::Validation(format!(
+                            "promoted source dir {} LMDB audit record matches journal manifest hash {}, but manifest file is missing or mismatched; refusing rollback",
+                            source_norm.display(),
+                            hex_lower(&journal.manifest_hash)
+                        )));
+                    }
+                }
+            }
+        }
 
         // Crash after journal write & rename(backup_dir, prev_dir), before rename(source_dir, backup_dir).
         if !backup_exists
@@ -804,11 +821,7 @@ pub fn recover_interrupted_migration(
         // Because `shadow_dir` is only moved away during promotion, requiring `shadow_dir` present
         // (together with the LMDB audit probe above) prevents misclassifying a post-promotion state
         // as a pre-cutover rollback.
-        if prev_norm.is_some()
-            && backup_exists
-            && !prev_exists
-            && path_exists(&shadow_norm, "shadow dir")?
-        {
+        if prev_norm.is_some() && backup_exists && !prev_exists && shadow_exists {
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
             return Ok(CutoverRecoveryOutcome::RolledBack);
@@ -1005,6 +1018,27 @@ pub mod test_harness {
         store
             .replace_history(spec.series_key, seed_rows)
             .map_err(store_error)?;
+        if spec.source_epoch != 0 {
+            let mut wtxn = store.env().write_txn().map_err(heed_err(
+                || "failed to open fixture epoch write transaction",
+            ))?;
+            let db_id = alloc_or_get_db_id_in_wtxn(store.env(), &mut wtxn, "fixture")
+                .map_err(store_error)?;
+            write_env_schema_meta_for_db(
+                store.env(),
+                &mut wtxn,
+                "fixture",
+                EnvSchemaMeta {
+                    format_version: 2,
+                    db_id,
+                    schema_epoch: spec.source_epoch,
+                    min_reader_epoch: spec.source_epoch,
+                },
+            )
+            .map_err(store_error)?;
+            wtxn.commit()
+                .map_err(heed_err(|| "failed to commit fixture epoch metadata"))?;
+        }
 
         let report = MigrationRunner {
             registry: spec.registry,
@@ -1437,7 +1471,7 @@ impl<'a> MigrationRunner<'a> {
             )));
         }
 
-        let (shadow_env, checkpoint) = match self.open_or_resume_shadow_env(
+        let (shadow_env, shadow_guard, checkpoint) = match self.open_or_resume_shadow_env(
             resume_mode,
             expected_sentinel,
             snapshot,
@@ -1456,8 +1490,9 @@ impl<'a> MigrationRunner<'a> {
             }
             ShadowBuildInit::Ready {
                 shadow_env,
+                shadow_guard,
                 checkpoint,
-            } => (shadow_env, checkpoint),
+            } => (shadow_env, shadow_guard, checkpoint),
         };
 
         if let Some(progress) = self.progress {
@@ -1523,11 +1558,18 @@ impl<'a> MigrationRunner<'a> {
                 state.records_in
             )));
         }
+        if !(plan_is_lossy || state.dropped_any) && state.records_out < state.records_in {
+            return Err(MigrationError::Validation(format!(
+                "non-lossy migration dropped records: records_in={}, records_out={}",
+                state.records_in, state.records_out
+            )));
+        }
 
         let records_in = state.records_in;
         let records_out = state.records_out;
         let manifest = self.finalize_shadow_manifest(
             shadow_env,
+            shadow_guard,
             snapshot,
             selected_series_keys,
             codec_in_fp,
@@ -1560,7 +1602,7 @@ impl<'a> MigrationRunner<'a> {
             check_shadow_disk_headroom(self.shadow_dir, self.source_env)?;
         }
 
-        let shadow_env = open_shadow_env(
+        let (shadow_env, shadow_guard) = open_shadow_env(
             self.shadow_dir,
             self.source_env,
             self.policies.target_map_size,
@@ -1610,13 +1652,13 @@ impl<'a> MigrationRunner<'a> {
                 }
                 remove_file_if_exists(&self.shadow_dir.join(SENTINEL_FILE), "sentinel")?;
                 fsync_dir(self.shadow_dir)?;
-                shadow_env.prepare_for_closing().wait();
+                close_recovery_env(shadow_env, shadow_guard);
                 return Ok(ShadowBuildInit::AlreadyCompleted(verified.manifest));
             }
-            shadow_env.prepare_for_closing().wait();
+            close_recovery_env(shadow_env, shadow_guard);
             prepare_shadow(self.shadow_dir, ResumeMode::Fresh, expected_sentinel)?;
             check_shadow_disk_headroom(self.shadow_dir, self.source_env)?;
-            let fresh_shadow_env = open_shadow_env(
+            let (fresh_shadow_env, fresh_shadow_guard) = open_shadow_env(
                 self.shadow_dir,
                 self.source_env,
                 self.policies.target_map_size,
@@ -1624,12 +1666,14 @@ impl<'a> MigrationRunner<'a> {
             )?;
             return Ok(ShadowBuildInit::Ready {
                 shadow_env: fresh_shadow_env,
+                shadow_guard: fresh_shadow_guard,
                 checkpoint: None,
             });
         }
 
         Ok(ShadowBuildInit::Ready {
             shadow_env,
+            shadow_guard,
             checkpoint,
         })
     }
@@ -1682,6 +1726,16 @@ impl<'a> MigrationRunner<'a> {
         )
         .map_err(lmdb_err_to_migration_err)?;
         let mut batch_series_ids: HashMap<String, u64> = HashMap::new();
+
+        if let Some(cp) = checkpoint
+            && cp.series_idx >= selected_series_keys.len() as u64
+        {
+            return Err(MigrationError::Validation(format!(
+                "corrupt migration checkpoint series_idx {} out of bounds (len={})",
+                cp.series_idx,
+                selected_series_keys.len()
+            )));
+        }
 
         for (series_idx, series_key) in selected_series_keys.iter().enumerate() {
             let series_idx_u64 = series_idx as u64;
@@ -1923,6 +1977,7 @@ impl<'a> MigrationRunner<'a> {
     fn finalize_shadow_manifest(
         &self,
         shadow_env: Env<WithoutTls>,
+        shadow_guard: OpenEnvHandle,
         snapshot: &SourceSnapshot,
         selected_series_keys: &[&str],
         codec_in_fp: [u8; 32],
@@ -1985,7 +2040,7 @@ impl<'a> MigrationRunner<'a> {
         remove_file_if_exists(&self.shadow_dir.join(SENTINEL_FILE), "sentinel")?;
         fsync_dir(self.shadow_dir)?;
 
-        shadow_env.prepare_for_closing().wait();
+        close_recovery_env(shadow_env, shadow_guard);
         Ok(manifest)
     }
 }
@@ -2033,6 +2088,7 @@ enum ShadowBuildInit {
     AlreadyCompleted(MigrationManifest),
     Ready {
         shadow_env: Env<WithoutTls>,
+        shadow_guard: OpenEnvHandle,
         checkpoint: Option<MigrationCheckpoint>,
     },
 }
@@ -3228,32 +3284,15 @@ fn open_shadow_env(
     source_env: &Env<WithoutTls>,
     target_map_size: Option<usize>,
     required_named_dbs: u32,
-) -> Result<Env<WithoutTls>, MigrationError> {
+) -> Result<(Env<WithoutTls>, OpenEnvHandle), MigrationError> {
     let map_size = match target_map_size {
         Some(sz) => sz,
         None => source_env.info().map_size.max(64 * 1024),
     };
     let max_readers = source_env.max_readers().max(1);
-    let max_dbs = DEFAULT_LMDB_MAX_DBS
-        .max(required_named_dbs)
-        .saturating_add(INTERNAL_RESERVED_DBS);
-    // SAFETY: `shadow_dir` is owned exclusively by this migration under the
-    // advisory migration lock, `WithoutTls` binds reader slots to transactions
-    // rather than OS threads, and `NO_SYNC` is paired with explicit
-    // `force_sync()` calls per policy and prior to closing.
-    unsafe {
-        EnvOpenOptions::new()
-            .read_txn_without_tls()
-            .map_size(map_size)
-            .max_dbs(max_dbs)
-            .max_readers(max_readers)
-            .flags(EnvFlags::NO_SYNC)
-            .open(shadow_dir)
-    }
-    .map_err(|source| MigrationError::Heed {
-        context: format!("failed to open shadow env {}", shadow_dir.display()),
-        source,
-    })
+    let max_user_dbs = DEFAULT_LMDB_MAX_DBS.max(required_named_dbs);
+    open_shadow_env_guarded(shadow_dir, map_size, max_user_dbs, max_readers)
+        .map_err(lmdb_err_to_migration_err)
 }
 
 fn open_recovery_env(dir: &Path) -> Result<(Env<WithoutTls>, OpenEnvHandle), MigrationError> {
@@ -4881,7 +4920,7 @@ mod tests {
         fs::create_dir_all(&root).expect("create root");
 
         let env: Env<WithoutTls> = unsafe {
-            EnvOpenOptions::new()
+            heed::EnvOpenOptions::new()
                 .read_txn_without_tls()
                 .map_size(1024 * 1024)
                 .max_dbs(DEFAULT_LMDB_MAX_DBS)

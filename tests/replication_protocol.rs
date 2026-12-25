@@ -1613,3 +1613,61 @@ fn fetch_watermark_rejects_epoch_zero_after_compaction() {
         })
     );
 }
+
+#[test]
+fn start_safe_shutdown_rejects_self_replacement_plan_before_draining() {
+    struct SpyTraffic {
+        inner: InMemoryTrafficDrain,
+        block_calls: usize,
+        route_calls: usize,
+    }
+
+    impl TrafficDrain for SpyTraffic {
+        type Error = ReplicationError;
+
+        fn block_new_requests(&mut self, replica_id: ReplicaId) -> Result<(), Self::Error> {
+            self.block_calls += 1;
+            self.inner.block_new_requests(replica_id)
+        }
+
+        fn route_to_replacement(
+            &mut self,
+            draining_replica_id: ReplicaId,
+            replacement_replica_id: ReplicaId,
+        ) -> Result<(), Self::Error> {
+            self.route_calls += 1;
+            self.inner
+                .route_to_replacement(draining_replica_id, replacement_replica_id)
+        }
+
+        fn verify_routed_away(
+            &self,
+            draining_replica_id: ReplicaId,
+        ) -> Result<Option<ReplicaId>, Self::Error> {
+            self.inner.verify_routed_away(draining_replica_id)
+        }
+    }
+
+    let mut active =
+        ActiveReplicatorState::fenced(1, 1, SyncWatermark::default(), DurabilityPolicy::LocalOnly)
+            .expect("fence active");
+    let mut traffic = SpyTraffic {
+        inner: InMemoryTrafficDrain::new(1),
+        block_calls: 0,
+        route_calls: 0,
+    };
+    let plan = SafeShutdownPlan {
+        draining_replica_id: 1,
+        replacement_replica_id: 1,
+    };
+
+    assert_eq!(
+        active.start_safe_shutdown(&mut traffic, plan),
+        Err(ReplicationError::InvalidReplacementReplica { replica_id: 1 })
+    );
+    assert_eq!(active.readiness(), ReplicaReadiness::ActiveWriter);
+    assert_eq!(traffic.block_calls, 0);
+    assert_eq!(traffic.route_calls, 0);
+    assert_eq!(traffic.inner.serving_replica_id(), 1);
+    assert_eq!(traffic.verify_routed_away(1), Ok(None));
+}

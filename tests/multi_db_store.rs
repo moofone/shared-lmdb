@@ -1953,3 +1953,96 @@ fn non_utf8_unix_dir_enforces_migration_journal_and_lock_guard() {
         Some(b"v".to_vec())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cross_kind_and_same_dir_inode_aliasing_is_rejected() {
+    let dir = temp_dir("shared-lmdb-cross-kind-inode");
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    let dir_c = dir.path().join("c");
+
+    // 1. dir_b/lock.mdb hardlinked and symlinked to live dir_a/data.mdb.
+    let store_a = open_store(&dir_a);
+    store_a
+        .write_transaction(|txn| txn.put("raft_log", b"k", b"intact"))
+        .expect("seed a");
+    store_a.force_sync().expect("sync a");
+    let data_a_before = data_file_bytes(&dir_a);
+
+    std::fs::create_dir_all(&dir_b).expect("create dir_b");
+    std::fs::hard_link(dir_a.join("data.mdb"), dir_b.join("lock.mdb"))
+        .expect("hardlink b/lock.mdb -> a/data.mdb");
+    let err = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["raft_log"]), "b-hardlink")
+        .expect_err("lock.mdb hardlinked to live data.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert_eq!(data_file_bytes(&dir_a), data_a_before);
+
+    std::fs::remove_file(dir_b.join("lock.mdb")).expect("remove hardlink lock.mdb");
+    std::os::unix::fs::symlink(dir_a.join("data.mdb"), dir_b.join("lock.mdb"))
+        .expect("symlink b/lock.mdb -> a/data.mdb");
+    let err = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["raft_log"]), "b-symlink")
+        .expect_err("lock.mdb symlinked to live data.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert_eq!(data_file_bytes(&dir_a), data_a_before);
+    std::fs::remove_file(dir_b.join("lock.mdb")).expect("remove symlink lock.mdb");
+
+    // 2. dir_c/data.mdb hardlinked to live dir_a/lock.mdb (live and retired).
+    std::fs::create_dir_all(&dir_c).expect("create dir_c");
+    std::fs::hard_link(dir_a.join("lock.mdb"), dir_c.join("data.mdb"))
+        .expect("hardlink c/data.mdb -> a/lock.mdb");
+    let err = LmdbMultiDbStore::open(&dir_c, MultiDbStoreConfig::new(["raft_log"]), "c-live")
+        .expect_err("data.mdb hardlinked to live lock.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+
+    let raw_a = store_a.env().clone();
+    drop(store_a);
+    let err = LmdbMultiDbStore::open(&dir_c, MultiDbStoreConfig::new(["raft_log"]), "c-retired")
+        .expect_err("data.mdb hardlinked to retired lock.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+
+    // 2b. dir_b/lock.mdb hardlinked to retired dir_a/data.mdb.
+    std::fs::hard_link(dir_a.join("data.mdb"), dir_b.join("lock.mdb"))
+        .expect("hardlink b/lock.mdb -> retired a/data.mdb");
+    let err = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["raft_log"]), "b-retired")
+        .expect_err("lock.mdb hardlinked to retired data.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    std::fs::remove_file(dir_b.join("lock.mdb")).expect("cleanup b/lock.mdb");
+
+    raw_a.prepare_for_closing().wait();
+    assert_eq!(data_file_bytes(&dir_a), data_a_before);
+
+    // 3. Same-dir dir_a/lock.mdb hardlinked to dir_a/data.mdb after clean close.
+    std::fs::remove_file(dir_a.join("lock.mdb")).expect("remove real a/lock.mdb");
+    std::fs::hard_link(dir_a.join("data.mdb"), dir_a.join("lock.mdb"))
+        .expect("hardlink a/lock.mdb -> a/data.mdb");
+    let err = LmdbMultiDbStore::open(&dir_a, MultiDbStoreConfig::new(["raft_log"]), "a-same-dir")
+        .expect_err("same-dir data.mdb == lock.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert_eq!(data_file_bytes(&dir_a), data_a_before);
+
+    std::fs::remove_file(dir_a.join("lock.mdb")).expect("unlink bogus a/lock.mdb");
+    let reopened = open_store(&dir_a);
+    assert_eq!(
+        reopened.read("raft_log", b"k").unwrap(),
+        Some(b"intact".to_vec())
+    );
+}
