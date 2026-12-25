@@ -350,19 +350,27 @@ pub async fn sync_series_to_postgres(
     }
 }
 
-async fn consume_sync_producer(
-    tx: &tokio_postgres::Transaction<'_>,
-    table: &str,
-    series_key: &str,
+enum PreflightOutcome {
+    Noop,
+    DeletedEmpty,
+    FirstChunk(SyncChunk),
+}
+
+async fn consume_sync_preflight<F, Fut>(
     remote_exists: bool,
     allow_empty_overwrite: bool,
     producer_rx: &mut mpsc::Receiver<SyncStreamMsg>,
-) -> Result<Option<usize>, (LmdbError, bool)> {
+    delete_remote: F,
+) -> Result<PreflightOutcome, (LmdbError, bool)>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), LmdbError>>,
+{
     match producer_rx.recv().await {
         Some(SyncStreamMsg::Preflight(true)) => {}
         Some(SyncStreamMsg::Preflight(false)) => {
             if !remote_exists {
-                return Ok(None);
+                return Ok(PreflightOutcome::Noop);
             }
             if !allow_empty_overwrite {
                 return Err((
@@ -370,10 +378,8 @@ async fn consume_sync_producer(
                     false,
                 ));
             }
-            delete_series_rows(tx, table, series_key)
-                .await
-                .map_err(|e| (e, false))?;
-            return Ok(Some(0));
+            delete_remote().await.map_err(|e| (e, false))?;
+            return Ok(PreflightOutcome::DeletedEmpty);
         }
         None => {
             return Err((
@@ -394,17 +400,49 @@ async fn consume_sync_producer(
     }
 
     // Peek the first post-preflight message before issuing DELETE so early
-    // row-level validation errors (e.g. oversized payload) abort without
-    // executing a rollback-only DELETE statement.
-    let mut next_msg = producer_rx.recv().await;
-    if next_msg.is_none() {
-        return Err((
+    // row-level validation errors (e.g. oversized payload) or malformed stream
+    // messages abort without executing a rollback-only DELETE statement.
+    match producer_rx.recv().await {
+        Some(SyncStreamMsg::Chunk(chunk)) => Ok(PreflightOutcome::FirstChunk(chunk)),
+        None => Err((
             LmdbError::Validation(
                 "sync producer terminated before sending finish sentinel".to_string(),
             ),
             true,
-        ));
+        )),
+        Some(SyncStreamMsg::Finish(total)) => Err((
+            LmdbError::Validation(format!(
+                "sync producer sent finish({total}) after preflight(true) without any data chunks"
+            )),
+            false,
+        )),
+        Some(SyncStreamMsg::Preflight(_)) => Err((
+            LmdbError::Validation(
+                "unexpected duplicate sync preflight message after preflight(true)".to_string(),
+            ),
+            false,
+        )),
     }
+}
+
+async fn consume_sync_producer(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    series_key: &str,
+    remote_exists: bool,
+    allow_empty_overwrite: bool,
+    producer_rx: &mut mpsc::Receiver<SyncStreamMsg>,
+) -> Result<Option<usize>, (LmdbError, bool)> {
+    let first_chunk =
+        match consume_sync_preflight(remote_exists, allow_empty_overwrite, producer_rx, || {
+            delete_series_rows(tx, table, series_key)
+        })
+        .await?
+        {
+            PreflightOutcome::Noop => return Ok(None),
+            PreflightOutcome::DeletedEmpty => return Ok(Some(0)),
+            PreflightOutcome::FirstChunk(chunk) => chunk,
+        };
 
     delete_series_rows(tx, table, series_key)
         .await
@@ -425,6 +463,7 @@ async fn consume_sync_producer(
 
     let mut inserted_rows = 0_usize;
     let mut finished_total: Option<usize> = None;
+    let mut next_msg = Some(SyncStreamMsg::Chunk(first_chunk));
     while let Some(msg) = next_msg {
         match msg {
             SyncStreamMsg::Chunk((timestamps, payloads)) => {
@@ -613,6 +652,23 @@ where
     writer.as_ref().map(|(_, tx)| tx)
 }
 
+async fn flush_restore_batch<F>(
+    batch: &mut Vec<(u64, Vec<u8>)>,
+    batch_bytes: &mut usize,
+    writer: &mut Option<(BlockingHandle<usize>, mpsc::Sender<RestoreStreamMsg>)>,
+    spawn_writer: &mut Option<F>,
+) -> bool
+where
+    F: FnOnce() -> (BlockingHandle<usize>, mpsc::Sender<RestoreStreamMsg>),
+{
+    let to_send = std::mem::take(batch);
+    *batch_bytes = 0;
+    let Some(tx) = ensure_restore_writer(writer, spawn_writer) else {
+        return false;
+    };
+    tx.send(RestoreStreamMsg::Batch(to_send)).await.is_ok()
+}
+
 async fn stream_rows_to_restore<S, T, E>(
     chunk_size: usize,
     max_chunk_bytes: usize,
@@ -655,20 +711,31 @@ where
                 item_bytes,
                 chunk_size,
                 max_chunk_bytes,
-            ) {
-                let to_send = std::mem::take(&mut batch);
-                batch_bytes = 0;
-                let Some(tx) = ensure_restore_writer(&mut writer, &mut spawn_writer) else {
-                    writer_closed = true;
-                    break;
-                };
-                if tx.send(RestoreStreamMsg::Batch(to_send)).await.is_err() {
-                    writer_closed = true;
-                    break;
-                }
+            ) && !flush_restore_batch(
+                &mut batch,
+                &mut batch_bytes,
+                &mut writer,
+                &mut spawn_writer,
+            )
+            .await
+            {
+                writer_closed = true;
+                break;
             }
             batch_bytes = batch_bytes.saturating_add(item_bytes);
             batch.push(item);
+            if (batch.len() >= chunk_size || batch_bytes >= max_chunk_bytes)
+                && !flush_restore_batch(
+                    &mut batch,
+                    &mut batch_bytes,
+                    &mut writer,
+                    &mut spawn_writer,
+                )
+                .await
+            {
+                writer_closed = true;
+                break;
+            }
         }
     }
 
@@ -862,19 +929,44 @@ fn should_flush_chunk(
             || current_bytes.saturating_add(next_item_bytes) > max_chunk_bytes)
 }
 
-fn decode_postgres_row(row: &tokio_postgres::Row) -> Result<(u64, Vec<u8>), LmdbError> {
+fn validate_postgres_timestamp(ts_i64: i64) -> Result<u64, LmdbError> {
+    u64::try_from(ts_i64)
+        .map_err(|_| LmdbError::Validation(format!("postgres row timestamp is negative: {ts_i64}")))
+}
+
+fn decode_postgres_row_parts(
+    ts_i64: i64,
+    payload: &[u8],
+    max_payload_bytes: usize,
+) -> Result<(u64, Vec<u8>), LmdbError> {
+    let timestamp_ms = validate_postgres_timestamp(ts_i64)?;
+    if payload.len() > max_payload_bytes {
+        return Err(LmdbError::Validation(format!(
+            "row payload at timestamp {timestamp_ms} ({} bytes) exceeds maximum allowed chunk byte budget ({max_payload_bytes})",
+            payload.len()
+        )));
+    }
+    Ok((timestamp_ms, payload.to_vec()))
+}
+
+fn decode_postgres_row_with_limit(
+    row: &tokio_postgres::Row,
+    max_payload_bytes: usize,
+) -> Result<(u64, Vec<u8>), LmdbError> {
     let ts_i64: i64 = row.try_get(0).map_err(|source| LmdbError::Postgres {
         context: "postgres row timestamp decode failed".to_string(),
         source,
     })?;
-    let ts_u64 = u64::try_from(ts_i64).map_err(|_| {
-        LmdbError::Validation(format!("postgres row timestamp is negative: {ts_i64}"))
-    })?;
-    let payload: Vec<u8> = row.try_get(1).map_err(|source| LmdbError::Postgres {
+    let _ = validate_postgres_timestamp(ts_i64)?;
+    let payload: &[u8] = row.try_get(1).map_err(|source| LmdbError::Postgres {
         context: "postgres row payload decode failed".to_string(),
         source,
     })?;
-    Ok((ts_u64, payload))
+    decode_postgres_row_parts(ts_i64, payload, max_payload_bytes)
+}
+
+fn decode_postgres_row(row: &tokio_postgres::Row) -> Result<(u64, Vec<u8>), LmdbError> {
+    decode_postgres_row_with_limit(row, MAX_POSTGRES_CHUNK_BYTES)
 }
 
 fn validate_config(config: &PostgresTimeseriesConfig) -> Result<String, LmdbError> {
@@ -932,6 +1024,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use std::thread;
+    use std::time::Duration;
 
     use futures_core::Stream;
     use proptest::prelude::*;
@@ -939,7 +1032,8 @@ mod tests {
 
     use super::{
         BlockingHandle, CancelOnDrop, MAX_POSTGRES_CHUNK_BYTES, PostgresTimeseriesConfig,
-        RestoreStreamMsg, SyncStreamMsg, drive_restore_batches, produce_sync_chunks_with_limit,
+        PreflightOutcome, RestoreStreamMsg, SyncStreamMsg, consume_sync_preflight,
+        decode_postgres_row_parts, drive_restore_batches, produce_sync_chunks_with_limit,
         quote_table_identifier, row_wire_bytes, should_flush_chunk, spawn_restore_writer,
         stream_rows_to_restore, validate_config,
     };
@@ -1846,6 +1940,326 @@ mod tests {
         assert_eq!(
             reopened.load_from(key, 0).expect("reopened load"),
             post_rows
+        );
+    }
+
+    #[test]
+    fn decode_postgres_row_parts_rejects_payload_exceeding_limit_and_negative_timestamp() {
+        let exact = vec![0x42_u8; 64];
+        assert_eq!(
+            decode_postgres_row_parts(42, exact.as_slice(), 64).expect("exact limit allowed"),
+            (42, exact)
+        );
+
+        let oversized = vec![0x99_u8; 65];
+        let err = decode_postgres_row_parts(42, oversized.as_slice(), 64)
+            .expect_err("oversized payload must be rejected");
+        match err {
+            LmdbError::Validation(msg) => assert_eq!(
+                msg,
+                "row payload at timestamp 42 (65 bytes) exceeds maximum allowed chunk byte budget (64)"
+            ),
+            other => panic!("expected Validation error, got {other:?}"),
+        }
+
+        let neg_err =
+            decode_postgres_row_parts(-1, b"ok", 64).expect_err("negative timestamp rejected");
+        assert!(matches!(neg_err, LmdbError::Validation(msg) if msg.contains("negative")));
+    }
+
+    #[test]
+    fn consume_sync_preflight_rejects_non_chunk_after_preflight_true_without_delete() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            for (label, second_msg, expected_prefer_producer) in [
+                ("finish_zero", Some(SyncStreamMsg::Finish(0)), false),
+                ("finish_nonzero", Some(SyncStreamMsg::Finish(5)), false),
+                (
+                    "dup_preflight_true",
+                    Some(SyncStreamMsg::Preflight(true)),
+                    false,
+                ),
+                (
+                    "dup_preflight_false",
+                    Some(SyncStreamMsg::Preflight(false)),
+                    false,
+                ),
+                ("channel_closed", None, true),
+            ] {
+                let (tx, mut rx) = mpsc::channel(4);
+                tx.send(SyncStreamMsg::Preflight(true))
+                    .await
+                    .expect("send preflight");
+                if let Some(msg) = second_msg {
+                    tx.send(msg).await.expect("send second msg");
+                }
+                drop(tx);
+
+                let delete_called = Arc::new(AtomicBool::new(false));
+                let delete_flag = Arc::clone(&delete_called);
+                let res = consume_sync_preflight(true, true, &mut rx, || async {
+                    delete_flag.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .await;
+
+                let (err, prefer_producer) = match res {
+                    Err(pair) => pair,
+                    Ok(_) => panic!("case={label}: expected Err before delete"),
+                };
+                assert!(
+                    matches!(err, LmdbError::Validation(_)),
+                    "case={label}: expected Validation error, got {err:?}"
+                );
+                assert_eq!(
+                    prefer_producer, expected_prefer_producer,
+                    "case={label}: unexpected prefer_producer flag"
+                );
+                assert!(
+                    !delete_called.load(Ordering::Acquire),
+                    "case={label}: delete must not be called"
+                );
+            }
+
+            // Valid Preflight(true) followed by Chunk returns FirstChunk without deleting yet.
+            let (tx, mut rx) = mpsc::channel(4);
+            tx.send(SyncStreamMsg::Preflight(true))
+                .await
+                .expect("send preflight");
+            tx.send(SyncStreamMsg::Chunk((vec![7], vec![b"val".to_vec()])))
+                .await
+                .expect("send chunk");
+            drop(tx);
+
+            let delete_called = Arc::new(AtomicBool::new(false));
+            let delete_flag = Arc::clone(&delete_called);
+            let outcome = consume_sync_preflight(true, false, &mut rx, || async {
+                delete_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .expect("valid preflight + chunk");
+            assert!(matches!(
+                outcome,
+                PreflightOutcome::FirstChunk((ts, payloads))
+                    if ts == vec![7] && payloads == vec![b"val".to_vec()]
+            ));
+            assert!(!delete_called.load(Ordering::Acquire));
+
+            // Preflight(false) branches remain unchanged.
+            let (tx, mut rx) = mpsc::channel(2);
+            tx.send(SyncStreamMsg::Preflight(false))
+                .await
+                .expect("send preflight false");
+            let delete_called = Arc::new(AtomicBool::new(false));
+            let delete_flag = Arc::clone(&delete_called);
+            let res = consume_sync_preflight(true, false, &mut rx, || async {
+                delete_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await;
+            assert!(matches!(res, Err((LmdbError::Validation(_), false))));
+            assert!(!delete_called.load(Ordering::Acquire));
+
+            let (tx, mut rx) = mpsc::channel(2);
+            tx.send(SyncStreamMsg::Preflight(false))
+                .await
+                .expect("send preflight false");
+            let delete_called = Arc::new(AtomicBool::new(false));
+            let delete_flag = Arc::clone(&delete_called);
+            let outcome = consume_sync_preflight(true, true, &mut rx, || async {
+                delete_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .expect("allowed empty overwrite");
+            assert!(matches!(outcome, PreflightOutcome::DeletedEmpty));
+            assert!(delete_called.load(Ordering::Acquire));
+
+            let (tx, mut rx) = mpsc::channel(2);
+            tx.send(SyncStreamMsg::Preflight(false))
+                .await
+                .expect("send preflight false");
+            let delete_called = Arc::new(AtomicBool::new(false));
+            let delete_flag = Arc::clone(&delete_called);
+            let outcome = consume_sync_preflight(false, false, &mut rx, || async {
+                delete_flag.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .expect("empty local and remote noop");
+            assert!(matches!(outcome, PreflightOutcome::Noop));
+            assert!(!delete_called.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn stream_rows_to_restore_flushes_oversized_single_row_before_polling_next_row() {
+        struct CheckFlushedStream {
+            first: Option<(u64, Vec<u8>)>,
+            flushed_rx: Pin<Box<tokio::sync::oneshot::Receiver<()>>>,
+            deadline: Pin<Box<tokio::time::Sleep>>,
+            saw_flush_before_next_poll: Arc<AtomicBool>,
+        }
+
+        impl Stream for CheckFlushedStream {
+            type Item = Result<(u64, Vec<u8>), LmdbError>;
+
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                let this = self.get_mut();
+                if let Some(row) = this.first.take() {
+                    return Poll::Ready(Some(Ok(row)));
+                }
+                if this.flushed_rx.as_mut().poll(cx).is_ready() {
+                    this.saw_flush_before_next_poll
+                        .store(true, Ordering::Release);
+                    return Poll::Ready(None);
+                }
+                if this.deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        // Cover both strictly oversized (`item_bytes > max_chunk_bytes`) and exact budget
+        // (`item_bytes == max_chunk_bytes`) single rows.
+        for (label, payload_len) in [("oversized", 200_usize), ("exact_budget", 84_usize)] {
+            let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
+            let saw_flush = Arc::new(AtomicBool::new(false));
+            let saw_flush_check = Arc::clone(&saw_flush);
+            let total = rt
+                .block_on(async {
+                    let stream = CheckFlushedStream {
+                        first: Some((10, vec![0xAA; payload_len])),
+                        flushed_rx: Box::pin(flushed_rx),
+                        deadline: Box::pin(tokio::time::sleep(Duration::from_secs(2))),
+                        saw_flush_before_next_poll: saw_flush,
+                    };
+                    stream_rows_to_restore(
+                        5_000,
+                        100,
+                        stream,
+                        |err| err,
+                        |row| Ok(row.clone()),
+                        move || {
+                            let (tx, mut rx) = mpsc::channel::<RestoreStreamMsg>(8);
+                            let handle = BlockingHandle::spawn("flush-check-writer", move |_| {
+                                let mut flushed_tx = Some(flushed_tx);
+                                let mut count = 0_usize;
+                                while let Some(msg) = rx.blocking_recv() {
+                                    match msg {
+                                        RestoreStreamMsg::Batch(batch) => {
+                                            count += batch.len();
+                                            if let Some(done) = flushed_tx.take() {
+                                                let _ = done.send(());
+                                            }
+                                        }
+                                        RestoreStreamMsg::Finish => return Ok(count),
+                                    }
+                                }
+                                Err(LmdbError::Validation("missing finish".to_string()))
+                            });
+                            (handle, tx)
+                        },
+                    )
+                    .await
+                })
+                .expect("restore completes");
+
+            assert_eq!(total, 1, "case={label}");
+            assert!(
+                saw_flush_check.load(Ordering::Acquire),
+                "case={label}: single row with item_bytes >= max_chunk_bytes must flush before polling next stream item"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_rows_to_restore_timeout_cancellation_rolls_back_and_releases_writer_lock() {
+        struct YieldThenPendingStream {
+            items: VecDeque<(u64, Vec<u8>)>,
+        }
+
+        impl Stream for YieldThenPendingStream {
+            type Item = Result<(u64, Vec<u8>), LmdbError>;
+
+            fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                if let Some(row) = self.get_mut().items.pop_front() {
+                    return Poll::Ready(Some(Ok(row)));
+                }
+                let mut pending = std::pin::pin!(std::future::pending::<()>());
+                let _ = pending.as_mut().poll(cx);
+                Poll::Pending
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_store(&dir, DurabilityMode::NoSync, None);
+        let key = "rollback:timeout";
+        let original = vec![(1, b"orig-a".to_vec()), (2, b"orig-b".to_vec())];
+        store
+            .upsert_batch_refs(key, &[(1, b"orig-a"), (2, b"orig-b")], |_, _, _| Ok(()))
+            .expect("seed original rows");
+
+        // Emit 12 rows with chunk_size = 2 (6 batches > STREAM_CHANNEL_CAPACITY = 4)
+        // so the writer task is guaranteed to have acquired LMDB's exclusive write_txn
+        // and applied uncommitted writes before the stream stalls forever.
+        let staged: VecDeque<(u64, Vec<u8>)> = (100_u64..112)
+            .map(|ts| (ts, format!("staged-{ts}").into_bytes()))
+            .collect();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+
+        rt.block_on(async {
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(100),
+                stream_rows_to_restore(
+                    2,
+                    16_384,
+                    YieldThenPendingStream { items: staged },
+                    |e| e,
+                    |r| Ok(r.clone()),
+                    || spawn_restore_writer(&store, key.to_string(), false),
+                ),
+            )
+            .await;
+            assert!(
+                timed_out.is_err(),
+                "stalled stream must be cancelled by tokio::time::timeout"
+            );
+
+            // Subsequent write must succeed promptly without blocking on a leaked writer lock.
+            let store_for_write = store.clone();
+            let write_res = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || {
+                    store_for_write.upsert_sample(key, 999, b"after-cancel", |_| Ok(()))
+                }),
+            )
+            .await
+            .expect("upsert_sample must not block on a leaked writer lock")
+            .expect("join upsert task");
+            write_res.expect("upsert_sample after cancellation succeeds");
+        });
+
+        let mut expected = original;
+        expected.push((999, b"after-cancel".to_vec()));
+        assert_eq!(
+            store.load_from(key, 0).expect("load after cancel"),
+            expected
         );
     }
 

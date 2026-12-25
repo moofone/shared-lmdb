@@ -1164,15 +1164,10 @@ pub(crate) fn ensure_dir_not_open_in_process(dir: &Path, label: &str) -> Result<
         let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
         registry.reap_retired();
         if let Some(ref resolved_path) = resolve_path_for_sibling_meta(dir) {
-            let overlaps = |env_root: &Path| {
-                paths_equal_target(resolved_path, env_root)
-                    || resolved_path.starts_with(env_root)
-                    || env_root.starts_with(resolved_path)
-            };
             if let Some((env_root, _)) = registry
                 .data_inodes
                 .values()
-                .find(|(env_root, _)| overlaps(env_root))
+                .find(|(env_root, _)| paths_overlap_target(resolved_path, env_root))
             {
                 return Err(LmdbError::Validation(format!(
                     "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment open at {}",
@@ -1183,7 +1178,7 @@ pub(crate) fn ensure_dir_not_open_in_process(dir: &Path, label: &str) -> Result<
             if let Some(entry) = registry
                 .retired
                 .iter()
-                .find(|entry| overlaps(&entry.canon_root))
+                .find(|entry| paths_overlap_target(resolved_path, &entry.canon_root))
             {
                 return Err(LmdbError::Validation(format!(
                     "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment (retired handle at {})",
@@ -1215,7 +1210,34 @@ pub(crate) fn ensure_dir_not_open_in_process(dir: &Path, label: &str) -> Result<
         }
     }
     #[cfg(not(unix))]
-    let _ = (dir, label);
+    {
+        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        registry.reap_retired();
+        if let Some(ref resolved_path) = resolve_path_for_sibling_meta(dir) {
+            if let Some((env_root, _)) = registry
+                .active_roots
+                .iter()
+                .find(|(env_root, _)| paths_overlap_target(resolved_path, env_root))
+            {
+                return Err(LmdbError::Validation(format!(
+                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment open at {}",
+                    dir.display(),
+                    env_root.display()
+                )));
+            }
+            if let Some(entry) = registry
+                .retired
+                .iter()
+                .find(|entry| paths_overlap_target(resolved_path, &entry.canon_root))
+            {
+                return Err(LmdbError::Validation(format!(
+                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment (retired handle at {})",
+                    dir.display(),
+                    entry.canon_root.display()
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1484,24 +1506,107 @@ where
     result
 }
 
-fn paths_equal_target(a: &Path, b: &Path) -> bool {
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowsPathRoot {
+    Relative,
+    RootDir,
+    Unc,
+    Device,
+    Disk,
+}
+
+#[cfg(any(windows, test))]
+fn split_windows_path(s: &str) -> (WindowsPathRoot, Vec<&str>) {
+    fn collect_parts(raw: &str) -> Vec<&str> {
+        raw.split(['\\', '/'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect()
+    }
+    let raw_bytes = s.as_bytes();
+    if raw_bytes.len() >= 8 && raw_bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
+        return (WindowsPathRoot::Unc, collect_parts(&s[8..]));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\.\").or_else(|| s.strip_prefix("//./")) {
+        return (WindowsPathRoot::Device, collect_parts(rest));
+    }
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if let Some(rest) = stripped.strip_prefix(r"\\") {
+        return (WindowsPathRoot::Unc, collect_parts(rest));
+    }
+    if !stripped.starts_with("//?/")
+        && let Some(rest) = stripped.strip_prefix("//")
+    {
+        return (WindowsPathRoot::Unc, collect_parts(rest));
+    }
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return (WindowsPathRoot::Disk, collect_parts(stripped));
+    }
+    if stripped.starts_with(['\\', '/']) {
+        return (WindowsPathRoot::RootDir, collect_parts(stripped));
+    }
+    (WindowsPathRoot::Relative, collect_parts(stripped))
+}
+
+#[cfg(any(windows, test))]
+fn windows_paths_equal_str(a: &str, b: &str) -> bool {
+    let (root_a, parts_a) = split_windows_path(a);
+    let (root_b, parts_b) = split_windows_path(b);
+    root_a == root_b
+        && parts_a.len() == parts_b.len()
+        && parts_a
+            .iter()
+            .zip(parts_b.iter())
+            .all(|(pa, pb)| pa.eq_ignore_ascii_case(pb))
+}
+
+#[cfg(any(all(windows, feature = "migrations"), test))]
+fn windows_path_starts_with_str(path: &str, base: &str) -> bool {
+    let (root_p, parts_p) = split_windows_path(path);
+    let (root_b, parts_b) = split_windows_path(base);
+    root_p == root_b
+        && parts_p.len() >= parts_b.len()
+        && parts_b
+            .iter()
+            .zip(parts_p.iter())
+            .all(|(pb, pp)| pp.eq_ignore_ascii_case(pb))
+}
+
+pub(crate) fn paths_equal_target(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        fn strip_verbatim(s: &str) -> &str {
-            if s.starts_with(r"\\?\UNC\") {
-                s
-            } else {
-                s.strip_prefix(r"\\?\").unwrap_or(s)
-            }
-        }
         let a_str = a.to_string_lossy();
         let b_str = b.to_string_lossy();
-        strip_verbatim(&a_str).eq_ignore_ascii_case(strip_verbatim(&b_str))
+        windows_paths_equal_str(&a_str, &b_str)
     }
     #[cfg(not(windows))]
     {
         a == b
     }
+}
+
+#[cfg(any(feature = "migrations", test))]
+pub(crate) fn path_starts_with_target(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let p_str = path.to_string_lossy();
+        let b_str = base.to_string_lossy();
+        windows_path_starts_with_str(&p_str, &b_str)
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+#[cfg(any(feature = "migrations", test))]
+pub(crate) fn paths_overlap_target(a: &Path, b: &Path) -> bool {
+    paths_equal_target(a, b) || path_starts_with_target(a, b) || path_starts_with_target(b, a)
 }
 
 fn no_subdir_lock_path(env_path: &Path) -> PathBuf {
@@ -2115,6 +2220,17 @@ impl LmdbMultiDbStore {
     where
         F: FnOnce(&LmdbMultiDbReadTxn<'_>) -> Result<T, LmdbError>,
     {
+        self.read_transaction_with(|_, txn| f(txn))
+    }
+
+    /// Runs `f` inside one read-only transaction, exposing the raw LMDB read
+    /// snapshot alongside [`LmdbMultiDbReadTxn`] so internal wrappers can verify
+    /// metadata and read domain data from a single coherent MVCC snapshot.
+    pub(crate) fn read_transaction_with<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<LmdbError>,
+        F: FnOnce(&heed::RoTxn<'_, heed::WithoutTls>, &LmdbMultiDbReadTxn<'_>) -> Result<T, E>,
+    {
         let rtxn = self.env.read_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} read txn", self.label),
             source,
@@ -2124,7 +2240,7 @@ impl LmdbMultiDbStore {
             dbs: &self.dbs,
             rtxn,
         };
-        f(&txn)
+        f(&txn.rtxn, &txn)
     }
 
     /// Runs `f` inside one atomic write transaction across all configured named
@@ -2590,7 +2706,7 @@ impl SeriesCache {
 }
 
 struct ReplaceBatchState {
-    resolved_series: Option<(u64, bool)>,
+    resolved_series: Option<(u64, Option<u64>)>,
     distinct_inserted: u64,
     total_input_rows: usize,
     last_ts: Option<u64>,
@@ -2806,11 +2922,13 @@ impl LmdbTimeseriesStore {
     /// Returns the newest timestamp stored for `series_key` in `O(log N)` time.
     pub fn max_timestamp(&self, series_key: &str) -> Result<Option<u64>, LmdbError> {
         validate_series_key(series_key)?;
+        let gen_before = self.series_cache_generation();
         let rtxn = self.env.read_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} max-ts read txn", self.label),
             source,
         })?;
-        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key)? else {
+        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key, gen_before)?
+        else {
             return Ok(None);
         };
         latest_series_timestamp(&self.db, &rtxn, series_id, &self.label)
@@ -2829,11 +2947,13 @@ impl LmdbTimeseriesStore {
         F: FnMut(u64, &[u8]) -> Result<std::ops::ControlFlow<()>, LmdbError>,
     {
         validate_series_key(series_key)?;
+        let gen_before = self.series_cache_generation();
         let rtxn = self.env.read_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} walk read txn", self.label),
             source,
         })?;
-        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key)? else {
+        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key, gen_before)?
+        else {
             return Ok(());
         };
         self.walk_from_in_txn(&rtxn, series_id, series_key, start_ms, &mut visit)
@@ -2853,11 +2973,13 @@ impl LmdbTimeseriesStore {
         F: FnMut(u64, &[u8]) -> Result<std::ops::ControlFlow<()>, LmdbError>,
     {
         validate_series_key(series_key)?;
+        let gen_before = self.series_cache_generation();
         let rtxn = self.env.read_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} walk read txn", self.label),
             source,
         })?;
-        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key)? else {
+        let Some(series_id) = self.resolve_existing_series_id(&rtxn, series_key, gen_before)?
+        else {
             on_max_ts(None)?;
             return Ok(());
         };
@@ -3064,9 +3186,14 @@ impl LmdbTimeseriesStore {
             )));
         }
 
-        let (series_id, should_cache) = match state.resolved_series {
+        let (series_id, cache_gen) = match state.resolved_series {
             None => {
-                let Some(existing_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
+                let Some(existing_id) = self.resolve_existing_series_id(
+                    &wtxn,
+                    series_key,
+                    self.series_cache_generation(),
+                )?
+                else {
                     // Empty stream for a non-existent local series: do not allocate a series_id.
                     return Ok(0);
                 };
@@ -3095,7 +3222,7 @@ impl LmdbTimeseriesStore {
                     &self.label,
                     "delete",
                 )?;
-                (existing_id, false)
+                (existing_id, None)
             }
             Some(pair) => pair,
         };
@@ -3124,8 +3251,8 @@ impl LmdbTimeseriesStore {
             ),
             source,
         })?;
-        if should_cache {
-            self.cache_series_id(series_key, series_id);
+        if let Some(expected_gen) = cache_gen {
+            self.cache_series_id(series_key, series_id, expected_gen);
         }
         if sync_after_commit && self.durability != DurabilityMode::Sync {
             self.force_sync()?;
@@ -3167,7 +3294,7 @@ impl LmdbTimeseriesStore {
             source,
         })?;
 
-        let (series_id, should_cache) =
+        let (series_id, cache_gen) =
             self.resolve_series_id_for_write(&mut wtxn, series_key, |this, txn, existing_id| {
                 if let Some(id) = existing_id {
                     this.check_future_skew(txn, id, timestamp_ms)?;
@@ -3243,8 +3370,8 @@ impl LmdbTimeseriesStore {
             ),
             source,
         })?;
-        if should_cache {
-            self.cache_series_id(series_key, series_id);
+        if let Some(expected_gen) = cache_gen {
+            self.cache_series_id(series_key, series_id, expected_gen);
         }
         Ok(())
     }
@@ -3302,7 +3429,7 @@ impl LmdbTimeseriesStore {
             source,
         })?;
 
-        let (series_id, should_cache) =
+        let (series_id, cache_gen) =
             self.resolve_series_id_for_write(&mut wtxn, series_key, |this, txn, existing_id| {
                 this.check_batch_future_skew(txn, existing_id, samples.clone())
             })?;
@@ -3381,8 +3508,8 @@ impl LmdbTimeseriesStore {
             ),
             source,
         })?;
-        if should_cache {
-            self.cache_series_id(series_key, series_id);
+        if let Some(expected_gen) = cache_gen {
+            self.cache_series_id(series_key, series_id, expected_gen);
         }
         Ok(())
     }
@@ -3401,7 +3528,9 @@ impl LmdbTimeseriesStore {
             context: format!("failed to open {} write txn", self.label),
             source,
         })?;
-        let Some(series_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
+        let Some(series_id) =
+            self.resolve_existing_series_id(&wtxn, series_key, self.series_cache_generation())?
+        else {
             return Ok(());
         };
         self.sync_rotation_policy_marker_in_wtxn(&mut wtxn)?;
@@ -3495,7 +3624,9 @@ impl LmdbTimeseriesStore {
             context: format!("failed to open {} write txn", self.label),
             source,
         })?;
-        let Some(series_id) = self.resolve_existing_series_id(&wtxn, series_key)? else {
+        let Some(series_id) =
+            self.resolve_existing_series_id(&wtxn, series_key, self.series_cache_generation())?
+        else {
             return Ok(0);
         };
         self.sync_rotation_policy_marker_in_wtxn(&mut wtxn)?;
@@ -3609,30 +3740,40 @@ impl LmdbTimeseriesStore {
         }
     }
 
-    fn cache_series_id(&self, series_key: &str, series_id: u64) {
+    fn series_cache_generation(&self) -> Option<u64> {
+        if self.series_cache_capacity == 0 {
+            return None;
+        }
+        Some(
+            self.series_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation,
+        )
+    }
+
+    fn cache_series_id(&self, series_key: &str, series_id: u64, expected_gen: u64) {
         if self.series_cache_capacity == 0 {
             return;
         }
-        self.series_cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(series_key, series_id, self.series_cache_capacity);
+        let mut cache = self.series_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.generation == expected_gen {
+            cache.insert(series_key, series_id, self.series_cache_capacity);
+        }
     }
 
     fn resolve_existing_series_id(
         &self,
         txn: &heed::RoTxn<'_>,
         series_key: &str,
+        gen_before: Option<u64>,
     ) -> Result<Option<u64>, LmdbError> {
-        let gen_before = if self.series_cache_capacity > 0 {
+        if self.series_cache_capacity > 0 {
             let cache = self.series_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(id) = cache.get(series_key) {
                 return Ok(Some(id));
             }
-            Some(cache.generation)
-        } else {
-            None
-        };
+        }
         let found = read_s2i(&self.meta_db, txn, self.db_id, series_key, &self.label)?;
         if let (Some(gen_before), Some(id)) = (gen_before, found)
             && let Ok(mut cache) = self.series_cache.try_write()
@@ -3649,33 +3790,31 @@ impl LmdbTimeseriesStore {
     /// Runs `skew_check` with `existing_id` *before* allocating a new ID so a
     /// rejected write never leaves an empty dictionary entry.
     ///
-    /// Returns `(series_id, should_cache)`. Callers MUST insert into
-    /// `self.series_cache` strictly after `wtxn.commit()` succeeds so an
-    /// aborted transaction can never poison the in-memory cache.
+    /// Returns `(series_id, cache_gen)`. Callers MUST insert into
+    /// `self.series_cache` via [`Self::cache_series_id`] strictly after
+    /// `wtxn.commit()` succeeds and only if `cache_gen` is `Some(expected_gen)`
+    /// so an aborted transaction or concurrent `clear_series_cache()` can never
+    /// poison the in-memory cache.
     fn resolve_series_id_for_write(
         &self,
         wtxn: &mut heed::RwTxn<'_>,
         series_key: &str,
         skew_check: impl FnOnce(&Self, &heed::RwTxn<'_>, Option<u64>) -> Result<(), LmdbError>,
-    ) -> Result<(u64, bool), LmdbError> {
-        let cached = if self.series_cache_capacity > 0 {
-            self.series_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(series_key)
+    ) -> Result<(u64, Option<u64>), LmdbError> {
+        let (cached, gen_before) = if self.series_cache_capacity > 0 {
+            let cache = self.series_cache.read().unwrap_or_else(|e| e.into_inner());
+            (cache.get(series_key), Some(cache.generation))
         } else {
-            None
+            (None, None)
         };
-        let (existing_id, was_cached) = match cached {
-            Some(id) => (Some(id), true),
-            None => (
-                read_s2i(&self.meta_db, wtxn, self.db_id, series_key, &self.label)?,
-                false,
-            ),
+        let existing_id = match cached {
+            Some(id) => Some(id),
+            None => read_s2i(&self.meta_db, wtxn, self.db_id, series_key, &self.label)?,
         };
         skew_check(self, wtxn, existing_id)?;
+        let expected_gen = if cached.is_some() { None } else { gen_before };
         match existing_id {
-            Some(id) => Ok((id, !was_cached && self.series_cache_capacity > 0)),
+            Some(id) => Ok((id, expected_gen)),
             None => {
                 let id = alloc_series_id_in_wtxn(
                     &self.meta_db,
@@ -3684,7 +3823,7 @@ impl LmdbTimeseriesStore {
                     series_key,
                     &self.label,
                 )?;
-                Ok((id, self.series_cache_capacity > 0))
+                Ok((id, expected_gen))
             }
         }
     }
@@ -5886,6 +6025,144 @@ mod tests {
             txn_before,
             "empty replace on already-empty series should not commit a write txn"
         );
+    }
+
+    #[test]
+    fn series_cache_generation_blocks_write_path_repopulation_after_clear() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LmdbTimeseriesStore::open(
+            dir.path(),
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "write-cache-gen",
+        )
+        .expect("open");
+        store.upsert_sample("S1", 10, b"v1", |_| Ok(())).unwrap();
+        // Force a cache miss so resolve_series_id_for_write captures the pre-clear generation.
+        store.clear_series_cache();
+        // Simulate a concurrent env() mutation + clear_series_cache() occurring after
+        // resolve_series_id_for_write read the dictionary and before cache_series_id runs.
+        store
+            .upsert_sample("S1", 10, b"v2", |_| {
+                store.clear_series_cache();
+                Ok(())
+            })
+            .expect("upsert succeeds");
+
+        let cached = store
+            .series_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("S1");
+        assert_eq!(
+            cached, None,
+            "write path must not repopulate series_cache after clear_series_cache() bumped generation"
+        );
+    }
+
+    #[test]
+    fn resolve_existing_series_id_rejects_pre_clear_snapshot_gen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LmdbTimeseriesStore::open(
+            dir.path(),
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "read-cache-gen",
+        )
+        .expect("open");
+        store.upsert_sample("S1", 10, b"v1", |_| Ok(())).unwrap();
+        store.clear_series_cache();
+
+        // Capture generation BEFORE opening the read txn (matching max_timestamp/walk_from).
+        let gen_before = store.series_cache_generation();
+        let rtxn = store.env().read_txn().expect("read txn");
+        // Simulate a concurrent env() mutation + clear_series_cache() occurring after
+        // read_txn() opened and before resolve_existing_series_id runs.
+        store.clear_series_cache();
+
+        let resolved = store
+            .resolve_existing_series_id(&rtxn, "S1", gen_before)
+            .expect("resolve succeeds");
+        assert!(resolved.is_some());
+        assert_eq!(
+            store
+                .series_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("S1"),
+            None,
+            "pre-clear read snapshot must not poison freshly cleared series_cache"
+        );
+    }
+
+    #[test]
+    fn windows_path_comparison_handles_verbatim_prefix_and_case_folding() {
+        assert!(windows_paths_equal_str(
+            r"\\?\C:\Data\Live",
+            r"c:/data/live/"
+        ));
+        assert!(windows_paths_equal_str(
+            r"\\?\UNC\Server\Share\Db",
+            r"\\server\share\db"
+        ));
+        assert!(windows_paths_equal_str(
+            r"\\?\unc\Server\Share\Db",
+            r"\\?\UNC\server\SHARE\db\"
+        ));
+        assert!(!windows_paths_equal_str(
+            r"\Server\Share",
+            r"\\Server\Share"
+        ));
+        assert!(!windows_paths_equal_str(r"a\b", r"\a\b"));
+
+        assert!(windows_path_starts_with_str(
+            r"\\?\C:\Data\Live\sub",
+            r"c:\data\live"
+        ));
+        assert!(!windows_path_starts_with_str(
+            r"C:\Data\LiveBackup",
+            r"C:\Data\Live"
+        ));
+        assert!(windows_path_starts_with_str(
+            r"\\?\UNC\Srv\Share\Live\nested",
+            r"\\srv\share\live"
+        ));
+        assert!(!windows_path_starts_with_str(r"C:\Data\Live", ""));
+        assert!(windows_path_starts_with_str(r"a\b", ""));
+        assert!(!windows_path_starts_with_str(r"a\b\c", r"\a\b"));
+    }
+
+    #[test]
+    fn windows_path_split_handles_utf8_boundaries_forward_unc_and_device_paths() {
+        // Multi-byte UTF-8 character straddling byte index 8 must not panic.
+        assert!(windows_paths_equal_str(
+            r"C:\dir\日本語",
+            r"\\?\c:/dir/日本語/"
+        ));
+        assert!(windows_paths_equal_str(r"C:\dataé", r"c:\DATAé"));
+        assert!(windows_path_starts_with_str(
+            r"C:\dir\日本語\sub",
+            r"c:\dir\日本語"
+        ));
+
+        // Forward-slash UNC paths must parse as UNC, not RootDir.
+        assert!(windows_paths_equal_str(
+            r"//server/share/db",
+            r"\\SERVER\Share\Db"
+        ));
+        assert!(windows_paths_equal_str(
+            r"//server/share/db",
+            r"\\?\UNC\server\share\db"
+        ));
+        assert!(!windows_paths_equal_str(
+            r"//server/share",
+            r"/server/share"
+        ));
+
+        // Device namespace paths must not collide with UNC or disk paths.
+        assert!(windows_paths_equal_str(r"\\.\C:\foo", r"//./c:/FOO"));
+        assert!(!windows_paths_equal_str(r"\\.\C:\foo", r"C:\foo"));
+        assert!(!windows_paths_equal_str(r"\\.\pipe\foo", r"\\pipe\foo"));
+        assert!(!windows_paths_equal_str(r"\\.\foo", r"//foo"));
+        assert!(!windows_paths_equal_str(r"//?/C:/foo", r"\\?\C:/foo"));
     }
 }
 
