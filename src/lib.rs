@@ -1624,7 +1624,7 @@ pub struct LmdbMultiDbStore {
     dbs: HashMap<String, heed::Database<Bytes, Bytes>>,
     label: String,
     durability: DurabilityMode,
-    _open_guard: Option<Arc<OpenEnvGuard>>,
+    open_guard: Arc<OpenEnvGuard>,
 }
 
 impl std::fmt::Debug for LmdbMultiDbStore {
@@ -1666,7 +1666,7 @@ impl LmdbMultiDbStore {
     /// and `lock.mdb`). Callers handed an already-open store use it to verify
     /// which on-disk image backs the handle.
     pub fn env_path(&self) -> &Path {
-        self.env.path()
+        &self.open_guard.canon_root
     }
 
     /// Cached open-file identity for this LMDB environment.
@@ -1776,7 +1776,7 @@ impl LmdbMultiDbStore {
     }
 
     fn reject_invalid_snapshot_target(&self, target: &Path) -> Result<(), LmdbError> {
-        reject_invalid_snapshot_target(target, Some((self.env.path(), self.env_id, &self.label)))
+        reject_invalid_snapshot_target(target, Some((self.env_path(), self.env_id, &self.label)))
     }
 
     /// Creates (if needed) and opens a multi-database LMDB environment.
@@ -1881,7 +1881,7 @@ impl LmdbMultiDbStore {
             dbs,
             label,
             durability,
-            _open_guard: Some(open_guard),
+            open_guard,
         })
     }
 
@@ -1977,7 +1977,7 @@ impl LmdbMultiDbStore {
             dbs,
             label,
             durability: config.durability,
-            _open_guard: Some(open_guard),
+            open_guard,
         })
     }
 
@@ -2149,7 +2149,7 @@ impl LmdbMultiDbStore {
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
             env_id: self.env_id,
-            env_path: self.env.path(),
+            env_path: self.env_path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -2234,7 +2234,7 @@ impl LmdbMultiDbStore {
         })?;
         let mut txn = LmdbMultiDbWriteTxn {
             env_id: self.env_id,
-            env_path: self.env.path(),
+            env_path: self.env_path(),
             label: self.label.as_str(),
             dbs: &self.dbs,
             wtxn,
@@ -2624,7 +2624,7 @@ pub struct LmdbTimeseriesStore {
     rotation_policy: RotationPolicy,
     durability: DurabilityMode,
     max_future_skew_ms: Option<u64>,
-    _open_guard: Option<Arc<OpenEnvGuard>>,
+    open_guard: Arc<OpenEnvGuard>,
 }
 
 impl std::fmt::Debug for LmdbTimeseriesStore {
@@ -2666,7 +2666,7 @@ impl LmdbTimeseriesStore {
 
     /// Canonical directory this environment was opened at.
     pub fn env_path(&self) -> &Path {
-        self.env.path()
+        &self.open_guard.canon_root
     }
 
     /// Active commit durability policy for this store.
@@ -2799,7 +2799,7 @@ impl LmdbTimeseriesStore {
             rotation_policy: config.rotation_policy,
             durability: config.durability,
             max_future_skew_ms: config.max_future_skew_ms,
-            _open_guard: Some(open_guard),
+            open_guard,
         })
     }
 
