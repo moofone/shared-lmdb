@@ -35,8 +35,13 @@ pub const MAX_POSTGRES_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
 const PG_MAX_IDENTIFIER_LEN: usize = 63;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
+const STREAM_CHANNEL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const ROW_FRAME_OVERHEAD_BYTES: usize = 16;
 const EMPTY_OVERWRITE_ERR: &str = "refusing to wipe non-empty postgres series from empty local store without allow_empty_overwrite";
+
+fn stream_channel_capacity(max_chunk_bytes: usize) -> usize {
+    (STREAM_CHANNEL_BUDGET_BYTES / max_chunk_bytes.max(1)).clamp(1, STREAM_CHANNEL_CAPACITY)
+}
 
 type SyncChunk = (Vec<i64>, Vec<Vec<u8>>);
 
@@ -111,7 +116,7 @@ fn spawn_sync_producer(
     chunk_size: usize,
     max_chunk_bytes: usize,
 ) -> (BlockingHandle<usize>, mpsc::Receiver<SyncStreamMsg>) {
-    let (tx, rx) = mpsc::channel::<SyncStreamMsg>(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel::<SyncStreamMsg>(stream_channel_capacity(max_chunk_bytes));
     let store = store.clone();
     let handle = BlockingHandle::spawn(
         "spawn_blocking sync producer join failed",
@@ -134,8 +139,9 @@ fn spawn_restore_writer(
     store: &LmdbTimeseriesStore,
     series_key: String,
     allow_empty_overwrite: bool,
+    max_chunk_bytes: usize,
 ) -> (BlockingHandle<usize>, mpsc::Sender<RestoreStreamMsg>) {
-    let (tx, rx) = mpsc::channel::<RestoreStreamMsg>(STREAM_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel::<RestoreStreamMsg>(stream_channel_capacity(max_chunk_bytes));
     let store = store.clone();
     let handle = BlockingHandle::spawn(
         "spawn_blocking streaming restore join failed",
@@ -167,6 +173,12 @@ pub struct PostgresTimeseriesConfig {
     /// addition to payload length. A single row exceeding this limit is still
     /// sent in its own one-row chunk to avoid stalling, up to
     /// [`MAX_POSTGRES_CHUNK_BYTES`].
+    ///
+    /// Bounded stream channels dynamically scale their slot capacity to stay
+    /// within a ~64 MiB queued budget (`4` slots at the default 16 MiB chunk
+    /// size, `2` at 32 MiB, and `1` for `64..=256 MiB`), so peak in-flight
+    /// memory scales as `<= max(64 MiB, max_chunk_bytes) + 2 * max_chunk_bytes`
+    /// across the queued channel plus the active producer and consumer chunks.
     pub max_chunk_bytes: usize,
     /// When `false` (default), protects both directions against accidental
     /// empty overwrites: [`sync_series_to_postgres`] refuses to delete an
@@ -197,6 +209,12 @@ impl PostgresTimeseriesConfig {
     }
 
     /// Sets the maximum cumulative wire-framed bytes per chunk.
+    ///
+    /// Both sync and streaming restore size their internal bounded `mpsc`
+    /// channels dynamically against a 64 MiB queue budget (`16 MiB -> 4`
+    /// queued chunks, `32 MiB -> 2`, `64..=256 MiB -> 1`), so peak in-flight
+    /// memory is bounded by the queued channel budget plus one active chunk on
+    /// the producer and one active chunk on the consumer.
     pub fn with_max_chunk_bytes(mut self, max_chunk_bytes: usize) -> Self {
         self.max_chunk_bytes = max_chunk_bytes;
         self
@@ -306,18 +324,9 @@ pub async fn sync_series_to_postgres(
         drop(producer_rx);
         let producer_total = producer_handle.finish().await;
         match stream_res {
-            Ok(Some(inserted_rows)) => {
-                let producer_total = producer_total?;
-                if inserted_rows != producer_total {
-                    return Err(LmdbError::Validation(format!(
-                        "sync row count mismatch: inserted={inserted_rows}, produced={producer_total}"
-                    )));
-                }
-                Ok(Some(inserted_rows))
-            }
-            Ok(None) => {
+            Ok(outcome) => {
                 producer_total?;
-                Ok(None)
+                Ok(outcome)
             }
             Err((err, prefer_producer_err)) => {
                 if prefer_producer_err
@@ -633,7 +642,7 @@ async fn restore_from_client(
             source,
         },
         decode_postgres_row,
-        || spawn_restore_writer(store, series_key, allow_empty_overwrite),
+        || spawn_restore_writer(store, series_key, allow_empty_overwrite, max_chunk_bytes),
     )
     .await
 }
@@ -935,11 +944,10 @@ fn validate_postgres_timestamp(ts_i64: i64) -> Result<u64, LmdbError> {
 }
 
 fn decode_postgres_row_parts(
-    ts_i64: i64,
+    timestamp_ms: u64,
     payload: &[u8],
     max_payload_bytes: usize,
 ) -> Result<(u64, Vec<u8>), LmdbError> {
-    let timestamp_ms = validate_postgres_timestamp(ts_i64)?;
     if payload.len() > max_payload_bytes {
         return Err(LmdbError::Validation(format!(
             "row payload at timestamp {timestamp_ms} ({} bytes) exceeds maximum allowed chunk byte budget ({max_payload_bytes})",
@@ -957,12 +965,12 @@ fn decode_postgres_row_with_limit(
         context: "postgres row timestamp decode failed".to_string(),
         source,
     })?;
-    let _ = validate_postgres_timestamp(ts_i64)?;
+    let timestamp_ms = validate_postgres_timestamp(ts_i64)?;
     let payload: &[u8] = row.try_get(1).map_err(|source| LmdbError::Postgres {
         context: "postgres row payload decode failed".to_string(),
         source,
     })?;
-    decode_postgres_row_parts(ts_i64, payload, max_payload_bytes)
+    decode_postgres_row_parts(timestamp_ms, payload, max_payload_bytes)
 }
 
 fn decode_postgres_row(row: &tokio_postgres::Row) -> Result<(u64, Vec<u8>), LmdbError> {
@@ -1031,11 +1039,12 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        BlockingHandle, CancelOnDrop, MAX_POSTGRES_CHUNK_BYTES, PostgresTimeseriesConfig,
-        PreflightOutcome, RestoreStreamMsg, SyncStreamMsg, consume_sync_preflight,
-        decode_postgres_row_parts, drive_restore_batches, produce_sync_chunks_with_limit,
-        quote_table_identifier, row_wire_bytes, should_flush_chunk, spawn_restore_writer,
-        stream_rows_to_restore, validate_config,
+        BlockingHandle, CancelOnDrop, DEFAULT_POSTGRES_MAX_CHUNK_BYTES, MAX_POSTGRES_CHUNK_BYTES,
+        PostgresTimeseriesConfig, PreflightOutcome, RestoreStreamMsg, SyncStreamMsg,
+        consume_sync_preflight, decode_postgres_row_parts, drive_restore_batches,
+        produce_sync_chunks_with_limit, quote_table_identifier, row_wire_bytes, should_flush_chunk,
+        spawn_restore_writer, stream_channel_capacity, stream_rows_to_restore, validate_config,
+        validate_postgres_timestamp,
     };
     use crate::{DurabilityMode, LmdbError, LmdbTimeseriesStore, RotationPolicy, StoreConfig};
 
@@ -1295,6 +1304,18 @@ mod tests {
     }
 
     #[test]
+    fn stream_channel_capacity_scales_with_chunk_bytes() {
+        assert_eq!(stream_channel_capacity(0), 4);
+        assert_eq!(stream_channel_capacity(1), 4);
+        assert_eq!(stream_channel_capacity(1024), 4);
+        assert_eq!(stream_channel_capacity(DEFAULT_POSTGRES_MAX_CHUNK_BYTES), 4);
+        assert_eq!(stream_channel_capacity(32 * 1024 * 1024), 2);
+        assert_eq!(stream_channel_capacity(64 * 1024 * 1024), 1);
+        assert_eq!(stream_channel_capacity(128 * 1024 * 1024), 1);
+        assert_eq!(stream_channel_capacity(MAX_POSTGRES_CHUNK_BYTES), 1);
+    }
+
+    #[test]
     fn validate_config_rejects_invalid_limits_and_tables() {
         let base = PostgresTimeseriesConfig::new("public.ts_data");
         assert_eq!(
@@ -1433,7 +1454,7 @@ mod tests {
                     |r| Ok(r.clone()),
                     || {
                         spawned_flag.store(true, Ordering::Release);
-                        spawn_restore_writer(&store, key.to_string(), false)
+                        spawn_restore_writer(&store, key.to_string(), false, 16_384)
                     },
                 ))
                 .expect_err("failing stream must return error");
@@ -1557,7 +1578,7 @@ mod tests {
                 VecStream(Vec::<Result<(u64, Vec<u8>), LmdbError>>::new().into()),
                 |e| e,
                 |r| Ok(r.clone()),
-                || spawn_restore_writer(&store, key.to_string(), false),
+                || spawn_restore_writer(&store, key.to_string(), false, 1024),
             ))
             .expect_err("must refuse empty overwrite via stream_rows_to_restore");
         assert!(matches!(err, LmdbError::Validation(_)));
@@ -1580,7 +1601,7 @@ mod tests {
                 VecStream(Vec::<Result<(u64, Vec<u8>), LmdbError>>::new().into()),
                 |e| e,
                 |r| Ok(r.clone()),
-                || spawn_restore_writer(&store, key.to_string(), true),
+                || spawn_restore_writer(&store, key.to_string(), true, 1024),
             ))
             .expect("allowed empty overwrite via stream_rows_to_restore"),
             0
@@ -1962,8 +1983,7 @@ mod tests {
             other => panic!("expected Validation error, got {other:?}"),
         }
 
-        let neg_err =
-            decode_postgres_row_parts(-1, b"ok", 64).expect_err("negative timestamp rejected");
+        let neg_err = validate_postgres_timestamp(-1).expect_err("negative timestamp rejected");
         assert!(matches!(neg_err, LmdbError::Validation(msg) if msg.contains("negative")));
     }
 
@@ -2232,7 +2252,7 @@ mod tests {
                     YieldThenPendingStream { items: staged },
                     |e| e,
                     |r| Ok(r.clone()),
-                    || spawn_restore_writer(&store, key.to_string(), false),
+                    || spawn_restore_writer(&store, key.to_string(), false, 16_384),
                 ),
             )
             .await;

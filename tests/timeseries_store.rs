@@ -1,3 +1,10 @@
+mod common;
+
+use common::{
+    I2S_PREFIX, NI2_PREFIX, S2I_PREFIX, SC3_PREFIX, encode_ni2_key, encode_s2i_key, encode_sc3_key,
+    encode_sm2_v2, read_db_id,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::ops::{Bound, ControlFlow};
@@ -69,40 +76,6 @@ fn host_page_size() -> usize {
     4096
 }
 
-fn encode_sm2_v2(db_id: u32, schema_epoch: u32, min_reader_epoch: u32) -> [u8; 20] {
-    let mut raw = [0_u8; 20];
-    raw[0..4].copy_from_slice(b"SLMD");
-    raw[4..6].copy_from_slice(&2_u16.to_le_bytes());
-    raw[6..8].copy_from_slice(&[0, 0]);
-    raw[8..12].copy_from_slice(&db_id.to_le_bytes());
-    raw[12..16].copy_from_slice(&schema_epoch.to_le_bytes());
-    raw[16..20].copy_from_slice(&min_reader_epoch.to_le_bytes());
-    raw
-}
-
-fn encode_s2i_key(db_id: u32, series_key: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(8 + series_key.len());
-    key.extend_from_slice(b"s2i:");
-    key.extend_from_slice(&db_id.to_be_bytes());
-    key.extend_from_slice(series_key.as_bytes());
-    key
-}
-
-fn encode_ni2_key(db_id: u32) -> [u8; 8] {
-    let mut key = [0_u8; 8];
-    key[0..4].copy_from_slice(b"ni2:");
-    key[4..8].copy_from_slice(&db_id.to_be_bytes());
-    key
-}
-
-fn encode_sc3_key(db_id: u32, series_id: u64) -> [u8; 16] {
-    let mut key = [0_u8; 16];
-    key[0..4].copy_from_slice(b"sc3:");
-    key[4..8].copy_from_slice(&db_id.to_be_bytes());
-    key[8..16].copy_from_slice(&series_id.to_be_bytes());
-    key
-}
-
 fn open_raw_ro(root: &Path) -> heed::Env {
     // SAFETY: callers drop any existing store handle for `root` first.
     unsafe {
@@ -135,7 +108,7 @@ fn count_sc3_on_disk(root: &Path) -> usize {
     meta_db
         .iter(&rtxn)
         .expect("iter meta")
-        .filter(|r| r.as_ref().unwrap().0.starts_with(b"sc3:"))
+        .filter(|r| r.as_ref().unwrap().0.starts_with(SC3_PREFIX))
         .count()
 }
 
@@ -148,31 +121,13 @@ fn count_sc3_in_env(env: &heed::Env<heed::WithoutTls>, db_id: u32) -> usize {
         return 0;
     };
     let mut prefix = [0_u8; 8];
-    prefix[0..4].copy_from_slice(b"sc3:");
+    prefix[0..4].copy_from_slice(SC3_PREFIX);
     prefix[4..8].copy_from_slice(&db_id.to_be_bytes());
     meta_db
         .range(&rtxn, &(Bound::Included(&prefix[..]), Bound::Unbounded))
         .expect("range sc3")
         .take_while(|r| r.as_ref().unwrap().0.starts_with(&prefix))
         .count()
-}
-
-fn read_db_id(env: &heed::Env<heed::WithoutTls>, db_name: &str) -> u32 {
-    let rtxn = env.read_txn().expect("rtxn");
-    let meta_db = env
-        .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
-        .expect("open meta")
-        .expect("meta exists");
-    let key = format!("sm2:{db_name}");
-    let raw = meta_db
-        .get(&rtxn, key.as_bytes())
-        .expect("get sm2")
-        .expect("sm2 exists");
-    assert_eq!(raw.len(), 20);
-    assert_eq!(&raw[0..4], b"SLMD");
-    assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), 2);
-    assert_eq!(&raw[6..8], &[0, 0]);
-    u32::from_le_bytes(raw[8..12].try_into().unwrap())
 }
 
 fn assert_meta_dictionary_bijective(
@@ -186,7 +141,7 @@ fn assert_meta_dictionary_bijective(
         .expect("meta exists");
 
     let mut s2i_prefix = [0_u8; 8];
-    s2i_prefix[0..4].copy_from_slice(b"s2i:");
+    s2i_prefix[0..4].copy_from_slice(S2I_PREFIX);
     s2i_prefix[4..8].copy_from_slice(&db_id.to_be_bytes());
     let mut s2i = BTreeMap::new();
     for row in meta_db
@@ -205,7 +160,7 @@ fn assert_meta_dictionary_bijective(
     }
 
     let mut i2s_prefix = [0_u8; 8];
-    i2s_prefix[0..4].copy_from_slice(b"i2s:");
+    i2s_prefix[0..4].copy_from_slice(I2S_PREFIX);
     i2s_prefix[4..8].copy_from_slice(&db_id.to_be_bytes());
     let mut i2s = BTreeMap::new();
     for row in meta_db
@@ -550,7 +505,7 @@ fn multi_db_isolation_assigns_distinct_db_ids_and_independent_dictionaries() {
         for row in meta_db.iter(&rtxn).unwrap() {
             let (k, _) = row.unwrap();
             assert!(!k.starts_with(b"sc1:") && !k.starts_with(b"sc2:"));
-            if k.starts_with(b"sc3:") {
+            if k.starts_with(SC3_PREFIX) {
                 assert_eq!(k.len(), 16);
                 sc3_count += 1;
             }
@@ -775,7 +730,7 @@ fn reads_and_empty_deletes_on_nonexistent_series_allocate_zero_dictionary_entrie
     for row in meta_db.iter(&rtxn).unwrap() {
         let (k, _) = row.unwrap();
         assert!(
-            !k.starts_with(b"s2i:") && !k.starts_with(b"i2s:") && !k.starts_with(b"ni2:"),
+            !k.starts_with(S2I_PREFIX) && !k.starts_with(I2S_PREFIX) && !k.starts_with(NI2_PREFIX),
             "unexpected dictionary key allocated: {k:?}"
         );
     }

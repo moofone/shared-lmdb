@@ -567,7 +567,7 @@ pub(crate) fn open_regular_file_nofollow(
 /// Opens or creates a regular file for read/write access (e.g. a lockfile)
 /// without following symlinks or blocking on FIFOs/special nodes, restricting
 /// newly created files to mode `0o600` on Unix.
-#[allow(dead_code)] // Used by `migrations` lockfile acquisition and unit tests.
+#[cfg_attr(not(feature = "migrations"), allow(dead_code))]
 pub(crate) fn open_regular_file_rw_create_nofollow(
     path: &Path,
     label: &str,
@@ -1776,7 +1776,7 @@ impl<'a> ByteCursor<'a> {
         }
     }
 
-    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
     pub(crate) fn is_eof(&self) -> bool {
         self.pos == self.data.len()
     }
@@ -1792,12 +1792,12 @@ impl<'a> ByteCursor<'a> {
         Ok(slice)
     }
 
-    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
     pub(crate) fn read_u8(&mut self) -> Result<u8, LmdbError> {
         Ok(self.read_bytes(1)?[0])
     }
 
-    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    #[cfg_attr(not(feature = "migrations"), allow(dead_code))]
     pub(crate) fn read_bool(&mut self) -> Result<bool, LmdbError> {
         match self.read_u8()? {
             0 => Ok(false),

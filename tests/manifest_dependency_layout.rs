@@ -186,7 +186,7 @@ fn removed_binary_keys_feature_stays_absent() {
         .expect("[features] table must exist");
     assert!(
         !has_dep_key(features, "binary-keys"),
-        "`binary-keys` feature must stay removed; KeyEncoding is runtime-only"
+        "`binary-keys` feature must stay removed; v0.2.0 unconditionally uses 16-byte dictionary-interned keys"
     );
 }
 
