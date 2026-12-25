@@ -739,6 +739,10 @@ impl ReplicatedLmdbStore {
                     }
                     .into());
                 }
+                self.check_record_against_staged_and_discarded_rw(
+                    wtxn,
+                    &RecordFields::from_prepared(&prepared),
+                )?;
                 Ok(())
             },
             |txn| apply_domain(txn, &prepared),
@@ -1665,54 +1669,72 @@ impl ReplicatedLmdbStore {
         Ok(())
     }
 
+    fn check_record_against_staged_and_discarded_rw(
+        &self,
+        txn: &heed::RoTxn<'_, heed::WithoutTls>,
+        record: &RecordFields<'_>,
+    ) -> Result<(), ReplicationStoreError> {
+        let staged_key = staged_meta_key(record.index);
+        if let Some(raw) = self
+            .meta_db
+            .get(txn, &staged_key)
+            .map_err(|source| LmdbError::Heed {
+                context: format!("failed reading staged proposal {}", record.index),
+                source,
+            })?
+        {
+            let staged = decode_prepared_record(raw, Some(record.index))?;
+            if record.leader_epoch < staged.leader_epoch {
+                return Err(ReplicationError::LeaderEpochRegression {
+                    previous: staged.leader_epoch,
+                    actual: record.leader_epoch,
+                }
+                .into());
+            }
+            if record.leader_epoch == staged.leader_epoch && !record.matches_prepared(&staged) {
+                return Err(ReplicationError::ConflictingRecord {
+                    index: record.index,
+                }
+                .into());
+            }
+        }
+        let discarded_key = discarded_meta_key(record.index);
+        if let Some(raw_disc) =
+            self.meta_db
+                .get(txn, &discarded_key)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!("failed reading discarded stage tombstone {}", record.index),
+                    source,
+                })?
+        {
+            let (disc_epoch, disc_hash) = decode_discarded_entry(raw_disc)?;
+            if record.leader_epoch < disc_epoch {
+                return Err(ReplicationError::LeaderEpochRegression {
+                    previous: disc_epoch,
+                    actual: record.leader_epoch,
+                }
+                .into());
+            }
+            if record.leader_epoch == disc_epoch && record.record_hash != disc_hash {
+                return Err(ReplicationError::ConflictingRecord {
+                    index: record.index,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn check_batch_against_staged_and_discarded(
         &self,
         wtxn: &heed::RwTxn<'_>,
         records: &[CommittedRecord],
     ) -> Result<(), ReplicationStoreError> {
         for r in records {
-            let staged_key = staged_meta_key(r.index);
-            if let Some(raw) =
-                self.meta_db
-                    .get(wtxn, &staged_key)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed reading staged proposal {}", r.index),
-                        source,
-                    })?
-            {
-                let staged = decode_prepared_record(raw, Some(r.index))?;
-                if r.leader_epoch < staged.leader_epoch {
-                    return Err(ReplicationError::LeaderEpochRegression {
-                        previous: staged.leader_epoch,
-                        actual: r.leader_epoch,
-                    }
-                    .into());
-                }
-                if r.leader_epoch == staged.leader_epoch && !staged.matches_committed(r) {
-                    return Err(ReplicationError::ConflictingRecord { index: r.index }.into());
-                }
-            }
-            let discarded_key = discarded_meta_key(r.index);
-            if let Some(raw_disc) =
-                self.meta_db
-                    .get(wtxn, &discarded_key)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed reading discarded stage tombstone {}", r.index),
-                        source,
-                    })?
-            {
-                let (disc_epoch, disc_hash) = decode_discarded_entry(raw_disc)?;
-                if r.leader_epoch < disc_epoch {
-                    return Err(ReplicationError::LeaderEpochRegression {
-                        previous: disc_epoch,
-                        actual: r.leader_epoch,
-                    }
-                    .into());
-                }
-                if r.leader_epoch == disc_epoch && r.record_hash != disc_hash {
-                    return Err(ReplicationError::ConflictingRecord { index: r.index }.into());
-                }
-            }
+            self.check_record_against_staged_and_discarded_rw(
+                wtxn,
+                &RecordFields::from_committed(r),
+            )?;
         }
         Ok(())
     }
@@ -1747,10 +1769,38 @@ impl ReplicatedLmdbStore {
                 }
                 let index = decode_staged_meta_key(key)?;
                 let prepared = decode_prepared_record(val, Some(index))?;
-                to_discard.push((index, prepared.leader_epoch, prepared.record_hash));
+                let mut write_tombstone = prepared.leader_epoch >= min_tombstone_epoch;
+                if write_tombstone
+                    && let Some(raw_disc) = self
+                        .meta_db
+                        .get(wtxn, &discarded_meta_key(index))
+                        .map_err(|source| LmdbError::Heed {
+                            context: format!("failed reading discarded stage tombstone {index}"),
+                            source,
+                        })?
+                {
+                    let (existing_epoch, existing_hash) = decode_discarded_entry(raw_disc)?;
+                    if existing_epoch > prepared.leader_epoch {
+                        write_tombstone = false;
+                    } else if existing_epoch == prepared.leader_epoch {
+                        if existing_hash != prepared.record_hash {
+                            return Err(LmdbError::Validation(format!(
+                                "corrupt replication metadata: staged proposal {index} conflicts with existing discarded tombstone at epoch {}",
+                                prepared.leader_epoch
+                            )));
+                        }
+                        write_tombstone = false;
+                    }
+                }
+                to_discard.push((
+                    index,
+                    prepared.leader_epoch,
+                    prepared.record_hash,
+                    write_tombstone,
+                ));
             }
         }
-        for &(index, epoch, record_hash) in &to_discard {
+        for &(index, epoch, record_hash, write_tombstone) in &to_discard {
             let staged_key = staged_meta_key(index);
             let _ = self
                 .meta_db
@@ -1759,7 +1809,7 @@ impl ReplicatedLmdbStore {
                     context: format!("failed deleting staged proposal {index}"),
                     source,
                 })?;
-            if epoch >= min_tombstone_epoch {
+            if write_tombstone {
                 let discarded_key = discarded_meta_key(index);
                 let encoded_tombstone = encode_discarded_entry(epoch, record_hash);
                 self.meta_db
@@ -2172,6 +2222,11 @@ impl ReplicatedLmdbStore {
                     source,
                 })?;
                 let first_index = decode_log_key(key)?;
+                if first_index == 0 {
+                    return Err(LmdbError::Validation(
+                        "corrupt replication log: invalid record index 0".to_string(),
+                    ));
+                }
                 if meta.min_retained_index > 0 && first_index < meta.min_retained_index {
                     return Err(LmdbError::Validation(format!(
                         "corrupt replication log: uncompacted record at index {first_index} is below min_retained_index {}",
@@ -2500,6 +2555,15 @@ impl<'a> RecordFields<'a> {
             writer_replica_id: record.writer_replica_id,
             payload: &record.payload,
         }
+    }
+
+    fn matches_prepared(&self, prepared: &PreparedRecord) -> bool {
+        self.leader_epoch == prepared.leader_epoch
+            && self.index == prepared.index
+            && self.previous_hash == prepared.previous_hash
+            && self.record_hash == prepared.record_hash
+            && self.writer_replica_id == prepared.writer_replica_id
+            && self.payload == prepared.payload.as_slice()
     }
 }
 
@@ -3466,5 +3530,227 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn tombstone_and_delete_staged_preserves_higher_epoch_discarded_and_rejects_same_epoch_mismatch()
+     {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "tombstone-epoch-guard").unwrap();
+
+        let h_e2 = compute_record_hash(2, 1, [0; 32], 1, b"e2");
+        let h_e3 = compute_record_hash(3, 1, [0; 32], 1, b"e3");
+        let staged_e2 = encode_prepared_record(&PreparedRecord {
+            leader_epoch: 2,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: h_e2,
+            writer_replica_id: 1,
+            payload: b"e2".to_vec(),
+        })
+        .unwrap();
+
+        // Case 1: existing discarded:1 at epoch=3 must NOT be downgraded by staged:1 at epoch=2.
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(1), &staged_e2)
+                .unwrap();
+            store
+                .meta_db
+                .put(
+                    &mut wtxn,
+                    &discarded_meta_key(1),
+                    &encode_discarded_entry(3, h_e3),
+                )
+                .unwrap();
+            let count = store
+                .tombstone_and_delete_staged_rw(&mut wtxn, 1, 0)
+                .expect("lower-epoch staged entry must keep higher-epoch discarded tombstone");
+            assert_eq!(count, 1);
+            wtxn.commit().unwrap();
+        }
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &staged_meta_key(1))
+                    .unwrap()
+                    .is_none()
+            );
+            let raw_disc = store
+                .meta_db
+                .get(&rtxn, &discarded_meta_key(1))
+                .unwrap()
+                .expect("higher-epoch discarded tombstone must remain");
+            assert_eq!(decode_discarded_entry(raw_disc).unwrap(), (3, h_e3));
+        }
+
+        // Case 2: same-epoch hash mismatch between staged:1 and discarded:1 must fail closed.
+        let h_e2_other = compute_record_hash(2, 1, [0; 32], 2, b"e2-other");
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(1), &staged_e2)
+                .unwrap();
+            store
+                .meta_db
+                .put(
+                    &mut wtxn,
+                    &discarded_meta_key(1),
+                    &encode_discarded_entry(2, h_e2_other),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let err = {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .tombstone_and_delete_staged_rw(&mut wtxn, 1, 0)
+                .expect_err("same-epoch hash mismatch in discarded:1 must fail closed")
+        };
+        assert!(
+            matches!(err, LmdbError::Validation(_)),
+            "expected LmdbError::Validation, got {err:?}"
+        );
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &staged_meta_key(1))
+                    .unwrap()
+                    .is_some()
+            );
+            let raw_disc = store
+                .meta_db
+                .get(&rtxn, &discarded_meta_key(1))
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode_discarded_entry(raw_disc).unwrap(), (2, h_e2_other));
+        }
+    }
+
+    #[test]
+    fn earliest_available_index_and_fetch_after_fail_closed_on_corrupt_log_key_zero_at_genesis() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "corrupt-key-zero").unwrap();
+
+        // Inject invalid key 0 into log_db while meta is still at genesis (0, 0).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .log_db
+                .put(&mut wtxn, &0_u64.to_be_bytes(), b"corrupt")
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let err = {
+            let rtxn = store.env().read_txn().unwrap();
+            let meta = store.read_meta(&rtxn).unwrap();
+            assert_eq!(meta.watermark.committed_index, 0);
+            assert_eq!(meta.min_retained_index, 0);
+            store
+                .earliest_available_index(&rtxn, meta)
+                .expect_err("log key 0 at genesis must fail closed")
+        };
+        assert!(
+            matches!(err, LmdbError::Validation(ref msg) if msg == "corrupt replication log: invalid record index 0"),
+            "unexpected error: {err:?}"
+        );
+
+        let fetch_err = store
+            .fetch_after(SyncWatermark::default(), 10)
+            .expect_err("fetch_after must fail closed on corrupt log key 0 at genesis");
+        assert!(
+            fetch_err
+                .to_string()
+                .contains("corrupt replication log: invalid record index 0"),
+            "unexpected fetch_after error: {fetch_err}"
+        );
+    }
+
+    #[test]
+    fn commit_prepared_rejects_epoch_regression_against_staged_and_discarded() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "active-epoch-reg").unwrap();
+        let mut active = store
+            .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+
+        let h_e3 = compute_record_hash(3, 1, [0; 32], 1, b"e3");
+        let staged_e3 = encode_prepared_record(&PreparedRecord {
+            leader_epoch: 3,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: h_e3,
+            writer_replica_id: 1,
+            payload: b"e3".to_vec(),
+        })
+        .unwrap();
+        // Inject staged:1 at epoch 3 while highest_fenced_epoch stays 2.
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(1), &staged_e3)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let err_s = store
+            .execute_active_write(&mut active, b"e2".to_vec(), |_, _| Ok(()))
+            .expect_err("active write at epoch 2 must reject staged:1 at epoch 3");
+        assert!(
+            matches!(
+                err_s,
+                ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                    previous: 3,
+                    actual: 2,
+                })
+            ),
+            "expected LeaderEpochRegression(3 -> 2) against staged:1, got {err_s:?}"
+        );
+
+        // Move staged:1 to discarded:1 at epoch 3 (still with highest_fenced_epoch == 2).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &staged_meta_key(1))
+                .unwrap();
+            store
+                .meta_db
+                .put(
+                    &mut wtxn,
+                    &discarded_meta_key(1),
+                    &encode_discarded_entry(3, h_e3),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let err_d = store
+            .execute_active_write(&mut active, b"e2".to_vec(), |_, _| Ok(()))
+            .expect_err("active write at epoch 2 must reject discarded:1 at epoch 3");
+        assert!(
+            matches!(
+                err_d,
+                ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                    previous: 3,
+                    actual: 2,
+                })
+            ),
+            "expected LeaderEpochRegression(3 -> 2) against discarded:1, got {err_d:?}"
+        );
     }
 }
