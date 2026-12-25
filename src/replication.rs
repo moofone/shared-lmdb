@@ -540,6 +540,41 @@ pub(crate) fn validate_watermark_invariants(wm: SyncWatermark) -> Result<(), Rep
     Ok(())
 }
 
+pub(crate) fn next_fresh_index(wm: SyncWatermark) -> Result<LogIndex, ReplicationError> {
+    if !wm.is_fresh() {
+        return Err(ReplicationError::StaleLocalWatermark {
+            committed_index: wm.committed_index,
+            applied_index: wm.applied_index,
+        });
+    }
+    validate_watermark_invariants(wm)?;
+    wm.committed_index
+        .checked_add(1)
+        .ok_or(ReplicationError::LogIndexOverflow {
+            index: wm.committed_index,
+        })
+}
+
+pub(crate) fn merge_commit_proof_acks(
+    proof: &mut CommitProof,
+    incoming: &BTreeSet<ReplicaId>,
+) -> Result<bool, ReplicationError> {
+    if proof.ack_replicas.is_superset(incoming) {
+        return Ok(false);
+    }
+    let new_count = incoming.difference(&proof.ack_replicas).count();
+    let merged_len = proof.ack_replicas.len() + new_count;
+    let durable_ack_count =
+        u16::try_from(merged_len).map_err(|_| ReplicationError::InvalidCommitProof {
+            index: proof.index,
+            declared_count: u16::MAX,
+            actual_count: merged_len,
+        })?;
+    proof.ack_replicas.extend(incoming.iter().copied());
+    proof.durable_ack_count = durable_ack_count;
+    Ok(true)
+}
+
 /// Validates `durability_policy` and verifies that when `membership` is
 /// supplied, `RequirePassiveAcks` can be satisfied by the non-writer members.
 pub(crate) fn validate_membership_durability(
@@ -711,8 +746,7 @@ pub(crate) fn validate_fetch_watermark(
             applied_index: watermark.applied_index,
         });
     }
-    if (watermark.committed_index == 0
-        && (watermark.last_applied_hash != [0; 32] || watermark.leader_epoch != 0))
+    if validate_watermark_invariants(watermark).is_err()
         || watermark.committed_index > latest_watermark.committed_index
         || watermark.leader_epoch > latest_watermark.leader_epoch
         || (watermark.committed_index == latest_watermark.committed_index
@@ -941,19 +975,7 @@ fn validate_committed_batch_inner(
     let Some(first) = batch.records.first() else {
         return Err(ReplicationError::EmptyBatch);
     };
-    if !current.is_fresh() {
-        return Err(ReplicationError::StaleLocalWatermark {
-            committed_index: current.committed_index,
-            applied_index: current.applied_index,
-        });
-    }
-    let first_expected_index =
-        current
-            .committed_index
-            .checked_add(1)
-            .ok_or(ReplicationError::LogIndexOverflow {
-                index: current.committed_index,
-            })?;
+    let first_expected_index = next_fresh_index(current)?;
 
     let mut expected_index = Some(first_expected_index);
     let mut previous_hash = current.last_applied_hash;
@@ -999,6 +1021,33 @@ fn validate_committed_batch_inner(
             last_applied_hash: last.record_hash,
         },
     })
+}
+
+pub(crate) fn validate_snapshot_watermark(
+    current_epoch: LeaderEpoch,
+    current_applied_index: LogIndex,
+    snapshot_watermark: SyncWatermark,
+) -> Result<(), ReplicationError> {
+    if !snapshot_watermark.is_fresh() {
+        return Err(ReplicationError::StaleLocalWatermark {
+            committed_index: snapshot_watermark.committed_index,
+            applied_index: snapshot_watermark.applied_index,
+        });
+    }
+    validate_watermark_invariants(snapshot_watermark)?;
+    if snapshot_watermark.leader_epoch < current_epoch {
+        return Err(ReplicationError::LeaderEpochRegression {
+            previous: current_epoch,
+            actual: snapshot_watermark.leader_epoch,
+        });
+    }
+    if snapshot_watermark.applied_index < current_applied_index {
+        return Err(ReplicationError::SnapshotIndexRegression {
+            current_index: current_applied_index,
+            snapshot_index: snapshot_watermark.applied_index,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn is_passive_apply_eligible(readiness: ReplicaReadiness) -> bool {
@@ -1113,17 +1162,7 @@ impl PassiveReplicaState {
                 readiness: self.readiness,
             });
         }
-        if !self.watermark.is_fresh() {
-            return Err(ReplicationError::StaleLocalWatermark {
-                committed_index: self.watermark.committed_index,
-                applied_index: self.watermark.applied_index,
-            });
-        }
-        let next_index = self.watermark.committed_index.checked_add(1).ok_or(
-            ReplicationError::LogIndexOverflow {
-                index: self.watermark.committed_index,
-            },
-        )?;
+        let next_index = next_fresh_index(self.watermark)?;
         validate_record_link(
             prepared.leader_epoch,
             prepared.index,
@@ -1255,13 +1294,8 @@ impl PassiveReplicaState {
         self.readiness = readiness;
     }
 
-    /// Installs a trusted snapshot watermark after external snapshot restore.
-    ///
-    /// Transitions eligible replicas to [`ReplicaReadiness::Stale`] so callers must
-    /// catch up via [`Self::apply_batch`] (confirming continuity with the committed log)
-    /// before serving reads as [`ReplicaReadiness::FreshReadReplica`].
-    pub fn install_snapshot(
-        &mut self,
+    pub(crate) fn validate_install_snapshot(
+        &self,
         snapshot_watermark: SyncWatermark,
     ) -> Result<(), ReplicationError> {
         if matches!(
@@ -1276,25 +1310,23 @@ impl PassiveReplicaState {
                 readiness: self.readiness,
             });
         }
-        if !snapshot_watermark.is_fresh() {
-            return Err(ReplicationError::StaleLocalWatermark {
-                committed_index: snapshot_watermark.committed_index,
-                applied_index: snapshot_watermark.applied_index,
-            });
-        }
-        validate_watermark_invariants(snapshot_watermark)?;
-        if snapshot_watermark.leader_epoch < self.watermark.leader_epoch {
-            return Err(ReplicationError::LeaderEpochRegression {
-                previous: self.watermark.leader_epoch,
-                actual: snapshot_watermark.leader_epoch,
-            });
-        }
-        if snapshot_watermark.applied_index < self.watermark.applied_index {
-            return Err(ReplicationError::SnapshotIndexRegression {
-                current_index: self.watermark.applied_index,
-                snapshot_index: snapshot_watermark.applied_index,
-            });
-        }
+        validate_snapshot_watermark(
+            self.watermark.leader_epoch,
+            self.watermark.applied_index,
+            snapshot_watermark,
+        )
+    }
+
+    /// Installs a trusted snapshot watermark after external snapshot restore.
+    ///
+    /// Transitions eligible replicas to [`ReplicaReadiness::Stale`] so callers must
+    /// catch up via [`Self::apply_batch`] (confirming continuity with the committed log)
+    /// before serving reads as [`ReplicaReadiness::FreshReadReplica`].
+    pub fn install_snapshot(
+        &mut self,
+        snapshot_watermark: SyncWatermark,
+    ) -> Result<(), ReplicationError> {
+        self.validate_install_snapshot(snapshot_watermark)?;
         self.watermark = snapshot_watermark;
         self.readiness = ReplicaReadiness::Stale;
         Ok(())
@@ -1504,13 +1536,11 @@ impl ActiveReplicatorState {
                 applied_index: watermark.applied_index,
             });
         }
+        validate_watermark_invariants(watermark)?;
         Ok(Self {
             replica_id,
             leader_epoch,
-            watermark: SyncWatermark {
-                leader_epoch,
-                ..watermark
-            },
+            watermark,
             durability_policy,
             readiness: ReplicaReadiness::ActiveWriter,
             membership,
@@ -1591,17 +1621,7 @@ impl ActiveReplicatorState {
         if self.readiness != ReplicaReadiness::ActiveWriter {
             return Err(ReplicationError::NotActiveWriter);
         }
-        if !self.watermark.is_fresh() {
-            return Err(ReplicationError::StaleLocalWatermark {
-                committed_index: self.watermark.committed_index,
-                applied_index: self.watermark.applied_index,
-            });
-        }
-        let next_index = self.watermark.committed_index.checked_add(1).ok_or(
-            ReplicationError::LogIndexOverflow {
-                index: self.watermark.committed_index,
-            },
-        )?;
+        let next_index = next_fresh_index(self.watermark)?;
         let record_hash = compute_record_hash(
             self.leader_epoch,
             next_index,
@@ -1633,17 +1653,7 @@ impl ActiveReplicatorState {
         if self.readiness != ReplicaReadiness::ActiveWriter && !can_finalize_during_drain {
             return Err(ReplicationError::NotActiveWriter);
         }
-        if !self.watermark.is_fresh() {
-            return Err(ReplicationError::StaleLocalWatermark {
-                committed_index: self.watermark.committed_index,
-                applied_index: self.watermark.applied_index,
-            });
-        }
-        let next_index = self.watermark.committed_index.checked_add(1).ok_or(
-            ReplicationError::LogIndexOverflow {
-                index: self.watermark.committed_index,
-            },
-        )?;
+        let next_index = next_fresh_index(self.watermark)?;
         if prepared.leader_epoch != self.leader_epoch {
             return Err(ReplicationError::PreparedRecordMismatch {
                 index: prepared.index,
@@ -1933,30 +1943,7 @@ impl InMemoryCommittedLog {
                     index: record.index,
                 });
             }
-            if existing
-                .proof
-                .ack_replicas
-                .is_superset(&record.proof.ack_replicas)
-            {
-                return Ok(());
-            }
-            let new_count = record
-                .proof
-                .ack_replicas
-                .difference(&existing.proof.ack_replicas)
-                .count();
-            let merged_len = existing.proof.ack_replicas.len() + new_count;
-            let durable_ack_count =
-                u16::try_from(merged_len).map_err(|_| ReplicationError::InvalidCommitProof {
-                    index: existing.index,
-                    declared_count: u16::MAX,
-                    actual_count: merged_len,
-                })?;
-            existing
-                .proof
-                .ack_replicas
-                .extend(record.proof.ack_replicas);
-            existing.proof.durable_ack_count = durable_ack_count;
+            merge_commit_proof_acks(&mut existing.proof, &record.proof.ack_replicas)?;
             return Ok(());
         }
         let tip = self
@@ -2125,7 +2112,17 @@ impl InMemoryCommittedLog {
                 latest_watermark: self.latest_watermark,
             });
         }
-        if let Some(next_record) = self.records.get(&start) {
+        let next_record = self.records.get(&start);
+        if watermark.committed_index < self.latest_watermark.committed_index
+            && start == LogIndex::MAX
+            && next_record.is_none()
+        {
+            return Ok(FetchOutcome::SnapshotRequired {
+                earliest_available_index,
+                latest_watermark: self.latest_watermark,
+            });
+        }
+        if let Some(next_record) = next_record {
             validate_fetch_next_link(watermark, self.latest_watermark, next_record)?;
         }
         self.collect_range(start, max_records, max_bytes, Some(watermark.leader_epoch))
@@ -2514,5 +2511,33 @@ mod internal_tests {
                 Err(ReplicationError::ReplicaNotEligible { readiness })
             );
         }
+    }
+
+    #[test]
+    fn in_memory_log_max_index_without_max_record_requires_snapshot() {
+        let wm_max = SyncWatermark {
+            leader_epoch: 3,
+            committed_index: LogIndex::MAX,
+            applied_index: LogIndex::MAX,
+            last_applied_hash: [0x77; 32],
+        };
+        let log = InMemoryCommittedLog {
+            records: BTreeMap::new(),
+            min_retained_index: LogIndex::MAX,
+            latest_watermark: wm_max,
+        };
+        let before_max = SyncWatermark {
+            leader_epoch: 3,
+            committed_index: LogIndex::MAX - 1,
+            applied_index: LogIndex::MAX - 1,
+            last_applied_hash: [0x66; 32],
+        };
+        assert_eq!(
+            log.try_fetch_outcome_after(before_max, 16),
+            Ok(FetchOutcome::SnapshotRequired {
+                earliest_available_index: LogIndex::MAX,
+                latest_watermark: wm_max,
+            })
+        );
     }
 }

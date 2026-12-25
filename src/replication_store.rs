@@ -32,11 +32,11 @@ use crate::replication::{
     DEFAULT_MAX_FETCH_BATCH_BYTES, DurabilityPolicy, FetchOutcome, InFlightCommitGuard,
     LeaderEpoch, LogHash, LogIndex, PassiveReplicaState, PreparedRecord, ReplicaAck, ReplicaId,
     ReplicaReadiness, ReplicationError, ReplicationTransport, SyncWatermark, ValidatedBatch,
-    compute_record_hash, is_passive_apply_eligible, same_record_identity,
-    validate_commit_proof_with_policy, validate_committed_batch,
+    is_passive_apply_eligible, merge_commit_proof_acks, next_fresh_index, same_record_identity,
+    validate_commit_proof, validate_commit_proof_with_policy, validate_committed_batch,
     validate_committed_batch_with_membership, validate_fetch_next_link, validate_fetch_watermark,
     validate_membership_durability, validate_record_hash, validate_record_link,
-    validate_watermark_invariants,
+    validate_snapshot_watermark, validate_watermark_invariants,
 };
 use crate::{
     DurabilityMode, LmdbError, LmdbMultiDbReadTxn, LmdbMultiDbStore, LmdbMultiDbWriteTxn,
@@ -57,6 +57,8 @@ const META_KEY_READINESS: &[u8] = b"readiness";
 const META_KEY_MIN_RETAINED_INDEX: &[u8] = b"min_retained_index";
 const META_PREFIX_STAGED: &[u8] = b"staged:";
 const META_PREFIX_STAGED_UPPER: &[u8] = b"staged;";
+const META_PREFIX_DISCARDED: &[u8] = b"discarded:";
+const META_PREFIX_DISCARDED_UPPER: &[u8] = b"discarded;";
 
 const MAGIC_EPOCH: [u8; 4] = *b"RLEP";
 const MAGIC_WATERMARK: [u8; 4] = *b"RLWM";
@@ -64,6 +66,7 @@ const MAGIC_READINESS: [u8; 4] = *b"RLRD";
 const MAGIC_MIN_RETAINED: [u8; 4] = *b"RLMR";
 const MAGIC_COMMITTED: [u8; 4] = *b"RLCR";
 const MAGIC_PREPARED: [u8; 4] = *b"RLPR";
+const MAGIC_DISCARDED: [u8; 4] = *b"RLDS";
 
 const FORMAT_VERSION: u8 = 1;
 const FRAME_HEADER_LEN: usize = 5; // 4-byte magic + 1-byte version
@@ -122,6 +125,12 @@ pub struct PersistedReplicationMeta {
     pub readiness: PersistedReadiness,
     /// Lower bound of retained log indices (records `< min_retained_index` were compacted).
     pub min_retained_index: LogIndex,
+}
+
+impl PersistedReplicationMeta {
+    fn effective_epoch(self) -> LeaderEpoch {
+        self.highest_fenced_epoch.max(self.watermark.leader_epoch)
+    }
 }
 
 /// Errors returned by [`ReplicatedLmdbStore`] operations.
@@ -529,7 +538,7 @@ impl ReplicatedLmdbStore {
         if let Some(first_index) = self.first_staged_index_txn(&wtxn)? {
             return Err(ReplicationError::PendingStagedProposals { first_index }.into());
         }
-        let current_epoch = meta.highest_fenced_epoch.max(meta.watermark.leader_epoch);
+        let current_epoch = meta.effective_epoch();
         if new_epoch <= current_epoch {
             return Err(ReplicationError::StaleFence {
                 current_epoch,
@@ -576,20 +585,66 @@ impl ReplicatedLmdbStore {
     }
 
     /// Deletes all uncommitted staged proposals with `index >= min_index` in
-    /// one atomic LMDB write transaction, calls `sync_if_needed()`, and returns
+    /// one atomic LMDB write transaction, recording per-index `(leader_epoch, record_hash)`
+    /// tombstones so a passive cannot later acknowledge a conflicting proposal at
+    /// the same `(leader_epoch, index)`, calls `sync_if_needed()`, and returns
     /// the number of deleted entries.
     pub fn discard_staged_from(&self, min_index: LogIndex) -> Result<usize, LmdbError> {
         let mut wtxn = self.env().write_txn().map_err(|source| LmdbError::Heed {
             context: "failed to open discard_staged_from write txn".to_string(),
             source,
         })?;
-        let deleted = self.clear_staged_in_range_rw(&mut wtxn, Some(min_index), None)?;
+        let start_key = staged_meta_key(min_index);
+        let range = (
+            Bound::Included(start_key.as_slice()),
+            Bound::Excluded(META_PREFIX_STAGED_UPPER),
+        );
+        let mut to_discard = Vec::new();
+        {
+            let iter = self
+                .meta_db
+                .range(&wtxn, &range)
+                .map_err(|source| LmdbError::Heed {
+                    context: "failed opening discard_staged_from cursor".to_string(),
+                    source,
+                })?;
+            for row in iter {
+                let (key, val) = row.map_err(|source| LmdbError::Heed {
+                    context: "failed reading staged proposal during discard".to_string(),
+                    source,
+                })?;
+                if !key.starts_with(META_PREFIX_STAGED) {
+                    break;
+                }
+                let index = decode_staged_meta_key(key)?;
+                let prepared = decode_prepared_record(val, Some(index))?;
+                to_discard.push((index, prepared.leader_epoch, prepared.record_hash));
+            }
+        }
+        for &(index, epoch, record_hash) in &to_discard {
+            let staged_key = staged_meta_key(index);
+            let discarded_key = discarded_meta_key(index);
+            let encoded_tombstone = encode_discarded_entry(epoch, record_hash);
+            let _ = self
+                .meta_db
+                .delete(&mut wtxn, &staged_key)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!("failed deleting staged proposal {index}"),
+                    source,
+                })?;
+            self.meta_db
+                .put(&mut wtxn, &discarded_key, &encoded_tombstone)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!("failed writing discarded stage tombstone {index}"),
+                    source,
+                })?;
+        }
         wtxn.commit().map_err(|source| LmdbError::Heed {
             context: "failed to commit discard_staged_from".to_string(),
             source,
         })?;
         self.sync_if_needed()?;
-        Ok(deleted)
+        Ok(to_discard.len())
     }
 
     /// Executes a single-transaction [`DurabilityPolicy::LocalOnly`] write:
@@ -691,17 +746,15 @@ impl ReplicatedLmdbStore {
                 if let Some(readiness) = meta.readiness.as_replica_readiness() {
                     return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                 }
-                if meta.highest_fenced_epoch > active_epoch {
+                let effective_epoch = meta.effective_epoch();
+                if effective_epoch > active_epoch {
                     return Err(ReplicationError::StaleFence {
-                        current_epoch: meta.highest_fenced_epoch,
+                        current_epoch: effective_epoch,
                         requested_epoch: active_epoch,
                     }
                     .into());
                 }
-                if meta.watermark.committed_index != active_wm.committed_index
-                    || meta.watermark.applied_index != active_wm.applied_index
-                    || meta.watermark.last_applied_hash != active_wm.last_applied_hash
-                {
+                if meta.watermark != active_wm {
                     return Err(ReplicationError::WatermarkDiverged {
                         local_index: meta.watermark.committed_index,
                         remote_index: active_wm.committed_index,
@@ -711,7 +764,7 @@ impl ReplicatedLmdbStore {
                 Ok(())
             },
             |txn| apply_domain(txn, &prepared),
-            |wtxn| {
+            |wtxn, pre_meta| {
                 self.log_db
                     .put(wtxn, &log_key, &encoded_record)
                     .map_err(|source| LmdbError::Heed {
@@ -728,6 +781,12 @@ impl ReplicatedLmdbStore {
                             ),
                             source,
                         })?;
+                self.clear_discarded_in_range_rw(wtxn, None, Some(prepared.index))?;
+                self.bump_highest_fenced_epoch_rw(
+                    wtxn,
+                    pre_meta.highest_fenced_epoch,
+                    target_watermark.leader_epoch,
+                )?;
                 self.write_watermark_rw(wtxn, target_watermark)
             },
         )?;
@@ -773,15 +832,19 @@ impl ReplicatedLmdbStore {
             }
             .into());
         }
-        if prepared.leader_epoch < meta.highest_fenced_epoch {
+        let effective_epoch = meta.effective_epoch();
+        if prepared.leader_epoch < effective_epoch {
             return Err(ReplicationError::LeaderEpochRegression {
-                previous: meta.highest_fenced_epoch,
+                previous: effective_epoch,
                 actual: prepared.leader_epoch,
             }
             .into());
         }
 
-        let needs_epoch_update = prepared.leader_epoch > meta.highest_fenced_epoch;
+        let target_highest_epoch = effective_epoch.max(prepared.leader_epoch);
+        let needs_epoch_update = target_highest_epoch > meta.highest_fenced_epoch;
+        let discarded_key = discarded_meta_key(prepared.index);
+        let mut clear_discarded = false;
         if let Some(raw) =
             self.meta_db
                 .get(&wtxn, &staged_key)
@@ -793,7 +856,7 @@ impl ReplicatedLmdbStore {
             let existing = decode_prepared_record(raw, Some(prepared.index))?;
             if existing == *prepared {
                 if needs_epoch_update {
-                    self.write_highest_fenced_epoch_rw(&mut wtxn, prepared.leader_epoch)?;
+                    self.write_highest_fenced_epoch_rw(&mut wtxn, target_highest_epoch)?;
                     wtxn.commit().map_err(|source| LmdbError::Heed {
                         context: format!(
                             "failed committing promised epoch update for staged proposal {}",
@@ -813,10 +876,48 @@ impl ReplicatedLmdbStore {
                 }
                 .into());
             }
+        } else if let Some(raw_disc) =
+            self.meta_db
+                .get(&wtxn, &discarded_key)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!(
+                        "failed reading discarded stage tombstone {}",
+                        prepared.index
+                    ),
+                    source,
+                })?
+        {
+            let (disc_epoch, disc_hash) = decode_discarded_entry(raw_disc)?;
+            if prepared.leader_epoch < disc_epoch {
+                return Err(ReplicationError::LeaderEpochRegression {
+                    previous: disc_epoch,
+                    actual: prepared.leader_epoch,
+                }
+                .into());
+            }
+            if prepared.leader_epoch == disc_epoch && prepared.record_hash != disc_hash {
+                return Err(ReplicationError::ConflictingRecord {
+                    index: prepared.index,
+                }
+                .into());
+            }
+            clear_discarded = true;
         }
 
         if needs_epoch_update {
-            self.write_highest_fenced_epoch_rw(&mut wtxn, prepared.leader_epoch)?;
+            self.write_highest_fenced_epoch_rw(&mut wtxn, target_highest_epoch)?;
+        }
+        if clear_discarded {
+            let _ = self
+                .meta_db
+                .delete(&mut wtxn, &discarded_key)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!(
+                        "failed clearing discarded stage tombstone {}",
+                        prepared.index
+                    ),
+                    source,
+                })?;
         }
         self.meta_db
             .put(&mut wtxn, &staged_key, &encoded_prepared)
@@ -884,6 +985,13 @@ impl ReplicatedLmdbStore {
         let passive_readiness = passive.readiness();
         let passive_wm = passive.watermark();
 
+        if !is_passive_apply_eligible(passive_readiness) {
+            return Err(ReplicationError::ReplicaNotEligible {
+                readiness: passive_readiness,
+            }
+            .into());
+        }
+
         let mut apply_domain = Some(apply_domain);
         let mut applied_new = false;
         let mut needs_sync = false;
@@ -898,152 +1006,61 @@ impl ReplicatedLmdbStore {
                     if let Some(readiness) = meta.readiness.as_replica_readiness() {
                         return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                     }
-                    if record.leader_epoch < meta.highest_fenced_epoch {
+                    let effective_epoch = meta.effective_epoch();
+                    if record.leader_epoch < effective_epoch {
                         return Err(ReplicationError::LeaderEpochRegression {
-                            previous: meta.highest_fenced_epoch,
+                            previous: effective_epoch,
                             actual: record.leader_epoch,
                         }
                         .into());
                     }
-                    let pre_staged = match self
-                        .meta_db
-                        .get(wtxn, &staged_key)
-                        .map_err(|source| LmdbError::Heed {
-                            context: format!("failed reading staged proposal {}", record.index),
-                            source,
+                    let pre_staged =
+                        match self.meta_db.get(wtxn, &staged_key).map_err(|source| {
+                            LmdbError::Heed {
+                                context: format!("failed reading staged proposal {}", record.index),
+                                source,
+                            }
                         })? {
-                        Some(raw) => {
-                            let staged = decode_prepared_record(raw, Some(record.index))?;
-                            if !staged.matches_committed(record) {
-                                return Err(ReplicationError::ConflictingRecord {
-                                    index: record.index,
-                                }
-                                .into());
-                            }
-                            if !is_passive_apply_eligible(passive_readiness) {
-                                return Err(ReplicationError::ReplicaNotEligible {
-                                    readiness: passive_readiness,
-                                }
-                                .into());
-                            }
-                            if !passive_wm.is_fresh() {
-                                return Err(ReplicationError::StaleLocalWatermark {
-                                    committed_index: passive_wm.committed_index,
-                                    applied_index: passive_wm.applied_index,
-                                }
-                                .into());
-                            }
-                            if meta.watermark != passive_wm {
-                                return Err(ReplicationError::WatermarkDiverged {
-                                    local_index: meta.watermark.committed_index,
-                                    remote_index: passive_wm.committed_index,
-                                }
-                                .into());
-                            }
-                            let expected_index = passive_wm.committed_index.checked_add(1).ok_or(
-                                ReplicationError::LogIndexOverflow {
-                                    index: passive_wm.committed_index,
-                                },
-                            )?;
-                            validate_record_link(
-                                record.leader_epoch,
-                                record.index,
-                                record.previous_hash,
-                                record.record_hash,
-                                record.writer_replica_id,
-                                &record.payload,
-                                expected_index,
-                                passive_wm.leader_epoch,
-                                passive_wm.last_applied_hash,
-                            )?;
-                            Some(raw.to_vec())
-                        }
-                        None => {
-                            if !is_passive_apply_eligible(passive_readiness) {
-                                return Err(ReplicationError::ReplicaNotEligible {
-                                    readiness: passive_readiness,
-                                }
-                                .into());
-                            }
-                            let Some(existing) = self.read_log_record_txn(wtxn, record.index)?
-                            else {
-                                if record.index < meta.min_retained_index
-                                    && record.index <= meta.watermark.committed_index
-                                {
-                                    return Err(LmdbError::Validation(format!(
-                                        "cannot idempotently verify committed record {}: compacted below min_retained_index {}",
-                                        record.index, meta.min_retained_index
-                                    ))
-                                    .into());
-                                }
-                                return Err(LmdbError::Validation(format!(
-                                    "no staged prepared record found for index {}",
-                                    record.index
-                                ))
-                                .into());
-                            };
-                            if !same_record_identity(&existing, record) {
-                                return Err(ReplicationError::ConflictingRecord {
-                                    index: record.index,
-                                }
-                                .into());
-                            }
-                            let merged_owned = if existing
-                                .proof
-                                .ack_replicas
-                                .is_superset(&record.proof.ack_replicas)
-                            {
-                                None
-                            } else if record
-                                .proof
-                                .ack_replicas
-                                .is_superset(&existing.proof.ack_replicas)
-                            {
-                                Some(None)
-                            } else {
-                                let new_count = record
-                                    .proof
-                                    .ack_replicas
-                                    .difference(&existing.proof.ack_replicas)
-                                    .count();
-                                let merged_len = existing.proof.ack_replicas.len() + new_count;
-                                if u16::try_from(merged_len).is_err() {
-                                    return Err(ReplicationError::InvalidCommitProof {
+                            Some(raw) => {
+                                let staged = decode_prepared_record(raw, Some(record.index))?;
+                                if !staged.matches_committed(record) {
+                                    return Err(ReplicationError::ConflictingRecord {
                                         index: record.index,
-                                        declared_count: u16::MAX,
-                                        actual_count: merged_len,
                                     }
                                     .into());
                                 }
-                                let mut merged_set = existing.proof.ack_replicas;
-                                merged_set.extend(&record.proof.ack_replicas);
-                                let merged_proof = CommitProof::try_from_replica_set(
+                                let expected_index = next_fresh_index(passive_wm)?;
+                                if meta.watermark != passive_wm {
+                                    return Err(ReplicationError::WatermarkDiverged {
+                                        local_index: meta.watermark.committed_index,
+                                        remote_index: passive_wm.committed_index,
+                                    }
+                                    .into());
+                                }
+                                validate_record_link(
                                     record.leader_epoch,
                                     record.index,
+                                    record.previous_hash,
                                     record.record_hash,
-                                    merged_set,
+                                    record.writer_replica_id,
+                                    &record.payload,
+                                    expected_index,
+                                    passive_wm.leader_epoch,
+                                    passive_wm.last_applied_hash,
                                 )?;
-                                Some(Some(encode_committed_frame(
-                                    &RecordFields::from_committed(record),
-                                    &merged_proof,
-                                )?))
-                            };
-                            if let Some(maybe_owned) = merged_owned {
-                                let bytes = maybe_owned.as_deref().unwrap_or(&encoded_record);
-                                self.log_db.put(wtxn, &log_key, bytes).map_err(|source| {
-                                    LmdbError::Heed {
-                                        context: format!(
-                                            "failed merging acks into committed record {}",
-                                            record.index
-                                        ),
-                                        source,
-                                    }
-                                })?;
-                                needs_sync = true;
+                                Some(raw.to_vec())
                             }
-                            None
-                        }
-                    };
+                            None => {
+                                needs_sync = self.confirm_idempotent_existing_rw(
+                                    wtxn,
+                                    meta,
+                                    record,
+                                    &log_key,
+                                    &encoded_record,
+                                )?;
+                                None
+                            }
+                        };
                     (meta, pre_staged)
                 };
 
@@ -1063,12 +1080,11 @@ impl ReplicatedLmdbStore {
                                 ),
                                 source,
                             })?;
-                    if post_meta != pre_meta || post_staged != Some(expected_staged.as_slice()) {
-                        return Err(LmdbError::Validation(format!(
-                            "domain callback must not mutate internal {REPL_META_DB_NAME} database"
-                        ))
-                        .into());
-                    }
+                    ensure_meta_unchanged(
+                        pre_meta,
+                        post_meta,
+                        post_staged == Some(expected_staged.as_slice()),
+                    )?;
                     self.log_db
                         .put(wtxn, &log_key, &encoded_record)
                         .map_err(|source| LmdbError::Heed {
@@ -1076,6 +1092,12 @@ impl ReplicatedLmdbStore {
                             source,
                         })?;
                     self.clear_staged_in_range_rw(wtxn, None, Some(record.index))?;
+                    self.clear_discarded_in_range_rw(wtxn, None, Some(record.index))?;
+                    self.bump_highest_fenced_epoch_rw(
+                        wtxn,
+                        pre_meta.highest_fenced_epoch,
+                        target_watermark.leader_epoch,
+                    )?;
                     self.write_watermark_rw(wtxn, target_watermark)?;
                     meta_wm_after = target_watermark;
                     applied_new = true;
@@ -1084,16 +1106,100 @@ impl ReplicatedLmdbStore {
                 Ok(())
             })?;
 
+        Self::reconcile_confirm_sync(
+            passive,
+            applied_new,
+            needs_sync,
+            target_watermark,
+            meta_wm_after,
+            || self.sync_if_needed(),
+        )
+    }
+
+    fn confirm_idempotent_existing_rw(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        meta: PersistedReplicationMeta,
+        record: &CommittedRecord,
+        log_key: &[u8; 8],
+        encoded_record: &[u8],
+    ) -> Result<bool, ReplicationStoreError> {
+        let Some(mut existing) = self.read_log_record_txn(wtxn, record.index)? else {
+            if record.index < meta.min_retained_index
+                && record.index <= meta.watermark.committed_index
+            {
+                return Err(LmdbError::Validation(format!(
+                    "cannot idempotently verify committed record {}: compacted below min_retained_index {}",
+                    record.index, meta.min_retained_index
+                ))
+                .into());
+            }
+            return Err(LmdbError::Validation(format!(
+                "no staged prepared record found for index {}",
+                record.index
+            ))
+            .into());
+        };
+        if !same_record_identity(&existing, record) {
+            return Err(ReplicationError::ConflictingRecord {
+                index: record.index,
+            }
+            .into());
+        }
+        let mut mutated = false;
+        let epoch_candidate = meta.effective_epoch().max(record.leader_epoch);
+        if epoch_candidate > meta.highest_fenced_epoch {
+            self.write_highest_fenced_epoch_rw(wtxn, epoch_candidate)?;
+            mutated = true;
+        }
+        if merge_commit_proof_acks(&mut existing.proof, &record.proof.ack_replicas)? {
+            let owned;
+            let bytes = if existing.proof.ack_replicas == record.proof.ack_replicas {
+                encoded_record
+            } else {
+                owned =
+                    encode_committed_frame(&RecordFields::from_committed(record), &existing.proof)?;
+                &owned
+            };
+            self.log_db
+                .put(wtxn, log_key, bytes)
+                .map_err(|source| LmdbError::Heed {
+                    context: format!("failed merging acks into committed record {}", record.index),
+                    source,
+                })?;
+            mutated = true;
+        }
+        Ok(mutated)
+    }
+
+    fn reconcile_confirm_sync<F>(
+        passive: &mut PassiveReplicaState,
+        applied_new: bool,
+        needs_sync: bool,
+        target_watermark: SyncWatermark,
+        meta_wm_after: SyncWatermark,
+        sync_fn: F,
+    ) -> Result<(), ReplicationStoreError>
+    where
+        F: FnOnce() -> Result<(), LmdbError>,
+    {
         if applied_new {
-            self.sync_passive_after_commit(passive, target_watermark)?;
+            Self::reconcile_passive_sync(passive, target_watermark, sync_fn())?;
             passive.commit_persisted_state(target_watermark, ReplicaReadiness::FreshReadReplica);
         } else if passive.watermark() == meta_wm_after
             && passive.readiness() == ReplicaReadiness::Stale
         {
-            self.sync_passive_after_commit(passive, meta_wm_after)?;
+            Self::reconcile_passive_sync(passive, meta_wm_after, sync_fn())?;
             passive.commit_persisted_state(meta_wm_after, ReplicaReadiness::FreshReadReplica);
         } else if needs_sync {
-            self.sync_if_needed()?;
+            if passive.watermark() == meta_wm_after {
+                Self::reconcile_passive_sync(passive, meta_wm_after, sync_fn())?;
+            } else {
+                sync_fn().map_err(|source| ReplicationStoreError::SyncAfterCommit {
+                    committed_watermark: meta_wm_after,
+                    source,
+                })?;
+            }
         }
         Ok(())
     }
@@ -1156,11 +1262,12 @@ impl ReplicatedLmdbStore {
                     }
                     .into());
                 }
+                let effective_epoch = meta.effective_epoch();
                 if let Some(epoch) = first_epoch
-                    && epoch < meta.highest_fenced_epoch
+                    && epoch < effective_epoch
                 {
                     return Err(ReplicationError::LeaderEpochRegression {
-                        previous: meta.highest_fenced_epoch,
+                        previous: effective_epoch,
                         actual: epoch,
                     }
                     .into());
@@ -1168,7 +1275,7 @@ impl ReplicatedLmdbStore {
                 Ok(())
             },
             |txn| apply_domain(txn, &batch.records),
-            |wtxn| {
+            |wtxn, pre_meta| {
                 for (index, encoded) in &encoded_records {
                     let log_key = index.to_be_bytes();
                     self.log_db
@@ -1182,6 +1289,16 @@ impl ReplicatedLmdbStore {
                     wtxn,
                     None,
                     Some(plan.target_watermark.committed_index),
+                )?;
+                self.clear_discarded_in_range_rw(
+                    wtxn,
+                    None,
+                    Some(plan.target_watermark.committed_index),
+                )?;
+                self.bump_highest_fenced_epoch_rw(
+                    wtxn,
+                    pre_meta.highest_fenced_epoch,
+                    plan.target_watermark.leader_epoch,
                 )?;
                 self.write_watermark_rw(wtxn, plan.target_watermark)
             },
@@ -1261,17 +1378,16 @@ impl ReplicatedLmdbStore {
         F: FnOnce(&mut LmdbMultiDbWriteTxn<'_>) -> Result<(), LmdbError>,
     {
         // Pre-validate passive state transition before touching LMDB.
-        let mut dry_run = passive.clone();
-        dry_run.install_snapshot(snapshot_watermark)?;
+        passive.validate_install_snapshot(snapshot_watermark)?;
 
         self.run_repl_write_txn(
             |wtxn| self.validate_snapshot_against_meta_rw(wtxn, snapshot_watermark),
             apply_snapshot,
-            |wtxn| self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark),
+            |wtxn, _| self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark),
         )?;
 
         self.sync_passive_after_commit(passive, snapshot_watermark)?;
-        passive.install_snapshot(snapshot_watermark)?;
+        passive.commit_persisted_state(snapshot_watermark, ReplicaReadiness::Stale);
         Ok(())
     }
 
@@ -1294,8 +1410,7 @@ impl ReplicatedLmdbStore {
     where
         ApplyRow: FnMut(&mut LmdbMultiDbWriteTxn<'_>, &[u8], &[u8]) -> Result<(), LmdbError>,
     {
-        let mut dry_run = passive.clone();
-        dry_run.install_snapshot(snapshot_watermark)?;
+        passive.validate_install_snapshot(snapshot_watermark)?;
 
         self.store.install_snapshot_from_db_checked(
             source_db_name,
@@ -1312,7 +1427,7 @@ impl ReplicatedLmdbStore {
             },
         )?;
         self.sync_passive_after_commit(passive, snapshot_watermark)?;
-        passive.install_snapshot(snapshot_watermark)?;
+        passive.commit_persisted_state(snapshot_watermark, ReplicaReadiness::Stale);
         Ok(())
     }
 
@@ -1347,7 +1462,24 @@ impl ReplicatedLmdbStore {
                 latest_watermark: meta.watermark,
             });
         }
-        if let Some(next_record) = self.read_log_record_txn(&rtxn, start)? {
+        let next_record = self.read_log_record_txn(&rtxn, start)?;
+        if watermark.committed_index < meta.watermark.committed_index
+            && start == LogIndex::MAX
+            && next_record.is_none()
+        {
+            return Ok(FetchOutcome::SnapshotRequired {
+                earliest_available_index,
+                latest_watermark: meta.watermark,
+            });
+        }
+        if let Some(next_record) = next_record {
+            if next_record.index > meta.watermark.committed_index {
+                return Err(LmdbError::Validation(format!(
+                    "corrupt replication log: orphan record at index {} exceeds committed_index {}",
+                    next_record.index, meta.watermark.committed_index
+                ))
+                .into());
+            }
             validate_fetch_next_link(watermark, meta.watermark, &next_record)?;
         }
         if max_records == 0 {
@@ -1370,8 +1502,11 @@ impl ReplicatedLmdbStore {
         let mut expected_epoch = watermark.leader_epoch;
         let mut expected_prev_hash = watermark.last_applied_hash;
         let mut total_bytes = 0usize;
+        let mut stopped_early = false;
+        let mut last_seen_index = watermark.committed_index;
         for row in iter {
             if records.len() >= max_records as usize {
+                stopped_early = true;
                 break;
             }
             let (key, val) = row.map_err(|source| LmdbError::Heed {
@@ -1379,10 +1514,18 @@ impl ReplicatedLmdbStore {
                 source,
             })?;
             if !records.is_empty() && total_bytes.saturating_add(val.len()) > max_bytes {
+                stopped_early = true;
                 break;
             }
             let index = decode_log_key(key)?;
             let record = decode_committed_record(val, Some(index))?;
+            if record.index > meta.watermark.committed_index {
+                return Err(LmdbError::Validation(format!(
+                    "corrupt replication log: orphan record at index {} exceeds committed_index {}",
+                    record.index, meta.watermark.committed_index
+                ))
+                .into());
+            }
             if record.index != expected_index {
                 return Err(LmdbError::Validation(format!(
                     "replication log gap while fetching: expected index {expected_index}, got {}",
@@ -1407,6 +1550,7 @@ impl ReplicatedLmdbStore {
             expected_epoch = record.leader_epoch;
             expected_prev_hash = record.record_hash;
             total_bytes = total_bytes.saturating_add(val.len());
+            last_seen_index = record.index;
             expected_index = match expected_index.checked_add(1) {
                 Some(next) => next,
                 None => {
@@ -1415,6 +1559,13 @@ impl ReplicatedLmdbStore {
                 }
             };
             records.push(record);
+        }
+        if !stopped_early && last_seen_index < meta.watermark.committed_index {
+            return Err(LmdbError::Validation(format!(
+                "corrupt replication log: missing tail record after index {last_seen_index} (committed_index is {})",
+                meta.watermark.committed_index
+            ))
+            .into());
         }
         Ok(FetchOutcome::Batch(CommittedBatch { records }))
     }
@@ -1474,7 +1625,7 @@ impl ReplicatedLmdbStore {
     where
         Pre: FnOnce(&heed::RwTxn<'_>) -> Result<(), ReplicationStoreError>,
         Domain: FnOnce(&mut LmdbMultiDbWriteTxn<'_>) -> Result<(), LmdbError>,
-        Post: FnOnce(&mut heed::RwTxn<'_>) -> Result<(), LmdbError>,
+        Post: FnOnce(&mut heed::RwTxn<'_>, PersistedReplicationMeta) -> Result<(), LmdbError>,
     {
         self.store.write_transaction_with_err(|txn| {
             let pre_meta = {
@@ -1485,13 +1636,8 @@ impl ReplicatedLmdbStore {
             domain_op(txn)?;
             let wtxn = self.borrow_wtxn(txn)?;
             let post_meta = self.read_meta(wtxn)?;
-            if post_meta != pre_meta {
-                return Err(LmdbError::Validation(format!(
-                    "domain callback must not mutate internal {REPL_META_DB_NAME} database"
-                ))
-                .into());
-            }
-            post_write(wtxn).map_err(Into::into)
+            ensure_meta_unchanged(pre_meta, post_meta, true)?;
+            post_write(wtxn, pre_meta).map_err(Into::into)
         })
     }
 
@@ -1507,28 +1653,11 @@ impl ReplicatedLmdbStore {
             }
             .into());
         }
-        if !snapshot_watermark.is_fresh() {
-            return Err(ReplicationError::StaleLocalWatermark {
-                committed_index: snapshot_watermark.committed_index,
-                applied_index: snapshot_watermark.applied_index,
-            }
-            .into());
-        }
-        validate_watermark_invariants(snapshot_watermark)?;
-        if snapshot_watermark.leader_epoch < meta.highest_fenced_epoch {
-            return Err(ReplicationError::LeaderEpochRegression {
-                previous: meta.highest_fenced_epoch,
-                actual: snapshot_watermark.leader_epoch,
-            }
-            .into());
-        }
-        if snapshot_watermark.applied_index < meta.watermark.applied_index {
-            return Err(ReplicationError::SnapshotIndexRegression {
-                current_index: meta.watermark.applied_index,
-                snapshot_index: snapshot_watermark.applied_index,
-            }
-            .into());
-        }
+        validate_snapshot_watermark(
+            meta.effective_epoch(),
+            meta.watermark.applied_index,
+            snapshot_watermark,
+        )?;
         Ok(())
     }
 
@@ -1542,9 +1671,59 @@ impl ReplicatedLmdbStore {
             source,
         })?;
         let _ = self.clear_staged_in_range_rw(wtxn, None, None)?;
+        let _ =
+            self.clear_discarded_in_range_rw(wtxn, None, Some(snapshot_watermark.applied_index))?;
+        self.prune_stale_epoch_discarded_rw(wtxn, snapshot_watermark.leader_epoch)?;
+        let current_highest = self.read_highest_fenced_epoch(wtxn)?;
+        self.bump_highest_fenced_epoch_rw(wtxn, current_highest, snapshot_watermark.leader_epoch)?;
         self.write_watermark_rw(wtxn, snapshot_watermark)?;
         self.write_min_retained_index_rw(wtxn, snapshot_watermark.applied_index.saturating_add(1))?;
         self.write_readiness_rw(wtxn, PersistedReadiness::Normal)?;
+        Ok(())
+    }
+
+    fn prune_stale_epoch_discarded_rw(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        min_epoch: LeaderEpoch,
+    ) -> Result<(), LmdbError> {
+        let range = (
+            Bound::Included(META_PREFIX_DISCARDED),
+            Bound::Excluded(META_PREFIX_DISCARDED_UPPER),
+        );
+        let mut stale_keys = Vec::new();
+        {
+            let iter = self
+                .meta_db
+                .range(wtxn, &range)
+                .map_err(|source| LmdbError::Heed {
+                    context: "failed scanning discarded tombstones on snapshot install".to_string(),
+                    source,
+                })?;
+            for row in iter {
+                let (key, val) = row.map_err(|source| LmdbError::Heed {
+                    context: "failed reading discarded tombstone on snapshot install".to_string(),
+                    source,
+                })?;
+                if !key.starts_with(META_PREFIX_DISCARDED) {
+                    break;
+                }
+                let index = decode_discarded_meta_key(key)?;
+                let (disc_epoch, _) = decode_discarded_entry(val)?;
+                if disc_epoch < min_epoch {
+                    stale_keys.push(discarded_meta_key(index));
+                }
+            }
+        }
+        for key in stale_keys {
+            let _ = self
+                .meta_db
+                .delete(wtxn, &key)
+                .map_err(|source| LmdbError::Heed {
+                    context: "failed deleting stale-epoch discarded tombstone".to_string(),
+                    source,
+                })?;
+        }
         Ok(())
     }
 
@@ -1556,17 +1735,54 @@ impl ReplicatedLmdbStore {
     ) -> Result<usize, LmdbError> {
         let start_key = min_index.map(staged_meta_key);
         let end_key = max_index.map(staged_meta_key);
-        let start_bound = match start_key.as_ref() {
-            Some(k) => Bound::Included(k.as_slice()),
-            None => Bound::Included(META_PREFIX_STAGED),
+        self.clear_prefixed_in_range_rw(
+            wtxn,
+            META_PREFIX_STAGED,
+            META_PREFIX_STAGED_UPPER,
+            start_key.as_ref().map(|k| k.as_slice()),
+            end_key.as_ref().map(|k| k.as_slice()),
+            "staged cleanup",
+        )
+    }
+
+    fn clear_discarded_in_range_rw(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        min_index: Option<LogIndex>,
+        max_index: Option<LogIndex>,
+    ) -> Result<usize, LmdbError> {
+        let start_key = min_index.map(discarded_meta_key);
+        let end_key = max_index.map(discarded_meta_key);
+        self.clear_prefixed_in_range_rw(
+            wtxn,
+            META_PREFIX_DISCARDED,
+            META_PREFIX_DISCARDED_UPPER,
+            start_key.as_ref().map(|k| k.as_slice()),
+            end_key.as_ref().map(|k| k.as_slice()),
+            "discarded tombstone cleanup",
+        )
+    }
+
+    fn clear_prefixed_in_range_rw(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        prefix: &'static [u8],
+        upper: &'static [u8],
+        start_key: Option<&[u8]>,
+        end_key: Option<&[u8]>,
+        context: &str,
+    ) -> Result<usize, LmdbError> {
+        let start_bound = match start_key {
+            Some(k) => Bound::Included(k),
+            None => Bound::Included(prefix),
         };
-        let end_bound = match end_key.as_ref() {
-            Some(k) => Bound::Included(k.as_slice()),
-            None => Bound::Excluded(META_PREFIX_STAGED_UPPER),
+        let end_bound = match end_key {
+            Some(k) => Bound::Included(k),
+            None => Bound::Excluded(upper),
         };
         let range = (start_bound, end_bound);
-        delete_range_with_guard(self.meta_db, wtxn, &range, "staged cleanup", |key| {
-            Ok(key.starts_with(META_PREFIX_STAGED))
+        delete_range_with_guard(self.meta_db, wtxn, &range, context, |key| {
+            Ok(key.starts_with(prefix))
         })
     }
 
@@ -1716,6 +1932,18 @@ impl ReplicatedLmdbStore {
         })
     }
 
+    fn bump_highest_fenced_epoch_rw(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        current_highest: LeaderEpoch,
+        candidate: LeaderEpoch,
+    ) -> Result<(), LmdbError> {
+        if candidate > current_highest {
+            self.write_highest_fenced_epoch_rw(wtxn, candidate)?;
+        }
+        Ok(())
+    }
+
     fn write_highest_fenced_epoch_rw(
         &self,
         wtxn: &mut heed::RwTxn<'_>,
@@ -1791,13 +2019,36 @@ impl ReplicatedLmdbStore {
         txn: &heed::RoTxn<'_, heed::WithoutTls>,
         meta: PersistedReplicationMeta,
     ) -> Result<LogIndex, LmdbError> {
-        let mut iter = self.log_db.iter(txn).map_err(|source| LmdbError::Heed {
+        let key_only = self.log_db.remap_data_type::<DecodeIgnore>();
+        let full_range = (Bound::<&[u8]>::Unbounded, Bound::<&[u8]>::Unbounded);
+        if let Some(last_row) = key_only
+            .rev_range(txn, &full_range)
+            .map_err(|source| LmdbError::Heed {
+                context: "failed opening reverse replication log iter".to_string(),
+                source,
+            })?
+            .next()
+        {
+            let (last_key, ()) = last_row.map_err(|source| LmdbError::Heed {
+                context: "failed reading latest replication log key".to_string(),
+                source,
+            })?;
+            let last_index = decode_log_key(last_key)?;
+            if last_index > meta.watermark.committed_index {
+                return Err(LmdbError::Validation(format!(
+                    "corrupt replication log: orphan record at index {last_index} exceeds committed_index {}",
+                    meta.watermark.committed_index
+                )));
+            }
+        }
+
+        let mut iter = key_only.iter(txn).map_err(|source| LmdbError::Heed {
             context: "failed opening replication log iter".to_string(),
             source,
         })?;
         match iter.next() {
             Some(row) => {
-                let (key, _) = row.map_err(|source| LmdbError::Heed {
+                let (key, ()) = row.map_err(|source| LmdbError::Heed {
                     context: "failed reading earliest replication log key".to_string(),
                     source,
                 })?;
@@ -1810,9 +2061,21 @@ impl ReplicatedLmdbStore {
                 }
                 Ok(first_index)
             }
-            None => Ok(meta
-                .min_retained_index
-                .max(meta.watermark.committed_index.saturating_add(1))),
+            None => {
+                let expected_floor = meta.min_retained_index.max(1);
+                if (meta.watermark.committed_index < LogIndex::MAX
+                    && expected_floor <= meta.watermark.committed_index)
+                    || meta.min_retained_index < meta.watermark.committed_index
+                {
+                    return Err(LmdbError::Validation(format!(
+                        "corrupt replication log: log is empty while committed_index is {} and min_retained_index is {}",
+                        meta.watermark.committed_index, meta.min_retained_index
+                    )));
+                }
+                Ok(meta
+                    .min_retained_index
+                    .max(meta.watermark.committed_index.saturating_add(1)))
+            }
         }
     }
 }
@@ -1866,6 +2129,19 @@ where
     Ok(deleted)
 }
 
+fn ensure_meta_unchanged(
+    pre_meta: PersistedReplicationMeta,
+    post_meta: PersistedReplicationMeta,
+    staged_intact: bool,
+) -> Result<(), LmdbError> {
+    if post_meta != pre_meta || !staged_intact {
+        return Err(LmdbError::Validation(format!(
+            "domain callback must not mutate internal {REPL_META_DB_NAME} database"
+        )));
+    }
+    Ok(())
+}
+
 fn staged_meta_key(index: LogIndex) -> [u8; 15] {
     let mut key = [0_u8; 15];
     key[0..7].copy_from_slice(META_PREFIX_STAGED);
@@ -1881,6 +2157,23 @@ fn decode_staged_meta_key(key: &[u8]) -> Result<LogIndex, LmdbError> {
         )));
     }
     Ok(u64::from_be_bytes(key[7..15].try_into().unwrap()))
+}
+
+fn discarded_meta_key(index: LogIndex) -> [u8; 18] {
+    let mut key = [0_u8; 18];
+    key[0..10].copy_from_slice(META_PREFIX_DISCARDED);
+    key[10..18].copy_from_slice(&index.to_be_bytes());
+    key
+}
+
+fn decode_discarded_meta_key(key: &[u8]) -> Result<LogIndex, LmdbError> {
+    if key.len() != 18 || !key.starts_with(META_PREFIX_DISCARDED) {
+        return Err(LmdbError::Validation(format!(
+            "corrupt discarded tombstone key length {}",
+            key.len()
+        )));
+    }
+    Ok(u64::from_be_bytes(key[10..18].try_into().unwrap()))
 }
 
 fn decode_log_key(key: &[u8]) -> Result<LogIndex, LmdbError> {
@@ -2010,6 +2303,31 @@ fn decode_watermark(raw: &[u8]) -> Result<SyncWatermark, LmdbError> {
     Ok(wm)
 }
 
+fn encode_discarded_entry(leader_epoch: LeaderEpoch, record_hash: LogHash) -> Vec<u8> {
+    let mut enc = FrameEncoder::new(MAGIC_DISCARDED, 40);
+    enc.write_u64(leader_epoch);
+    enc.write_bytes(&record_hash);
+    enc.finish()
+}
+
+fn decode_discarded_entry(raw: &[u8]) -> Result<(LeaderEpoch, LogHash), LmdbError> {
+    let body = decode_framed(MAGIC_DISCARDED, raw)?;
+    if body.len() != 40 {
+        return Err(LmdbError::Validation(format!(
+            "invalid discarded stage tombstone length {}",
+            body.len()
+        )));
+    }
+    let epoch = u64::from_le_bytes(body[0..8].try_into().unwrap());
+    if epoch == 0 {
+        return Err(LmdbError::Validation(
+            "invalid discarded stage tombstone leader_epoch 0".to_string(),
+        ));
+    }
+    let hash: LogHash = body[8..40].try_into().unwrap();
+    Ok((epoch, hash))
+}
+
 fn encode_readiness(readiness: PersistedReadiness) -> Vec<u8> {
     let mut enc = FrameEncoder::new(MAGIC_READINESS, 1);
     enc.write_bytes(&[readiness as u8]);
@@ -2060,13 +2378,13 @@ impl<'a> RecordFields<'a> {
     }
 }
 
-fn write_record_header(enc: &mut FrameEncoder, fields: &RecordFields<'_>) {
+fn write_record_header(enc: &mut FrameEncoder, fields: &RecordFields<'_>, payload_len: u32) {
     enc.write_u64(fields.leader_epoch);
     enc.write_u64(fields.index);
     enc.write_bytes(&fields.previous_hash);
     enc.write_bytes(&fields.record_hash);
     enc.write_u16(fields.writer_replica_id);
-    enc.write_u32(fields.payload.len() as u32);
+    enc.write_u32(payload_len);
     enc.write_bytes(fields.payload);
 }
 
@@ -2101,46 +2419,34 @@ fn validate_record_header(
             header.index
         )));
     }
-    if header.index == 0 || header.leader_epoch == 0 {
-        return Err(LmdbError::Validation(format!(
-            "invalid {label} header (epoch={}, index={})",
-            header.leader_epoch, header.index
-        )));
-    }
-    let computed = compute_record_hash(
+    validate_record_hash(
         header.leader_epoch,
         header.index,
         header.previous_hash,
+        header.record_hash,
         header.writer_replica_id,
         header.payload,
-    );
-    if header.record_hash != computed {
-        return Err(LmdbError::Validation(format!(
-            "{label} hash mismatch at index {}",
-            header.index
-        )));
-    }
-    Ok(())
+    )
+    .map_err(|err| LmdbError::Validation(format!("invalid {label}: {err}")))
 }
 
-fn encode_payload_len(label: &str, payload: &[u8]) -> Result<(), LmdbError> {
+fn encode_payload_len(label: &str, payload: &[u8]) -> Result<u32, LmdbError> {
     u32::try_from(payload.len()).map_err(|_| {
         LmdbError::Validation(format!(
             "{label} payload length {} exceeds u32::MAX",
             payload.len()
         ))
-    })?;
-    Ok(())
+    })
 }
 
 fn encode_prepared_record(prepared: &PreparedRecord) -> Result<Vec<u8>, LmdbError> {
     let fields = RecordFields::from_prepared(prepared);
-    encode_payload_len("prepared record", fields.payload)?;
+    let payload_len = encode_payload_len("prepared record", fields.payload)?;
     let mut enc = FrameEncoder::new(
         MAGIC_PREPARED,
         RECORD_HEADER_BODY_LEN + fields.payload.len(),
     );
-    write_record_header(&mut enc, &fields);
+    write_record_header(&mut enc, &fields, payload_len);
     Ok(enc.finish())
 }
 
@@ -2166,7 +2472,7 @@ fn encode_committed_frame(
     fields: &RecordFields<'_>,
     proof: &CommitProof,
 ) -> Result<Vec<u8>, LmdbError> {
-    encode_payload_len("committed record", fields.payload)?;
+    let payload_len = encode_payload_len("committed record", fields.payload)?;
     let ack_len = u16::try_from(proof.ack_replicas.len()).map_err(|_| {
         LmdbError::Validation(format!(
             "committed record ack replica count {} exceeds u16::MAX",
@@ -2180,7 +2486,7 @@ fn encode_committed_frame(
             + PROOF_HEADER_BODY_LEN
             + (ack_len as usize * 2),
     );
-    write_record_header(&mut enc, fields);
+    write_record_header(&mut enc, fields, payload_len);
     enc.write_u64(proof.leader_epoch);
     enc.write_u64(proof.index);
     enc.write_bytes(&proof.record_hash);
@@ -2223,14 +2529,18 @@ fn decode_committed_record(
         ack_replicas,
         durable_ack_count,
     };
-    if !proof.matches_record(header.leader_epoch, header.index, header.record_hash)
-        || usize::from(proof.durable_ack_count) != proof.ack_replicas.len()
-    {
-        return Err(LmdbError::Validation(format!(
-            "corrupt commit proof binding or count at index {}",
+    validate_commit_proof(
+        &proof,
+        header.leader_epoch,
+        header.index,
+        header.record_hash,
+    )
+    .map_err(|err| {
+        LmdbError::Validation(format!(
+            "corrupt commit proof binding or count at index {}: {err}",
             header.index
-        )));
-    }
+        ))
+    })?;
     Ok(CommittedRecord {
         leader_epoch: header.leader_epoch,
         index: header.index,
@@ -2296,6 +2606,7 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replication::compute_record_hash;
     use tempfile::TempDir;
 
     #[test]
@@ -2484,6 +2795,183 @@ mod tests {
         assert_eq!(
             passive.readiness(),
             ReplicaReadiness::OperatorRecoveryRequired
+        );
+    }
+
+    #[test]
+    fn meta_watermark_epoch_blocks_snapshot_and_deposed_commit_when_fenced_epoch_lags() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "lagging-fenced-epoch").unwrap();
+
+        // Simulate a pre-fix persisted store where watermark reached epoch 5 at index 5
+        // while highest_fenced_epoch remained 2.
+        let wm5 = SyncWatermark {
+            leader_epoch: 5,
+            committed_index: 5,
+            applied_index: 5,
+            last_applied_hash: [0x55; 32],
+        };
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store.write_highest_fenced_epoch_rw(&mut wtxn, 2).unwrap();
+            store.write_watermark_rw(&mut wtxn, wm5).unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        // 1. Fresh PassiveReplicaState attempting to install a stale epoch-2 snapshot at index 6
+        // MUST be rejected with LeaderEpochRegression { previous: 5, actual: 2 }.
+        let mut fresh_passive = PassiveReplicaState::new(2, SyncWatermark::default());
+        let stale_snap = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 6,
+            applied_index: 6,
+            last_applied_hash: [0x22; 32],
+        };
+        assert!(matches!(
+            store.install_snapshot_atomic(&mut fresh_passive, stale_snap, |_| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::LeaderEpochRegression {
+                    previous: 5,
+                    actual: 2,
+                }
+            ))
+        ));
+        assert_eq!(store.watermark().unwrap(), wm5);
+
+        // 2. Deposed active writer fenced at epoch 2 attempting to commit index 6 MUST be rejected
+        // with StaleFence { current_epoch: 5, requested_epoch: 2 }.
+        let wm_epoch1_idx5 = SyncWatermark {
+            leader_epoch: 1,
+            committed_index: 5,
+            applied_index: 5,
+            last_applied_hash: [0x55; 32],
+        };
+        let mut deposed_active =
+            ActiveReplicatorState::fenced(1, 2, wm_epoch1_idx5, DurabilityPolicy::LocalOnly)
+                .unwrap();
+        let prep6 = deposed_active.prepare_payload(b"stale".to_vec()).unwrap();
+        let proof6 = CommitProof::local_only(2, 6, prep6.record_hash);
+        assert!(matches!(
+            store.commit_prepared_atomic(&mut deposed_active, prep6, proof6, |_, _| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::StaleFence {
+                    current_epoch: 5,
+                    requested_epoch: 2,
+                }
+            ))
+        ));
+
+        // 3. Valid epoch-5 snapshot install heals highest_fenced_epoch up to 5.
+        store
+            .install_snapshot_atomic(&mut fresh_passive, wm5, |_| Ok(()))
+            .unwrap();
+        assert_eq!(store.highest_fenced_epoch().unwrap(), 5);
+    }
+
+    #[test]
+    fn confirm_ack_merge_sync_failure_returns_sync_after_commit_and_downgrades() {
+        let wm = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 3,
+            applied_index: 3,
+            last_applied_hash: [0x33; 32],
+        };
+        let mut passive = PassiveReplicaState::new(2, wm);
+        passive.commit_persisted_state(wm, ReplicaReadiness::FreshReadReplica);
+
+        let err =
+            ReplicatedLmdbStore::reconcile_confirm_sync(&mut passive, false, true, wm, wm, || {
+                Err(LmdbError::Validation("ack-merge fsync failed".to_string()))
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ReplicationStoreError::SyncAfterCommit {
+                committed_watermark,
+                ..
+            } if committed_watermark == wm
+        ));
+        assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+
+        // When passive is ahead at wm4 while merging acks for earlier index 3,
+        // SyncAfterCommit is still returned without clobbering passive's newer watermark.
+        let wm4 = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 4,
+            applied_index: 4,
+            last_applied_hash: [0x44; 32],
+        };
+        let mut ahead_passive = PassiveReplicaState::new(2, wm4);
+        ahead_passive.commit_persisted_state(wm4, ReplicaReadiness::FreshReadReplica);
+        let err_ahead = ReplicatedLmdbStore::reconcile_confirm_sync(
+            &mut ahead_passive,
+            false,
+            true,
+            wm,
+            wm4,
+            || Err(LmdbError::Validation("ack-merge fsync failed".to_string())),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_ahead,
+            ReplicationStoreError::SyncAfterCommit {
+                committed_watermark,
+                ..
+            } if committed_watermark == wm4
+        ));
+        assert_eq!(ahead_passive.watermark(), wm4);
+        assert_eq!(ahead_passive.readiness(), ReplicaReadiness::Stale);
+    }
+
+    #[test]
+    fn discard_staged_from_fails_closed_on_corrupt_staged_entry() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "corrupt-discard").unwrap();
+        let passive = store.restore_passive_state(2).unwrap();
+
+        let hash1 = compute_record_hash(1, 1, [0; 32], 1, b"v1");
+        let prep1 = PreparedRecord {
+            leader_epoch: 1,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: hash1,
+            writer_replica_id: 1,
+            payload: b"v1".to_vec(),
+        };
+        store.stage_prepared_atomic(&passive, &prep1, None).unwrap();
+
+        // Corrupt staged:1 frame in meta_db.
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            let key = staged_meta_key(1);
+            let mut raw = store.meta_db.get(&wtxn, &key).unwrap().unwrap().to_vec();
+            let last = raw.len() - 1;
+            raw[last] ^= 0xFF;
+            store.meta_db.put(&mut wtxn, &key, &raw).unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let err = store.discard_staged_from(1).unwrap_err();
+        assert!(err.to_string().contains("BLAKE3"), "got {err}");
+        // Corrupt staged key must remain untouched (not silently wiped without tombstone).
+        let rtxn = store.env().read_txn().unwrap();
+        assert!(
+            store
+                .meta_db
+                .get(&rtxn, &staged_meta_key(1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .meta_db
+                .get(&rtxn, &discarded_meta_key(1))
+                .unwrap()
+                .is_none()
         );
     }
 }

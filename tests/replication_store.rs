@@ -1185,11 +1185,8 @@ fn p1_6_confirm_ack_merge_retry_promotes_stale_passive_to_fresh() {
         .unwrap();
     assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
 
-    // Simulate SyncAfterCommit downgrade by restoring via install_snapshot_atomic (Stale at same watermark).
-    // Wait: install_snapshot_atomic clears log_db, so instead re-apply a committed batch after reopen?
-    // Even simpler: apply_batch from a second store isn't needed — use restore_passive_state (NotReady)?
-    // Wait: trigger Stale cleanly by calling install_snapshot_atomic at wm0 on a fresh store or checking
-    // via a second passive replica that enters Stale via PassiveReplicaState::install_snapshot.
+    // Transition a fresh PassiveReplicaState into Stale at wm1 via install_snapshot
+    // while keeping rec1 intact in passive_store's log_db.
     let wm1 = passive.watermark();
     let mut stale_passive = shared_lmdb::replication::PassiveReplicaState::new(2, wm1);
     stale_passive.install_snapshot(wm1).unwrap();
@@ -1446,4 +1443,360 @@ fn p2_7_snapshot_pre_check_preserves_dest_db_and_missing_head_record_fails_close
         ReplicationStoreError::Lmdb(LmdbError::Validation(_))
     ));
     assert!(err.to_string().contains("missing head record"));
+}
+
+#[test]
+fn snapshot_and_batch_and_confirm_bump_highest_fenced_epoch_and_block_regression() {
+    use shared_lmdb::replication::{
+        CommittedBatch, PassiveReplicaState, PreparedRecord, SyncWatermark, compute_record_hash,
+    };
+
+    // 1. Snapshot install bumps highest_fenced_epoch and blocks stale-epoch higher-index snapshot.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = store.restore_passive_state(2).unwrap();
+        let snap5 = SyncWatermark {
+            leader_epoch: 5,
+            committed_index: 5,
+            applied_index: 5,
+            last_applied_hash: [0x55; 32],
+        };
+        store
+            .install_snapshot_atomic(&mut passive, snap5, |_| Ok(()))
+            .unwrap();
+        assert_eq!(store.highest_fenced_epoch().unwrap(), 5);
+
+        let mut cold_passive = PassiveReplicaState::new(2, SyncWatermark::default());
+        let stale_snap = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 6,
+            applied_index: 6,
+            last_applied_hash: [0x22; 32],
+        };
+        assert!(matches!(
+            store.install_snapshot_atomic(&mut cold_passive, stale_snap, |_| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::LeaderEpochRegression {
+                    previous: 5,
+                    actual: 2,
+                }
+            ))
+        ));
+    }
+
+    // 2. apply_committed_batch_atomic bumps highest_fenced_epoch and blocks stale-epoch snapshot.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = store.restore_passive_state(2).unwrap();
+        let payload = encode_kv_payload(b"k1", b"v1");
+        let h1 = compute_record_hash(4, 1, [0; 32], 1, &payload);
+        let rec1 = PreparedRecord {
+            leader_epoch: 4,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: h1,
+            writer_replica_id: 1,
+            payload,
+        }
+        .into_committed(CommitProof::local_only(4, 1, h1));
+        store
+            .apply_committed_batch_atomic(
+                &mut passive,
+                &CommittedBatch {
+                    records: vec![rec1],
+                },
+                DurabilityPolicy::LocalOnly,
+                None,
+                |txn, recs| {
+                    for r in recs {
+                        let (k, v) = decode_kv_payload(&r.payload);
+                        txn.put(KV_DB, k, v)?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(store.highest_fenced_epoch().unwrap(), 4);
+
+        let mut cold_passive = PassiveReplicaState::new(2, SyncWatermark::default());
+        let stale_snap = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 5,
+            applied_index: 5,
+            last_applied_hash: [0x22; 32],
+        };
+        assert!(matches!(
+            store.install_snapshot_atomic(&mut cold_passive, stale_snap, |_| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::LeaderEpochRegression {
+                    previous: 4,
+                    actual: 2,
+                }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn discard_staged_from_prevents_same_epoch_equivocation_and_allows_idempotent_or_higher_epoch() {
+    use shared_lmdb::replication::{PreparedRecord, compute_record_hash};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    let payload_a = encode_kv_payload(b"k1", b"val-a");
+    let hash_a = compute_record_hash(2, 1, [0; 32], 1, &payload_a);
+    let prep_a = PreparedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: hash_a,
+        writer_replica_id: 1,
+        payload: payload_a,
+    };
+    let ack_a = store
+        .stage_prepared_atomic(&passive, &prep_a, None)
+        .expect("stage A");
+    assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 2);
+    assert!(store.list_staged_prepared().unwrap().is_empty());
+
+    // Conflicting proposal B at the exact same (leader_epoch=2, index=1) MUST fail closed!
+    let payload_b = encode_kv_payload(b"k1", b"val-b");
+    let hash_b = compute_record_hash(2, 1, [0; 32], 1, &payload_b);
+    let prep_b = PreparedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: hash_b,
+        writer_replica_id: 1,
+        payload: payload_b,
+    };
+    assert!(matches!(
+        store.stage_prepared_atomic(&passive, &prep_b, None),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ConflictingRecord { index: 1 }
+        ))
+    ));
+
+    // Idempotent retry of the exact same proposal A succeeds.
+    let ack_a_retry = store
+        .stage_prepared_atomic(&passive, &prep_a, None)
+        .expect("idempotent re-stage of A after discard");
+    assert_eq!(ack_a_retry, ack_a);
+    let rec_a = prep_a
+        .clone()
+        .into_committed(CommitProof::from_acks(&prep_a, &[ack_a_retry]).unwrap());
+    store
+        .confirm_staged_committed_atomic(
+            &mut passive,
+            &rec_a,
+            DurabilityPolicy::RequirePassiveAcks { min_acks: 1 },
+            None,
+            |txn, r| {
+                let (k, v) = decode_kv_payload(&r.payload);
+                txn.put(KV_DB, k, v)
+            },
+        )
+        .expect("confirm A");
+
+    // Stage & discard index 2 at epoch 2, verify strictly higher epoch 3 overwrites cleanly,
+    // then discard again and verify fence_active at epoch 4 succeeds.
+    let payload_2_e2 = encode_kv_payload(b"k2", b"e2");
+    let hash_2_e2 = compute_record_hash(2, 2, hash_a, 1, &payload_2_e2);
+    let prep_2_e2 = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: hash_a,
+        record_hash: hash_2_e2,
+        writer_replica_id: 1,
+        payload: payload_2_e2,
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_2_e2, None)
+        .unwrap();
+    assert_eq!(store.discard_staged_from(2).unwrap(), 1);
+
+    // Even re-installing a snapshot at index 1 (epoch 2) preserves the index-2 epoch-2 tombstone.
+    let wm1 = store.watermark().unwrap();
+    store
+        .install_snapshot_atomic(&mut passive, wm1, |txn| txn.put(KV_DB, b"k1", b"val-a"))
+        .unwrap();
+    let payload_2_conflict = encode_kv_payload(b"k2", b"e2-conflict");
+    let hash_2_conflict = compute_record_hash(2, 2, hash_a, 1, &payload_2_conflict);
+    let prep_2_conflict = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: hash_a,
+        record_hash: hash_2_conflict,
+        writer_replica_id: 1,
+        payload: payload_2_conflict,
+    };
+    assert!(matches!(
+        store.stage_prepared_atomic(&passive, &prep_2_conflict, None),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ConflictingRecord { index: 2 }
+        ))
+    ));
+
+    let payload_2_e3 = encode_kv_payload(b"k2", b"e3");
+    let hash_2_e3 = compute_record_hash(3, 2, hash_a, 1, &payload_2_e3);
+    let prep_2_e3 = PreparedRecord {
+        leader_epoch: 3,
+        index: 2,
+        previous_hash: hash_a,
+        record_hash: hash_2_e3,
+        writer_replica_id: 1,
+        payload: payload_2_e3,
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_2_e3, None)
+        .expect("higher epoch 3 overwrites discarded epoch 2");
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 3);
+    assert_eq!(store.discard_staged_from(2).unwrap(), 1);
+    store
+        .fence_active(2, 4, DurabilityPolicy::LocalOnly, None)
+        .expect("fence at epoch 4 succeeds");
+}
+
+#[test]
+fn fetch_after_fails_closed_on_empty_log_missing_tail_and_orphan_records() {
+    use shared_lmdb::heed::types::Bytes;
+    use shared_lmdb::replication::{LogIndex, SyncWatermark};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let mut recs = Vec::new();
+    for i in 1..=3_u64 {
+        let k = format!("k{i}");
+        let v = format!("v{i}");
+        let r = store
+            .execute_active_write(
+                &mut active,
+                encode_kv_payload(k.as_bytes(), v.as_bytes()),
+                |txn, p| {
+                    let (pk, pv) = decode_kv_payload(&p.payload);
+                    txn.put(KV_DB, pk, pv)
+                },
+            )
+            .unwrap();
+        recs.push(r);
+    }
+
+    let env = store.env();
+    let log_db = {
+        let rtxn = env.read_txn().unwrap();
+        env.open_database::<Bytes, Bytes>(&rtxn, Some(REPL_LOG_DB_NAME))
+            .unwrap()
+            .unwrap()
+    };
+
+    // 1. Orphan record above committed_index (insert raw key 4 copying rec3 bytes; caught by earliest_available_index).
+    let rec3_raw = {
+        let rtxn = env.read_txn().unwrap();
+        log_db
+            .get(&rtxn, &3_u64.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    };
+    {
+        let mut wtxn = env.write_txn().unwrap();
+        log_db
+            .put(&mut wtxn, &4_u64.to_be_bytes(), &rec3_raw)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    for max_recs in [0_u16, 10] {
+        let err = store
+            .fetch_after_with_byte_limit(SyncWatermark::default(), max_recs, 64 * 1024)
+            .expect_err("orphan log record above committed_index must fail closed");
+        assert!(err.to_string().contains("orphan record"), "got {err}");
+    }
+    {
+        let mut wtxn = env.write_txn().unwrap();
+        log_db.delete(&mut wtxn, &4_u64.to_be_bytes()).unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    // 2. Missing tail record (delete record 3 while committed_index == 3 and 1..=2 remain).
+    {
+        let mut wtxn = env.write_txn().unwrap();
+        log_db.delete(&mut wtxn, &3_u64.to_be_bytes()).unwrap();
+        wtxn.commit().unwrap();
+    }
+    let err_from_0 = store
+        .fetch_after(SyncWatermark::default(), 10)
+        .expect_err("missing tail record 3 must fail closed from genesis");
+    assert!(
+        err_from_0.to_string().contains("missing tail record"),
+        "got {err_from_0}"
+    );
+    let wm2 = SyncWatermark {
+        leader_epoch: 1,
+        committed_index: 2,
+        applied_index: 2,
+        last_applied_hash: recs[1].record_hash,
+    };
+    let err_from_2 = store
+        .fetch_after(wm2, 10)
+        .expect_err("missing tail record 3 must fail closed from wm2");
+    assert!(
+        err_from_2.to_string().contains("missing tail record"),
+        "got {err_from_2}"
+    );
+
+    // 3. Completely wiped log_db while min_retained_index == 0 and committed_index == 3.
+    {
+        let mut wtxn = env.write_txn().unwrap();
+        log_db.clear(&mut wtxn).unwrap();
+        wtxn.commit().unwrap();
+    }
+    let wiped_err = store
+        .fetch_after(SyncWatermark::default(), 10)
+        .expect_err("completely wiped log_db must fail closed");
+    assert!(
+        wiped_err.to_string().contains("log is empty"),
+        "got {wiped_err}"
+    );
+
+    // 4. Snapshot at LogIndex::MAX (valid empty log_db with min_retained_index == LogIndex::MAX)
+    // must NOT fail as corrupt — fetching from < LogIndex::MAX returns SnapshotRequired.
+    let max_dir = TempDir::new().unwrap();
+    let max_store = open_store(max_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut max_passive = max_store.restore_passive_state(2).unwrap();
+    let wm_max = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: LogIndex::MAX,
+        applied_index: LogIndex::MAX,
+        last_applied_hash: [0xEE; 32],
+    };
+    max_store
+        .install_snapshot_atomic(&mut max_passive, wm_max, |_| Ok(()))
+        .unwrap();
+    let before_max = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: LogIndex::MAX - 1,
+        applied_index: LogIndex::MAX - 1,
+        last_applied_hash: [0xDD; 32],
+    };
+    for cursor_wm in [SyncWatermark::default(), before_max] {
+        assert_eq!(
+            max_store.fetch_after(cursor_wm, 10).unwrap(),
+            FetchOutcome::SnapshotRequired {
+                earliest_available_index: LogIndex::MAX,
+                latest_watermark: wm_max,
+            }
+        );
+    }
+    assert_eq!(
+        max_store.fetch_after(wm_max, 10).unwrap(),
+        FetchOutcome::Batch(shared_lmdb::replication::CommittedBatch::empty())
+    );
 }

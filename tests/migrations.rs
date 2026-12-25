@@ -195,6 +195,64 @@ fn run_resumable_closing(
     )
 }
 
+fn commit_runner_for_test(
+    runner: MigrationRunner<'_>,
+    store: LmdbTimeseriesStore,
+) -> Result<MigrationReport, MigrationError> {
+    #[cfg(not(windows))]
+    {
+        let _ = store;
+        runner.run()
+    }
+    #[cfg(windows)]
+    {
+        MigrationRunner::run_closing_store(
+            runner.registry,
+            store,
+            runner.shadow_dir,
+            runner.backup_dir,
+            runner.series_keys,
+            runner.source_epoch,
+            runner.target_epoch,
+            runner.codec_in,
+            runner.codec_out,
+            runner.manifest_auth,
+            runner.lossy_consent_verifier,
+            runner.progress,
+            runner.policies,
+        )
+    }
+}
+
+fn commit_resumable_runner_for_test(
+    runner: MigrationRunner<'_>,
+    store: LmdbTimeseriesStore,
+) -> Result<MigrationReport, MigrationError> {
+    #[cfg(not(windows))]
+    {
+        let _ = store;
+        runner.run_resumable()
+    }
+    #[cfg(windows)]
+    {
+        MigrationRunner::run_resumable_closing_store(
+            runner.registry,
+            store,
+            runner.shadow_dir,
+            runner.backup_dir,
+            runner.series_keys,
+            runner.source_epoch,
+            runner.target_epoch,
+            runner.codec_in,
+            runner.codec_out,
+            runner.manifest_auth,
+            runner.lossy_consent_verifier,
+            runner.progress,
+            runner.policies,
+        )
+    }
+}
+
 fn seed_and_commit_v1_to_v2(
     rows: &[SeedSeries<'_>],
 ) -> (TestPaths, AadRecordingCodec, TestManifestAuth) {
@@ -1148,18 +1206,20 @@ fn commit_rejects_partial_series_selection_without_promoting_shadow() {
     let registry = MigrationRegistry::new().add::<V1ToV2>();
     let codec = AadRecordingCodec::default();
     let auth = TestManifestAuth::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["tenant_a"],
-        1,
-        2,
-        &codec,
-        &auth,
-        run_policy(),
+    let err = commit_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["tenant_a"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run()
     .expect_err("partial commit rejected");
 
     assert!(
@@ -1317,18 +1377,20 @@ fn shadow_payload_validation_aborts_before_promotion_when_encoded_payload_is_not
     let store = open_store(&paths.live);
     let registry = MigrationRegistry::new().add::<V1ToV2>();
     let auth = TestManifestAuth::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &CorruptingEncodeCodec,
-        &auth,
-        run_policy(),
+    let err = commit_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &CorruptingEncodeCodec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run()
     .expect_err("shadow validation failure");
 
     assert!(err.to_string().contains("shadow validation decode failed"));
@@ -1391,18 +1453,20 @@ fn codec_decode_failure_aborts_before_shadow_write_and_keeps_source() {
     let registry = MigrationRegistry::new().add::<V1ToV2>();
     let codec = AadRecordingCodec::with_fail_decode(b"bad");
     let auth = TestManifestAuth::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &codec,
-        &auth,
-        run_policy(),
+    let err = commit_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run()
     .expect_err("decode failure");
 
     assert!(err.to_string().contains("decode failed"));
@@ -1493,8 +1557,7 @@ fn resumable_rebuilds_when_codec_out_or_series_keys_change() {
         );
         runner.codec_out = &codec_out_a;
         assert!(
-            runner
-                .run_resumable()
+            commit_resumable_runner_for_test(runner, store.clone())
                 .expect_err("first run fails at row 3")
                 .to_string()
                 .contains("decode failed")
@@ -1552,18 +1615,20 @@ fn resumable_rebuilds_when_codec_out_or_series_keys_change() {
 
         // Partial dry/resumable with ["auth"] writes checkpoint after rows 1 & 2 (commit mode rejects partial only after check,
         // so seed only "auth" first, fail, or test using different empty series_key in selection!).
-        let err = make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["auth", "extra", "phantom_a"],
-            1,
-            2,
-            &fail_codec,
-            &auth,
-            run_policy(),
+        let err = commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth", "extra", "phantom_a"],
+                1,
+                2,
+                &fail_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run_resumable()
         .expect_err("first run fails at row 3");
         assert!(err.to_string().contains("decode failed"));
 
@@ -1623,18 +1688,20 @@ fn resumable_rebuilds_when_step_type_changes_in_plan_digest() {
     let reg_b = MigrationRegistry::new().add::<V1ToV2Alt>();
     let fail_codec = AadRecordingCodec::with_fail_decode(b"fail-");
 
-    let err = make_runner(
-        &reg_a,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &fail_codec,
-        &auth,
-        run_policy(),
+    let err = commit_resumable_runner_for_test(
+        make_runner(
+            &reg_a,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &fail_codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run_resumable()
     .expect_err("first run with V1ToV2 fails on row 3");
     assert!(err.to_string().contains("decode failed"));
 
@@ -1683,21 +1750,20 @@ fn resumable_completes_idempotently_when_sentinel_remains_after_clear_checkpoint
     // Build a complete, checkpoint-free shadow env via dry_run, then restore a matching sentinel
     // to simulate crashing between `clear_checkpoint` and removing `.in_progress`.
     let store = open_store(&paths.live);
-    let first = make_runner(
+    let first = run_resumable_closing(
         &registry,
-        &store,
+        store,
         &paths,
         &["auth"],
         1,
         2,
         &codec,
+        &codec,
         &auth,
         run_policy(),
     )
-    .run_resumable()
     .expect("build initial shadow");
     assert_eq!(first.records_out, 2);
-    drop(store);
 
     // Move promoted live back to shadow, restore backup to live, and write matching sentinel.
     std::fs::rename(&paths.live, &paths.shadow).expect("move promoted env to shadow");
@@ -1715,18 +1781,20 @@ fn resumable_completes_idempotently_when_sentinel_remains_after_clear_checkpoint
         1,
     );
     let s2 = open_store(&paths_sentinel.live);
-    let _ = make_runner(
-        &registry,
-        &s2,
-        &paths_sentinel,
-        &["auth"],
-        1,
-        2,
-        &fail_codec,
-        &auth,
-        run_policy(),
-    )
-    .run_resumable();
+    let _ = commit_resumable_runner_for_test(
+        make_runner(
+            &registry,
+            &s2,
+            &paths_sentinel,
+            &["auth"],
+            1,
+            2,
+            &fail_codec,
+            &auth,
+            run_policy(),
+        ),
+        s2.clone(),
+    );
     let sentinel_text =
         std::fs::read_to_string(paths_sentinel.shadow.join(".in_progress")).expect("sentinel");
     drop(s2);
@@ -1786,18 +1854,20 @@ fn pb03_resumable_retry_after_sign_manifest_failure_skips_row_replay() {
     let fail_auth = FailSignOnceAuth::new(true);
     let codec1 = AadRecordingCodec::default();
 
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &codec1,
-        &fail_auth,
-        run_policy(),
+    let err = commit_resumable_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec1,
+            &fail_auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run_resumable()
     .expect_err("injected sign_manifest failure");
     assert!(err.to_string().contains("injected sign failure"));
     assert!(paths.shadow.join(".in_progress").exists());
@@ -2067,8 +2137,7 @@ fn pb05_concurrent_source_write_aborts_promotion_and_close_timeout_prevents_hang
         run_policy(),
     );
     runner.progress = Some(&progress);
-    let err = runner
-        .run()
+    let err = commit_runner_for_test(runner, store.clone())
         .expect_err("concurrent write must abort promotion");
     assert!(err.to_string().contains("concurrent writes detected"));
     assert!(!paths.backup.exists());
@@ -2485,31 +2554,32 @@ fn undeclared_drop_resume_enforces_lossy_consent_even_when_step_declares_non_los
     );
     runner.lossy_consent_verifier = Some(&admin);
     assert!(
-        runner
-            .run_resumable()
+        commit_resumable_runner_for_test(runner, store.clone())
             .expect_err("fails at row 3 after dropping row 1")
             .to_string()
             .contains("decode failed")
     );
 
     let ok_codec = AadRecordingCodec::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &ok_codec,
-        &auth,
-        RunnerPolicies {
-            allow_lossy: true,
-            require_admin_signature_for_lossy: true,
-            lossy_consent_tag: None,
-            ..run_policy()
-        },
+    let err = commit_resumable_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &ok_codec,
+            &auth,
+            RunnerPolicies {
+                allow_lossy: true,
+                require_admin_signature_for_lossy: true,
+                lossy_consent_tag: None,
+                ..run_policy()
+            },
+        ),
+        store.clone(),
     )
-    .run_resumable()
     .expect_err("resume without admin consent must fail");
     assert!(matches!(err, MigrationError::Auth { .. }));
 
@@ -3030,18 +3100,20 @@ fn run_resumable_resumes_from_committed_checkpoint_without_reprocessing_batch() 
     let store = open_store(&paths.live);
 
     let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["auth"],
-        1,
-        2,
-        &failing_codec,
-        &auth,
-        run_policy(),
+    let err = commit_resumable_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &failing_codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run_resumable()
     .expect_err("first resumable run fails on row 3 after committing batch 0");
     assert!(err.to_string().contains("decode failed"));
     assert!(paths.shadow.join(".in_progress").exists());
@@ -3195,18 +3267,20 @@ fn assert_all_entrypoints_fail_validation(
         "{label}: {dry_err:?}"
     );
 
-    let run_err = make_runner(
-        registry,
-        store,
-        paths,
-        series_keys,
-        1,
-        2,
-        &codec,
-        &auth,
-        run_policy(),
+    let run_err = commit_runner_for_test(
+        make_runner(
+            registry,
+            store,
+            paths,
+            series_keys,
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run()
     .expect_err(&format!("{label}: run must fail"));
     assert!(
         matches!(run_err, MigrationError::Validation(_)),
@@ -3559,18 +3633,20 @@ fn merge_collision_fails_closed_leaving_live_untouched() {
     let registry = MigrationRegistry::new().add::<Merge1To2>();
     let codec = AadRecordingCodec::default();
     let auth = TestManifestAuth::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &["merge_src_1", "merge_src_2"],
-        1,
-        2,
-        &codec,
-        &auth,
-        run_policy(),
+    let err = commit_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["merge_src_1", "merge_src_2"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run()
     .expect_err("colliding merge must fail");
     assert!(err.to_string().contains("duplicate destination"), "{err}");
     assert_eq!(
@@ -3610,18 +3686,20 @@ fn resumable_checkpoint_at_u64_max_boundary_advances_cleanly_to_next_series() {
 
     let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
     assert!(
-        make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["alpha", "beta"],
-            1,
-            2,
-            &failing_codec,
-            &auth,
-            run_policy(),
+        commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["alpha", "beta"],
+                1,
+                2,
+                &failing_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run_resumable()
         .expect_err("fails on beta ts=0 after alpha ts=u64::MAX checkpoint")
         .to_string()
         .contains("decode failed")
@@ -3700,18 +3778,20 @@ fn resumable_rejects_corrupt_checkpoint_last_key() {
     let store = open_store(&paths.live);
     let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
     assert!(
-        make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["alpha", "beta"],
-            1,
-            2,
-            &failing_codec,
-            &auth,
-            run_policy(),
+        commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["alpha", "beta"],
+                1,
+                2,
+                &failing_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run_resumable()
         .expect_err("initial failure")
         .to_string()
         .contains("decode failed")
@@ -3731,18 +3811,20 @@ fn resumable_rejects_corrupt_checkpoint_last_key() {
             orig.extend_from_slice(&new_key);
             orig.extend_from_slice(&tail);
         });
-        let err = make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["alpha", "beta"],
-            1,
-            2,
-            &ok_codec,
-            &auth,
-            run_policy(),
+        let err = commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["alpha", "beta"],
+                1,
+                2,
+                &ok_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run_resumable()
         .expect_err("corrupt last_key must fail");
         assert!(err.to_string().contains(needle), "unexpected error: {err}");
     }
@@ -3772,18 +3854,20 @@ fn resumable_rejects_checkpoint_pointing_to_unmapped_series() {
     let store = open_store(&paths.live);
     let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
     assert!(
-        make_runner(
-            &registry,
-            &store,
-            &paths,
-            &series_keys,
-            1,
-            2,
-            &failing_codec,
-            &auth,
-            run_policy(),
+        commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &series_keys,
+                1,
+                2,
+                &failing_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run_resumable()
         .expect_err("initial failure")
         .to_string()
         .contains("decode failed")
@@ -3794,18 +3878,20 @@ fn resumable_rejects_checkpoint_pointing_to_unmapped_series() {
     });
 
     let ok_codec = AadRecordingCodec::default();
-    let err = make_runner(
-        &registry,
-        &store,
-        &paths,
-        &series_keys,
-        1,
-        2,
-        &ok_codec,
-        &auth,
-        run_policy(),
+    let err = commit_resumable_runner_for_test(
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &series_keys,
+            1,
+            2,
+            &ok_codec,
+            &auth,
+            run_policy(),
+        ),
+        store.clone(),
     )
-    .run_resumable()
     .expect_err("checkpoint pointing to unmapped series must fail");
     assert!(
         err.to_string().contains("unmapped series empty_unmapped"),
@@ -3883,18 +3969,20 @@ fn boundary_series_key_lengths_in_migration_output() {
             1,
         );
         let store = open_store(&paths.live);
-        let err = make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["src"],
-            1,
-            2,
-            &codec,
-            &auth,
-            run_policy(),
+        let err = commit_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["src"],
+                1,
+                2,
+                &codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run()
         .expect_err(&format!("{label} must fail closed"));
         assert!(
             matches!(err, MigrationError::Validation(_)),
@@ -4007,18 +4095,20 @@ proptest! {
 
         if total_rows > 0 {
             let fail_codec = FailAtDecodeIndexCodec::new(fail_seed % total_rows);
-            let err = make_runner(
-                &registry,
-                &store,
-                &paths,
-                selected_names,
-                1,
-                3,
-                &fail_codec,
-                &auth,
-                policy.clone(),
+            let err = commit_resumable_runner_for_test(
+                make_runner(
+                    &registry,
+                    &store,
+                    &paths,
+                    selected_names,
+                    1,
+                    3,
+                    &fail_codec,
+                    &auth,
+                    policy.clone(),
+                ),
+                store.clone(),
             )
-            .run_resumable()
             .expect_err("injected mid-run failure must abort first run");
             prop_assert!(err.to_string().contains("decode failed"));
         }
@@ -4182,18 +4272,20 @@ fn p2_8_9_run_rejects_journal_manifest_rejects_unknown_field_and_creates_nested_
         let registry = MigrationRegistry::new().add::<V1ToV2>();
         let codec = AadRecordingCodec::default();
         let auth = TestManifestAuth::default();
-        let err = make_runner(
-            &registry,
-            &store,
-            &paths,
-            &["auth"],
-            1,
-            2,
-            &codec,
-            &auth,
-            run_policy(),
+        let err = commit_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
         )
-        .run()
         .expect_err("commit run must reject pre-existing cutover journal");
         assert!(err.to_string().contains("cutover journal"), "{err}");
         assert!(journal_path.exists());
@@ -4232,23 +4324,300 @@ fn p2_8_9_run_rejects_journal_manifest_rejects_unknown_field_and_creates_nested_
             validate_with_dry_run_first: true,
             ..run_policy()
         };
-        let report = MigrationRunner {
-            registry: &registry,
-            source_env: store.env(),
-            shadow_dir: &nested_shadow,
-            backup_dir: &paths.backup,
-            series_keys: &["auth"],
-            source_epoch: 1,
-            target_epoch: 2,
-            codec_in: &codec,
-            codec_out: &codec,
-            manifest_auth: &auth,
-            lossy_consent_verifier: None,
-            progress: None,
+        let report = MigrationRunner::run_closing_store(
+            &registry,
+            store,
+            &nested_shadow,
+            &paths.backup,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &codec,
+            &auth,
+            None,
+            None,
             policies,
-        }
-        .run()
+        )
         .expect("run with nested missing shadow parent must succeed");
         assert_eq!(report.records_out, 1);
     }
+}
+
+#[test]
+fn recover_promoted_source_with_missing_or_mismatched_manifest_fails_closed_via_audit_db() {
+    let (paths, codec, auth) =
+        seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
+    let verified = {
+        let store = open_store(&paths.live);
+        let v = verify_migration_artifacts(store.env(), &codec, &auth).expect("verify promoted");
+        store.prepare_for_closing().wait();
+        v
+    };
+
+    // Simulate post-promotion crash on a subsequent migration (`prev_dir = Some(missing)`)
+    // where `shadow_dir` was recreated and `.migration.manifest` in `source_dir` was deleted.
+    std::fs::create_dir_all(&paths.shadow).expect("recreate shadow");
+    let missing_prev = paths.dir.path().join(".live.preupgrade.prev.99.1");
+    let journal_path = write_test_journal(
+        &paths,
+        Some(&missing_prev),
+        &verified.manifest.manifest_hash_hex(),
+        "",
+    );
+    let manifest_path = paths.live.join(".migration.manifest");
+    let saved_manifest = std::fs::read(&manifest_path).expect("read manifest");
+    std::fs::remove_file(&manifest_path).expect("delete manifest");
+
+    let err = recover_interrupted_migration(
+        &paths.live,
+        &paths.shadow,
+        &paths.backup,
+        &codec,
+        &auth,
+    )
+    .expect_err(
+        "missing manifest on promoted source with matching LMDB audit hash must fail closed",
+    );
+    assert!(
+        err.to_string()
+            .contains("LMDB audit record matches journal manifest hash"),
+        "unexpected error: {err}"
+    );
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Also test bitrotted manifest_hash= line inside `.migration.manifest` (valid hex, wrong hash).
+    let saved_str = String::from_utf8(saved_manifest.clone()).expect("utf8 manifest");
+    let real_hex = verified.manifest.manifest_hash_hex();
+    let alt_hex = if let Some(rest) = real_hex.strip_prefix('0') {
+        format!("f{rest}")
+    } else {
+        format!("0{}", &real_hex[1..])
+    };
+    let bitrotted = saved_str.replace(
+        &format!("manifest_hash={real_hex}"),
+        &format!("manifest_hash={alt_hex}"),
+    );
+    std::fs::write(&manifest_path, bitrotted).expect("write bitrotted manifest");
+    let err2 =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("bitrotted manifest_hash on promoted source must fail closed");
+    assert!(
+        err2.to_string()
+            .contains("LMDB audit record matches journal manifest hash"),
+        "unexpected error: {err2}"
+    );
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Restoring intact manifest allows clean roll-forward cleanup.
+    std::fs::write(&manifest_path, saved_manifest).expect("restore manifest");
+    assert_eq!(
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect("roll forward once manifest restored"),
+        CutoverRecoveryOutcome::RolledForward
+    );
+    assert!(!journal_path.exists());
+}
+
+#[test]
+fn dry_run_refuses_overlapping_shadow_or_backup_when_cutover_journal_exists() {
+    let paths = TestPaths::new();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    let store = open_store(&paths.live);
+    let report = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect("initial dry_run builds shadow");
+    let marker = paths.shadow.join("keep.marker");
+    std::fs::write(&marker, b"unrecovered-shadow").expect("write marker");
+
+    let _journal = write_test_journal(&paths, None, &report.manifest.manifest_hash_hex(), "");
+
+    // dry_run targeting journal.shadow_dir must fail closed BEFORE wiping shadow_dir!
+    let err = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect_err("dry_run must refuse overwriting journal.shadow_dir");
+    assert!(err.to_string().contains("overlaps"), "got {err}");
+    assert!(marker.exists(), "journal shadow_dir must not be deleted");
+
+    // dry_run targeting an isolated scratch shadow_dir is permitted.
+    let scratch_shadow = paths.dir.path().join("isolated.dry.shadow");
+    MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &scratch_shadow,
+        backup_dir: &paths.backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        lossy_consent_verifier: None,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect("isolated scratch shadow dry_run succeeds");
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_and_build_and_recover_reject_in_process_open_shadow_and_backup() {
+    let paths = TestPaths::new();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let live_store = open_store(&paths.live);
+
+    // 1. Open store on shadow_dir blocks dry_run and run without unlinking shadow_dir.
+    let open_shadow = open_store(&paths.shadow);
+    let err_dry = make_runner(
+        &registry,
+        &live_store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect_err("in-process open shadow must be rejected");
+    assert!(
+        err_dry
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_dry}"
+    );
+    assert!(paths.shadow.join("data.mdb").exists());
+    open_shadow.prepare_for_closing().wait();
+
+    // 2. Open store on backup_dir blocks commit run and recover_interrupted_migration.
+    let open_backup = open_store(&paths.backup);
+    let err_run = make_runner(
+        &registry,
+        &live_store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .run()
+    .expect_err("in-process open backup must be rejected");
+    assert!(
+        err_run
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_run}"
+    );
+
+    live_store.prepare_for_closing().wait();
+    let _journal = write_test_journal(&paths, None, &"11".repeat(32), "");
+    let err_rec =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("recover must reject in-process open backup");
+    assert!(
+        err_rec
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_rec}"
+    );
+    open_backup.prepare_for_closing().wait();
+}
+
+#[test]
+fn journal_gates_propagate_non_not_found_io_errors_and_validate_prev_dir() {
+    let paths = TestPaths::new();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    // 1. Place a regular file at `not_a_dir` so `<not_a_dir>/live` yields sibling journal
+    // `<not_a_dir>/.live.migration.journal`, triggering `ENOTDIR` (not `NotFound`) on stat.
+    #[cfg(unix)]
+    {
+        let blocker_file = paths.dir.path().join("file_not_dir");
+        std::fs::write(&blocker_file, b"regular-file").expect("write file");
+        let impossible_source = blocker_file.join("live");
+        let open_err = LmdbTimeseriesStore::open(
+            &impossible_source,
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "enotdir-open",
+        )
+        .expect_err("ENOTDIR on journal check must fail open");
+        assert!(
+            matches!(open_err, shared_lmdb::LmdbError::Io { .. }),
+            "{open_err:?}"
+        );
+
+        let rec_err = recover_interrupted_migration(
+            &impossible_source,
+            &paths.shadow,
+            &paths.backup,
+            &codec,
+            &auth,
+        )
+        .expect_err("ENOTDIR on journal check must propagate MigrationError::Io");
+        assert!(matches!(rec_err, MigrationError::Io { .. }), "{rec_err:?}");
+    }
+
+    // 2. Cutover journal with `prev_dir` outside `backup_dir`'s parent must fail closed.
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let outside_sub = paths.dir.path().join("outside_parent");
+    std::fs::create_dir_all(&outside_sub).expect("create outside");
+    let rogue_prev = outside_sub.join("rogue_prev");
+    std::fs::create_dir_all(&rogue_prev).expect("create rogue prev");
+    std::fs::write(rogue_prev.join("precious"), b"do-not-delete").expect("write marker");
+    let journal_path = write_test_journal(&paths, Some(&rogue_prev), &"22".repeat(32), "");
+
+    let err =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("rogue prev_dir outside backup parent must be rejected");
+    assert!(
+        err.to_string()
+            .contains("must reside in backup parent directory"),
+        "got {err}"
+    );
+    assert!(rogue_prev.join("precious").exists());
+    assert!(journal_path.exists());
 }

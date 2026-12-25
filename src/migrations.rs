@@ -13,12 +13,13 @@ use thiserror::Error;
 
 use crate::{
     DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, INTERNAL_RESERVED_DBS, LmdbError, LmdbTimeseriesStore,
-    META_DB_NAME, OpenEnvHandle, alloc_or_get_db_id_in_wtxn, create_unique_temp_file,
-    decode_sample_key, decode_sample_key_for_series, encode_sample_key, fsync_dir_io,
-    get_or_create_series_id_raw, hex_lower, host_page_size, load_verified_series_dictionary,
-    migration_cutover_journal_path, migration_lock_path, open_recovery_env_guarded,
-    read_env_schema_meta_for_db, series_id_bounds, validate_series_key,
-    write_env_schema_meta_for_db, write_series_count_raw,
+    META_DB_NAME, OpenEnvHandle, alloc_or_get_db_id_in_wtxn, bounded_meta_basename,
+    decode_sample_key, decode_sample_key_for_series, encode_sample_key,
+    ensure_dir_not_open_in_process, fsync_dir_io, get_or_create_series_id_raw, hex_lower,
+    host_page_size, load_verified_series_dictionary, migration_cutover_journal_path,
+    migration_lock_path, open_recovery_env_guarded, read_env_schema_meta_for_db, series_id_bounds,
+    validate_series_key, write_env_schema_meta_for_db, write_file_atomically,
+    write_series_count_raw,
 };
 
 /// Monotonic schema version identifier for timeseries payload migrations.
@@ -578,7 +579,7 @@ fn verify_migration_artifacts_inner(
     let manifest_text = read_bounded_utf8_file(&manifest_path, "manifest")?;
     let manifest = parse_manifest(manifest_text.as_str())?;
     manifest.verify(codec_out.key_fingerprint(), manifest_auth)?;
-    if !allow_sentinel && fs::symlink_metadata(env.path().join(SENTINEL_FILE)).is_ok() {
+    if !allow_sentinel && path_exists(&env.path().join(SENTINEL_FILE), "migration sentinel")? {
         return Err(MigrationError::Validation(
             "migration sentinel is present in verified env".to_string(),
         ));
@@ -624,6 +625,43 @@ fn probe_source_manifest(
     }
 }
 
+fn probe_source_audit_matches(
+    source_dir: &Path,
+    expected_hash: [u8; 32],
+) -> Result<bool, MigrationError> {
+    let (env, guard) = match open_recovery_env(source_dir) {
+        Ok(pair) => pair,
+        Err(err) if is_invalid_env_error(&err) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let check_res = (|| -> Result<bool, MigrationError> {
+        let rtxn = env.read_txn().map_err(heed_err(
+            || "failed to open read transaction for source audit probe",
+        ))?;
+        let Some(audit_db): Option<Database<Bytes, Bytes>> = env
+            .open_database(&rtxn, Some(AUDIT_DB_NAME))
+            .map_err(heed_err(
+                || "failed to open migration audit database for source probe",
+            ))?
+        else {
+            return Ok(false);
+        };
+        let Some(raw) = audit_db
+            .get(&rtxn, AUDIT_KEY)
+            .map_err(heed_err(|| "failed to read migration audit hash"))?
+        else {
+            return Ok(false);
+        };
+        Ok(raw == hex_lower(&expected_hash).as_bytes())
+    })();
+    close_recovery_env(env, guard);
+    match check_res {
+        Ok(matched) => Ok(matched),
+        Err(err) if is_invalid_env_error(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Resolves an interrupted migration cutover recorded in the sibling
 /// `.migration.journal` file for `source_dir`.
 ///
@@ -644,18 +682,18 @@ pub fn recover_interrupted_migration(
     codec_out: &dyn Codec,
     manifest_auth: &dyn ManifestAuthenticator,
 ) -> Result<CutoverRecoveryOutcome, MigrationError> {
-    validate_distinct_non_overlapping_paths(source_dir, shadow_dir, backup_dir)?;
-    let _lock = acquire_migration_lock(source_dir)?;
-    let journal_path = required_journal_path(source_dir)?;
-    if fs::symlink_metadata(&journal_path).is_err() {
+    let (source_norm, shadow_norm, backup_norm) =
+        validate_distinct_non_overlapping_paths(source_dir, shadow_dir, backup_dir)?;
+    ensure_dir_not_open_in_process(&shadow_norm, "shadow").map_err(lmdb_err_to_migration_err)?;
+    ensure_dir_not_open_in_process(&backup_norm, "backup").map_err(lmdb_err_to_migration_err)?;
+    let _lock = acquire_migration_lock_normalized(&source_norm)?;
+    let journal_path = required_journal_path_normalized(&source_norm)?;
+    if !path_exists(&journal_path, "cutover journal")? {
         return Ok(CutoverRecoveryOutcome::NoJournal);
     }
 
     let journal_text = read_bounded_utf8_file(&journal_path, "cutover journal")?;
     let journal = parse_cutover_journal(&journal_text)?;
-    let source_norm = normalize_path(source_dir)?;
-    let shadow_norm = normalize_path(shadow_dir)?;
-    let backup_norm = normalize_path(backup_dir)?;
     if normalize_path(&journal.source_dir)? != source_norm
         || normalize_path(&journal.shadow_dir)? != shadow_norm
         || normalize_path(&journal.backup_dir)? != backup_norm
@@ -671,11 +709,27 @@ pub fn recover_interrupted_migration(
         )));
     }
 
-    let distinct_parents = distinct_parent_dirs(source_dir, shadow_dir, backup_dir)?;
-    let source_parent = parent_dir_or_dot(source_dir)?;
-    let backup_parent = parent_dir_or_dot(backup_dir)?;
+    let distinct_parents = distinct_parent_dirs(&source_norm, &shadow_norm, &backup_norm)?;
+    let source_parent = parent_dir_or_dot(&source_norm)?;
+    let backup_parent = parent_dir_or_dot(&backup_norm)?;
 
-    if source_dir.exists() {
+    if let Some(prev_dir) = journal.prev_dir.as_deref() {
+        let prev_norm = normalize_path(prev_dir)?;
+        reject_overlap("prev_dir", &prev_norm, "source_dir", &source_norm)?;
+        reject_overlap("prev_dir", &prev_norm, "shadow_dir", &shadow_norm)?;
+        reject_overlap("prev_dir", &prev_norm, "backup_dir", &backup_norm)?;
+        if parent_dir_or_dot(&prev_norm)? != backup_parent {
+            return Err(MigrationError::Validation(format!(
+                "cutover journal prev_dir {} must reside in backup parent directory {}",
+                prev_dir.display(),
+                backup_parent.display()
+            )));
+        }
+        ensure_dir_not_open_in_process(&prev_norm, "previous backup")
+            .map_err(lmdb_err_to_migration_err)?;
+    }
+
+    if path_exists(source_dir, "source dir")? {
         // Distinguish a promoted target environment carrying `journal.manifest_hash`
         // (whose verification errors MUST fail closed and preserve the journal)
         // from an untouched pre-cutover directory (absent manifest or earlier generation).
@@ -683,8 +737,7 @@ pub fn recover_interrupted_migration(
             SourceManifestProbe::MatchesJournal => {
                 let (env, guard) = open_recovery_env(source_dir)?;
                 let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
-                env.prepare_for_closing().wait();
-                drop(guard);
+                close_recovery_env(env, guard);
                 let verified = verified?;
                 if verified.manifest.manifest_hash != journal.manifest_hash {
                     return Err(MigrationError::Validation(
@@ -701,13 +754,27 @@ pub fn recover_interrupted_migration(
                 )?;
                 return Ok(CutoverRecoveryOutcome::RolledForward);
             }
-            SourceManifestProbe::Absent | SourceManifestProbe::DifferentHash => {}
+            SourceManifestProbe::Absent | SourceManifestProbe::DifferentHash => {
+                if probe_source_audit_matches(source_dir, journal.manifest_hash)? {
+                    return Err(MigrationError::Validation(format!(
+                        "promoted source dir {} LMDB audit record matches journal manifest hash {}, but manifest file is missing or mismatched; refusing rollback",
+                        source_dir.display(),
+                        hex_lower(&journal.manifest_hash)
+                    )));
+                }
+            }
         }
 
+        let backup_exists = path_exists(backup_dir, "backup dir")?;
+        let prev_exists = match journal.prev_dir.as_deref() {
+            Some(p) => path_exists(p, "previous backup dir")?,
+            None => false,
+        };
+
         // Crash after journal write & rename(backup_dir, prev_dir), before rename(source_dir, backup_dir).
-        if !backup_dir.exists()
+        if !backup_exists
             && let Some(prev_dir) = journal.prev_dir.as_deref()
-            && prev_dir.exists()
+            && prev_exists
         {
             fs::rename(prev_dir, backup_dir).map_err(io_err(|| {
                 format!(
@@ -723,13 +790,13 @@ pub fn recover_interrupted_migration(
         }
 
         // Crash after journal write, before rename(backup_dir, prev_dir) on a subsequent migration.
-        // Because `shadow_dir` is only moved away during promotion, requiring `shadow_dir.exists()`
-        // prevents misclassifying a post-promotion, post-`prev_dir`-cleanup state with a missing
-        // or replaced manifest as a pre-cutover rollback.
+        // Because `shadow_dir` is only moved away during promotion, requiring `shadow_dir` present
+        // (together with the LMDB audit probe above) prevents misclassifying a post-promotion state
+        // as a pre-cutover rollback.
         if journal.prev_dir.is_some()
-            && backup_dir.exists()
-            && journal.prev_dir.as_deref().is_some_and(|p| !p.exists())
-            && shadow_dir.exists()
+            && backup_exists
+            && !prev_exists
+            && path_exists(shadow_dir, "shadow dir")?
         {
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
@@ -739,7 +806,7 @@ pub fn recover_interrupted_migration(
         // Crash after journal write with no prior backup — source is intact in pre-cutover position.
         // If `backup_dir` already exists while `prev_dir` is `None`, promotion MUST already have
         // occurred, so we fail closed instead of deleting the journal.
-        if journal.prev_dir.is_none() && !backup_dir.exists() {
+        if journal.prev_dir.is_none() && !backup_exists {
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
             return Ok(CutoverRecoveryOutcome::RolledBack);
@@ -753,9 +820,11 @@ pub fn recover_interrupted_migration(
         )));
     }
 
-    if shadow_dir.exists()
-        && backup_dir.exists()
-        && !shadow_dir.join(SENTINEL_FILE).exists()
+    let shadow_exists = path_exists(shadow_dir, "shadow dir")?;
+    let backup_exists = path_exists(backup_dir, "backup dir")?;
+    if shadow_exists
+        && backup_exists
+        && !path_exists(&shadow_dir.join(SENTINEL_FILE), "shadow sentinel")?
         && env_matches_journal(shadow_dir, journal.manifest_hash, codec_out, manifest_auth)?
     {
         fs::rename(shadow_dir, source_dir).map_err(io_err(|| {
@@ -775,7 +844,7 @@ pub fn recover_interrupted_migration(
         return Ok(CutoverRecoveryOutcome::RolledForward);
     }
 
-    if backup_dir.exists() {
+    if backup_exists {
         fs::rename(backup_dir, source_dir).map_err(io_err(|| {
             format!(
                 "failed to roll back backup {} to source {}",
@@ -784,7 +853,7 @@ pub fn recover_interrupted_migration(
             )
         }))?;
         if let Some(prev_dir) = journal.prev_dir.as_deref()
-            && prev_dir.exists()
+            && path_exists(prev_dir, "previous backup dir")?
         {
             fs::rename(prev_dir, backup_dir).map_err(io_err(|| {
                 format!(
@@ -824,8 +893,7 @@ fn env_matches_journal(
         Err(err) => return Err(err),
     };
     let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
-    env.prepare_for_closing().wait();
-    drop(guard);
+    close_recovery_env(env, guard);
     match verified {
         Ok(v) => Ok(v.manifest.manifest_hash == expected_hash),
         Err(err) if is_artifact_mismatch_error(&err) => Ok(false),
@@ -1112,8 +1180,7 @@ impl<'a> MigrationRunner<'a> {
         // Re-verify after all cloned handles have closed to eliminate the TOCTOU write window.
         let (verify_env, verify_guard) = open_recovery_env(&source_path)?;
         let post_close_check = ensure_source_unmodified(&verify_env, snapshot_txn_id);
-        verify_env.prepare_for_closing().wait();
-        drop(verify_guard);
+        close_recovery_env(verify_env, verify_guard);
         post_close_check?;
 
         atomic_promote(
@@ -1173,19 +1240,39 @@ impl<'a> MigrationRunner<'a> {
         resume_mode: ResumeMode,
     ) -> Result<(MigrationReport, PathBuf, usize, File), MigrationError> {
         let source_path = self.source_env.path().to_path_buf();
-        validate_distinct_non_overlapping_paths(&source_path, self.shadow_dir, self.backup_dir)?;
+        let (source_norm, shadow_norm, backup_norm) = validate_distinct_non_overlapping_paths(
+            &source_path,
+            self.shadow_dir,
+            self.backup_dir,
+        )?;
+        ensure_dir_not_open_in_process(&shadow_norm, "shadow")
+            .map_err(lmdb_err_to_migration_err)?;
         if mode == RunMode::Commit {
+            ensure_dir_not_open_in_process(&backup_norm, "backup")
+                .map_err(lmdb_err_to_migration_err)?;
             validate_same_filesystem(&source_path, self.shadow_dir, self.backup_dir)?;
         }
         validate_target_map_size(self.policies.target_map_size)?;
-        let lock_file = acquire_migration_lock(&source_path)?;
-        if mode == RunMode::Commit {
-            let journal_path = required_journal_path(&source_path)?;
-            if fs::symlink_metadata(&journal_path).is_ok() {
+        let lock_file = acquire_migration_lock_normalized(&source_norm)?;
+        let journal_path = required_journal_path_normalized(&source_norm)?;
+        if path_exists(&journal_path, "cutover journal")? {
+            if mode == RunMode::Commit {
                 return Err(MigrationError::Validation(format!(
                     "unfinished migration cutover journal exists at {}; run recover_interrupted_migration before starting a new commit migration",
                     journal_path.display()
                 )));
+            }
+            let journal_text = read_bounded_utf8_file(&journal_path, "cutover journal")?;
+            let journal = parse_cutover_journal(&journal_text)?;
+            for (name, path) in [
+                ("journal.shadow_dir", Some(journal.shadow_dir.as_path())),
+                ("journal.backup_dir", Some(journal.backup_dir.as_path())),
+                ("journal.prev_dir", journal.prev_dir.as_deref()),
+            ] {
+                if let Some(p) = path {
+                    let norm = normalize_path(p)?;
+                    reject_overlap("dry_run shadow_dir", &shadow_norm, name, &norm)?;
+                }
             }
         }
 
@@ -1215,23 +1302,23 @@ impl<'a> MigrationRunner<'a> {
             current_plan_digest,
         );
 
-        let should_run_preflight = if mode == RunMode::Commit
-            && self.policies.validate_with_dry_run_first
-        {
-            if resume_mode == ResumeMode::Resumable && self.shadow_dir.join(SENTINEL_FILE).exists()
-            {
-                !sentinel_matches(self.shadow_dir, &expected_sentinel)?
+        let should_run_preflight =
+            if mode == RunMode::Commit && self.policies.validate_with_dry_run_first {
+                if resume_mode == ResumeMode::Resumable
+                    && path_exists(&self.shadow_dir.join(SENTINEL_FILE), "shadow sentinel")?
+                {
+                    !sentinel_matches(self.shadow_dir, &expected_sentinel)?
+                } else {
+                    true
+                }
             } else {
-                true
-            }
-        } else {
-            false
-        };
+                false
+            };
 
         if should_run_preflight {
             let dry_shadow_dir = create_unique_staging_dir(self.shadow_dir, "dry-run")?;
             let _dry_guard = RemoveDirGuard(dry_shadow_dir.clone());
-            validate_distinct_non_overlapping_paths(
+            let _ = validate_distinct_non_overlapping_paths(
                 &source_path,
                 &dry_shadow_dir,
                 self.backup_dir,
@@ -2145,6 +2232,7 @@ fn validate_target_map_size(target_map_size: Option<usize>) -> Result<(), Migrat
     Ok(())
 }
 
+#[cfg(unix)]
 fn nearest_existing_ancestor(path: &Path) -> &Path {
     let mut probe = path;
     while !probe.exists() {
@@ -2504,7 +2592,7 @@ fn prepare_shadow(
     expected_sentinel: &str,
 ) -> Result<bool, MigrationError> {
     let sentinel = shadow_dir.join(SENTINEL_FILE);
-    if shadow_dir.exists() {
+    if path_exists(shadow_dir, "shadow dir")? {
         if resume_mode == ResumeMode::Resumable && sentinel_matches(shadow_dir, expected_sentinel)?
         {
             return Ok(true);
@@ -2520,30 +2608,35 @@ fn prepare_shadow(
     Ok(false)
 }
 
+fn reject_overlap(
+    name_a: &str,
+    path_a: &Path,
+    name_b: &str,
+    path_b: &Path,
+) -> Result<(), MigrationError> {
+    if path_a == path_b || path_a.starts_with(path_b) || path_b.starts_with(path_a) {
+        return Err(MigrationError::Validation(format!(
+            "migration paths must be distinct and non-overlapping: {name_a}={} overlaps {name_b}={}",
+            path_a.display(),
+            path_b.display()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_distinct_non_overlapping_paths(
     source_dir: &Path,
     shadow_dir: &Path,
     backup_dir: &Path,
-) -> Result<(), MigrationError> {
+) -> Result<(PathBuf, PathBuf, PathBuf), MigrationError> {
     let source_norm = normalize_path(source_dir)?;
     let shadow_norm = normalize_path(shadow_dir)?;
     let backup_norm = normalize_path(backup_dir)?;
 
-    let pairs = [
-        ("source_dir", &source_norm, "shadow_dir", &shadow_norm),
-        ("source_dir", &source_norm, "backup_dir", &backup_norm),
-        ("shadow_dir", &shadow_norm, "backup_dir", &backup_norm),
-    ];
-    for (name_a, path_a, name_b, path_b) in pairs {
-        if path_a == path_b || path_a.starts_with(path_b) || path_b.starts_with(path_a) {
-            return Err(MigrationError::Validation(format!(
-                "migration paths must be distinct and non-overlapping: {name_a}={} overlaps {name_b}={}",
-                path_a.display(),
-                path_b.display()
-            )));
-        }
-    }
-    Ok(())
+    reject_overlap("source_dir", &source_norm, "shadow_dir", &shadow_norm)?;
+    reject_overlap("source_dir", &source_norm, "backup_dir", &backup_norm)?;
+    reject_overlap("shadow_dir", &shadow_norm, "backup_dir", &backup_norm)?;
+    Ok((source_norm, shadow_norm, backup_norm))
 }
 
 fn canonicalize_symlink_target(path: &Path) -> Result<PathBuf, MigrationError> {
@@ -2589,12 +2682,20 @@ fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
                 }
                 resolved.pop();
             }
+            Component::Prefix(prefix) => {
+                resolved.push(prefix.as_os_str());
+            }
             other => {
                 resolved.push(other.as_os_str());
-                if let Ok(meta) = fs::symlink_metadata(&resolved)
-                    && meta.file_type().is_symlink()
-                {
-                    resolved = canonicalize_symlink_target(&resolved)?;
+                if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                    resolved = if meta.file_type().is_symlink() {
+                        canonicalize_symlink_target(&resolved)?
+                    } else {
+                        fs::canonicalize(&resolved).map_err(|source| MigrationError::Io {
+                            context: format!("failed to canonicalize path {}", resolved.display()),
+                            source,
+                        })?
+                    };
                 }
             }
         }
@@ -2612,22 +2713,26 @@ fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
     Ok(resolved)
 }
 
-fn required_journal_path(source_dir: &Path) -> Result<PathBuf, MigrationError> {
-    let canonical = normalize_path(source_dir)?;
-    migration_cutover_journal_path(&canonical).ok_or_else(|| {
+fn required_journal_path_normalized(canonical_source: &Path) -> Result<PathBuf, MigrationError> {
+    migration_cutover_journal_path(canonical_source).ok_or_else(|| {
         MigrationError::Validation(format!(
             "source dir {} must have a final path component",
-            canonical.display()
+            canonical_source.display()
         ))
     })
 }
 
-fn acquire_migration_lock(source_dir: &Path) -> Result<File, MigrationError> {
+#[cfg(test)]
+fn required_journal_path(source_dir: &Path) -> Result<PathBuf, MigrationError> {
     let canonical = normalize_path(source_dir)?;
-    let lock_path = migration_lock_path(&canonical).ok_or_else(|| {
+    required_journal_path_normalized(&canonical)
+}
+
+fn acquire_migration_lock_normalized(canonical_source: &Path) -> Result<File, MigrationError> {
+    let lock_path = migration_lock_path(canonical_source).ok_or_else(|| {
         MigrationError::Validation(format!(
             "source dir {} must have a final path component",
-            canonical.display()
+            canonical_source.display()
         ))
     })?;
     let file = OpenOptions::new()
@@ -2686,38 +2791,50 @@ fn open_recovery_env(dir: &Path) -> Result<(Env<WithoutTls>, OpenEnvHandle), Mig
     open_recovery_env_guarded(dir, DEFAULT_LMDB_MAX_DBS).map_err(lmdb_err_to_migration_err)
 }
 
+fn close_recovery_env(env: Env<WithoutTls>, _guard: OpenEnvHandle) {
+    env.prepare_for_closing().wait();
+}
+
+fn with_audit_db_write<F>(
+    env: &Env<WithoutTls>,
+    op_label: &'static str,
+    f: F,
+) -> Result<(), MigrationError>
+where
+    F: FnOnce(Database<Bytes, Bytes>, &mut heed::RwTxn<'_>) -> Result<(), MigrationError>,
+{
+    let mut wtxn = env.write_txn().map_err(heed_err(|| {
+        format!("failed to open {op_label} write transaction")
+    }))?;
+    let audit_db: Database<Bytes, Bytes> = env
+        .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
+        .map_err(heed_err(|| {
+            format!("failed to open migration audit database for {op_label}")
+        }))?;
+    f(audit_db, &mut wtxn)?;
+    wtxn.commit()
+        .map_err(heed_err(|| format!("failed to commit {op_label}")))
+}
+
 fn write_audit_record(
     env: &Env<WithoutTls>,
     manifest: &MigrationManifest,
 ) -> Result<(), MigrationError> {
-    let mut wtxn = env
-        .write_txn()
-        .map_err(heed_err(|| "failed to open audit write transaction"))?;
-    let audit_db: Database<Bytes, Bytes> = env
-        .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-        .map_err(heed_err(|| "failed to create migration audit database"))?;
     let hash_hex = manifest.manifest_hash_hex();
-    audit_db
-        .put(&mut wtxn, AUDIT_KEY, hash_hex.as_bytes())
-        .map_err(heed_err(|| "failed to write migration audit record"))?;
-    wtxn.commit()
-        .map_err(heed_err(|| "failed to commit migration audit record"))
+    with_audit_db_write(env, "migration audit record", |audit_db, wtxn| {
+        audit_db
+            .put(wtxn, AUDIT_KEY, hash_hex.as_bytes())
+            .map_err(heed_err(|| "failed to write migration audit record"))
+    })
 }
 
 fn clear_checkpoint(env: &Env<WithoutTls>) -> Result<(), MigrationError> {
-    let mut wtxn = env.write_txn().map_err(heed_err(
-        || "failed to open write transaction to clear checkpoint",
-    ))?;
-    let audit_db: Database<Bytes, Bytes> = env
-        .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-        .map_err(heed_err(
-            || "failed to open migration audit database to clear checkpoint",
-        ))?;
-    audit_db
-        .delete(&mut wtxn, CHECKPOINT_KEY)
-        .map_err(heed_err(|| "failed to clear migration checkpoint"))?;
-    wtxn.commit()
-        .map_err(heed_err(|| "failed to commit checkpoint removal"))
+    with_audit_db_write(env, "checkpoint removal", |audit_db, wtxn| {
+        audit_db
+            .delete(wtxn, CHECKPOINT_KEY)
+            .map(|_| ())
+            .map_err(heed_err(|| "failed to clear migration checkpoint"))
+    })
 }
 
 fn verify_audit_record_in_txn(
@@ -2971,7 +3088,7 @@ fn cleanup_prev_and_journal(
 ) -> Result<(), MigrationError> {
     fsync_all_dirs(distinct_parents)?;
     if let Some(prev) = prev_dir
-        && prev.exists()
+        && path_exists(prev, "previous backup dir")?
     {
         fs::remove_dir_all(prev).map_err(io_err(|| {
             format!("failed to remove previous backup {}", prev.display())
@@ -3055,13 +3172,16 @@ fn atomic_promote(
     backup_dir: &Path,
     manifest_hash: [u8; 32],
 ) -> Result<(), MigrationError> {
-    let source_parent = parent_dir_or_dot(source_dir)?;
-    let backup_parent = parent_dir_or_dot(backup_dir)?;
-    let distinct_parents = distinct_parent_dirs(source_dir, shadow_dir, backup_dir)?;
-    let journal_path = required_journal_path(source_dir)?;
+    let source_norm = normalize_path(source_dir)?;
+    let shadow_norm = normalize_path(shadow_dir)?;
+    let backup_norm = normalize_path(backup_dir)?;
+    let source_parent = parent_dir_or_dot(&source_norm)?;
+    let backup_parent = parent_dir_or_dot(&backup_norm)?;
+    let distinct_parents = distinct_parent_dirs(&source_norm, &shadow_norm, &backup_norm)?;
+    let journal_path = required_journal_path_normalized(&source_norm)?;
 
-    let backup_prev = if backup_dir.exists() {
-        Some(sibling_staging_path(backup_dir, "prev")?)
+    let backup_prev = if path_exists(backup_dir, "backup dir")? {
+        Some(sibling_staging_path(&backup_norm, "prev")?)
     } else {
         None
     };
@@ -3149,14 +3269,15 @@ fn sibling_staging_path(target: &Path, label: &str) -> Result<PathBuf, Migration
             target.display()
         ))
     })?;
+    let bounded = bounded_meta_basename(file_name);
     let pid = std::process::id();
     for _ in 0..16 {
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
         let mut candidate_name = std::ffi::OsString::from(".");
-        candidate_name.push(file_name);
+        candidate_name.push(&bounded);
         candidate_name.push(format!(".{label}.{pid}.{nonce}"));
         let candidate = target.with_file_name(candidate_name);
-        if fs::symlink_metadata(&candidate).is_err() {
+        if !path_exists(&candidate, "staging candidate")? {
             return Ok(candidate);
         }
     }
@@ -3200,11 +3321,12 @@ fn write_manifest_files_to_shadow(
 
     let source_history_path = source_dir.join(MANIFEST_HISTORY_FILE);
     let mut history_bytes = read_bounded_manifest_history(&source_history_path)?;
-    if history_bytes
-        .len()
-        .saturating_add(body.len())
-        .saturating_add(5)
-        > MAX_CONTROL_FILE_BYTES as usize
+    while !history_bytes.is_empty()
+        && history_bytes
+            .len()
+            .saturating_add(body.len())
+            .saturating_add(5)
+            > MAX_CONTROL_FILE_BYTES as usize
     {
         history_bytes = trim_history_tail(&history_bytes);
     }
@@ -3213,43 +3335,48 @@ fn write_manifest_files_to_shadow(
     write_atomic(&shadow_dir.join(MANIFEST_HISTORY_FILE), &history_bytes)
 }
 
-fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError> {
-    use std::io::{Seek, SeekFrom};
-
+fn open_bounded_regular_file(
+    path: &Path,
+    label: &str,
+    allow_missing: bool,
+) -> Result<Option<(File, u64)>, MigrationError> {
     let sym_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
         Err(source) => {
             return Err(MigrationError::Io {
-                context: format!(
-                    "failed to stat existing manifest history {}",
-                    path.display()
-                ),
+                context: format!("failed to stat {label} {}", path.display()),
                 source,
             });
         }
     };
     if !sym_meta.file_type().is_file() {
         return Err(MigrationError::Validation(format!(
-            "manifest history {} is not a regular file",
+            "{label} {} is not a regular file",
             path.display()
         )));
     }
-    let mut file = File::open(path).map_err(io_err(|| {
-        format!(
-            "failed to read existing manifest history {}",
-            path.display()
-        )
+    let file = File::open(path).map_err(io_err(|| {
+        format!("failed to read {label} {}", path.display())
     }))?;
     let len = file
         .metadata()
         .map_err(io_err(|| {
-            format!(
-                "failed to stat existing manifest history {}",
-                path.display()
-            )
+            format!("failed to stat {label} {}", path.display())
         }))?
         .len();
+    Ok(Some((file, len)))
+}
+
+fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError> {
+    use std::io::{Seek, SeekFrom};
+
+    let Some((mut file, len)) = open_bounded_regular_file(path, "existing manifest history", true)?
+    else {
+        return Ok(Vec::new());
+    };
     if len <= MAX_CONTROL_FILE_BYTES {
         let mut buf = Vec::with_capacity(len as usize);
         file.take(MAX_CONTROL_FILE_BYTES.saturating_add(1))
@@ -3403,48 +3530,17 @@ fn escape_manifest_value(input: &str) -> String {
 
 #[cfg(unix)]
 fn escape_path_value(path: &Path) -> Result<String, MigrationError> {
+    use std::fmt::Write as _;
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        match b {
-            b'%' | b',' | b'=' | b'\n' | b'\r' | b'\0' => {
-                let _ = write!(&mut out, "%{b:02X}");
-                idx += 1;
-            }
-            b if b.is_ascii() => {
-                out.push(b);
-                idx += 1;
-            }
-            _ => {
-                // Emit valid UTF-8 characters verbatim so existing UTF-8 paths serialize
-                // bit-for-bit identically to `escape_manifest_value` (preserving manifest_hash).
-                let tail = &bytes[idx..];
-                let valid_prefix = match std::str::from_utf8(tail) {
-                    Ok(s) => s,
-                    Err(err) if err.valid_up_to() > 0 => {
-                        std::str::from_utf8(&tail[..err.valid_up_to()])
-                            .unwrap_or_else(|_| unreachable!("valid_up_to is valid utf8"))
-                    }
-                    Err(_) => {
-                        let _ = write!(&mut out, "%{b:02X}");
-                        idx += 1;
-                        continue;
-                    }
-                };
-                let ch_len = valid_prefix
-                    .chars()
-                    .next()
-                    .expect("non-empty valid prefix")
-                    .len_utf8();
-                out.extend_from_slice(&tail[..ch_len]);
-                idx += ch_len;
-            }
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(&escape_manifest_value(chunk.valid()));
+        for &b in chunk.invalid() {
+            let _ = write!(&mut out, "%{b:02X}");
         }
     }
-    Ok(String::from_utf8(out).unwrap_or_else(|_| unreachable!("escaped path value is valid utf8")))
+    Ok(out)
 }
 
 #[cfg(not(unix))]
@@ -3665,37 +3761,31 @@ fn plan_digest(plan: &[MigrationStep]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn parent_dir_or_dot(path: &Path) -> Result<&Path, MigrationError> {
-    let Some(parent) = path.parent() else {
-        return Err(MigrationError::Validation(format!(
-            "path {} has no parent directory",
-            path.display()
-        )));
-    };
-    if parent.as_os_str().is_empty() {
-        Ok(Path::new("."))
-    } else {
-        Ok(parent)
+fn path_exists(path: &Path, label: &str) -> Result<bool, MigrationError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(MigrationError::Io {
+            context: format!("failed to stat {label} {}", path.display()),
+            source,
+        }),
     }
 }
 
+fn parent_dir_or_dot(path: &Path) -> Result<&Path, MigrationError> {
+    crate::parent_dir_or_dot(path).map_err(lmdb_err_to_migration_err)
+}
+
 fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, MigrationError> {
-    let file = File::open(path).map_err(io_err(|| {
-        format!("failed to read {label} {}", path.display())
-    }))?;
-    let len = file
-        .metadata()
-        .map_err(io_err(|| {
-            format!("failed to stat {label} {}", path.display())
-        }))?
-        .len();
+    let (file, len) = open_bounded_regular_file(path, label, false)?
+        .unwrap_or_else(|| unreachable!("allow_missing=false always returns Some"));
     if len > MAX_CONTROL_FILE_BYTES {
         return Err(MigrationError::Validation(format!(
             "{label} {} exceeds maximum size ({len} > {MAX_CONTROL_FILE_BYTES} bytes)",
             path.display()
         )));
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(len as usize);
     file.take(MAX_CONTROL_FILE_BYTES.saturating_add(1))
         .read_to_string(&mut out)
         .map_err(io_err(|| {
@@ -3722,29 +3812,13 @@ fn remove_file_if_exists(path: &Path, label: &str) -> Result<(), MigrationError>
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
-    let parent = parent_dir_or_dot(path)?;
-    let (tmp_path, mut file) = create_unique_temp_file(path).map_err(lmdb_err_to_migration_err)?;
-    let result = (|| -> Result<(), MigrationError> {
-        file.write_all(bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(io_err(|| {
-                format!("failed to write temp file {}", tmp_path.display())
-            }))?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(io_err(|| {
-            format!(
-                "failed to rename {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
-        }))?;
-        fsync_dir(parent)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    result
+    write_file_atomically(path, "migration artifact", |tmp_path, file| {
+        file.write_all(bytes).map_err(|source| LmdbError::Io {
+            context: format!("failed to write temp file {}", tmp_path.display()),
+            source,
+        })
+    })
+    .map_err(lmdb_err_to_migration_err)
 }
 
 fn fsync_dir(path: &Path) -> Result<(), MigrationError> {
@@ -3945,5 +4019,91 @@ mod tests {
 
         let trimmed = read_bounded_manifest_history(&huge_path).expect("read trimmed");
         assert_eq!(trimmed, b"final-entry\n---\n");
+    }
+
+    #[test]
+    fn write_manifest_files_to_shadow_loops_trim_to_enforce_max_control_file_bytes() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-history-loop-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        let source_dir = root.join("live");
+        let shadow_dir = root.join("shadow");
+        fs::create_dir_all(&source_dir).expect("create source");
+        fs::create_dir_all(&shadow_dir).expect("create shadow");
+
+        // Seed history just below MAX_CONTROL_FILE_BYTES starting with a tiny 10-byte entry
+        // so a single trim would leave history + new manifest > MAX_CONTROL_FILE_BYTES.
+        let mut seeded = b"tiny-head\n---\n".to_vec();
+        let block = vec![b'a'; 1024 * 1024];
+        for _ in 0..15 {
+            seeded.extend_from_slice(&block);
+            seeded.extend_from_slice(b"\n---\n");
+        }
+        let pad_len = (MAX_CONTROL_FILE_BYTES as usize) - seeded.len() - 16;
+        seeded.extend(std::iter::repeat_n(b'b', pad_len));
+        seeded.extend_from_slice(b"\n---\n");
+        assert!(seeded.len() <= MAX_CONTROL_FILE_BYTES as usize);
+        fs::write(source_dir.join(MANIFEST_HISTORY_FILE), &seeded).expect("seed history");
+
+        let mut manifest = MigrationManifest {
+            source_epoch: 1,
+            target_epoch: 2,
+            source_path: source_dir.clone(),
+            database_name: "ts".to_string(),
+            series_keys: vec!["series-alpha".to_string(), "series-beta".to_string()],
+            output_series_keys: vec!["series-alpha".to_string(), "series-beta".to_string()],
+            records_in: 10,
+            records_out: 10,
+            lossy: false,
+            source_fingerprint: [1; 32],
+            codec_in_fingerprint: [2; 32],
+            codec_out_fingerprint: [3; 32],
+            manifest_hash: [0; 32],
+            auth_tag: ManifestAuthTag(vec![0xAA; 64]),
+        };
+        manifest.manifest_hash = manifest_hash(&manifest).expect("hash");
+
+        write_manifest_files_to_shadow(&source_dir, &shadow_dir, &manifest)
+            .expect("write manifest + bounded history");
+        let written_len = fs::metadata(shadow_dir.join(MANIFEST_HISTORY_FILE))
+            .expect("stat written history")
+            .len();
+        assert!(
+            written_len <= MAX_CONTROL_FILE_BYTES,
+            "history length {written_len} exceeded MAX_CONTROL_FILE_BYTES ({MAX_CONTROL_FILE_BYTES})"
+        );
+    }
+
+    #[test]
+    fn read_bounded_utf8_file_rejects_directory_and_symlink() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-regular-file-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        fs::create_dir_all(&root).expect("create root");
+
+        let dir_target = root.join("as_dir");
+        fs::create_dir(&dir_target).expect("create dir");
+        assert!(matches!(
+            read_bounded_utf8_file(&dir_target, "manifest"),
+            Err(MigrationError::Validation(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let real_file = root.join("real.txt");
+            let link_file = root.join("link.txt");
+            fs::write(&real_file, b"hello").expect("write real");
+            std::os::unix::fs::symlink(&real_file, &link_file).expect("create symlink");
+            assert!(matches!(
+                read_bounded_utf8_file(&link_file, "manifest"),
+                Err(MigrationError::Validation(_))
+            ));
+        }
     }
 }

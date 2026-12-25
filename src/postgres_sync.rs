@@ -19,7 +19,7 @@ use futures_core::Stream;
 use tokio::sync::mpsc;
 use tokio::task;
 
-use crate::{LmdbError, LmdbTimeseriesStore, validate_series_key};
+use crate::{LmdbError, LmdbTimeseriesStore, sanitize_for_log, validate_series_key};
 
 /// Default maximum number of rows sent per PostgreSQL `INSERT` or streaming
 /// restore batch.
@@ -116,11 +116,12 @@ fn spawn_sync_producer(
     let handle = BlockingHandle::spawn(
         "spawn_blocking sync producer join failed",
         move |cancelled| {
-            produce_sync_chunks(
+            produce_sync_chunks_with_limit(
                 &store,
                 series_key.as_str(),
                 chunk_size,
                 max_chunk_bytes,
+                MAX_POSTGRES_CHUNK_BYTES,
                 &tx,
                 cancelled.as_ref(),
             )
@@ -265,62 +266,129 @@ pub async fn sync_series_to_postgres(
             source,
         })?;
 
-    tx.execute(
-        "SELECT pg_advisory_xact_lock(hashtextextended(COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2, 0))",
-        &[&table, &series_key],
-    )
-    .await
-    .map_err(|source| LmdbError::Postgres {
-        context: "postgres advisory lock failed".to_string(),
-        source,
-    })?;
-
-    let exists_sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE series_key = $1)");
-    let row = tx
-        .query_one(exists_sql.as_str(), &[&series_key])
+    let sync_outcome = async {
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2, 0))",
+            &[&table, &series_key],
+        )
         .await
         .map_err(|source| LmdbError::Postgres {
-            context: "postgres check existing series failed".to_string(),
+            context: "postgres advisory lock failed".to_string(),
             source,
         })?;
-    let remote_exists: bool = row.try_get(0).map_err(|source| LmdbError::Postgres {
-        context: "postgres decode exists flag failed".to_string(),
-        source,
-    })?;
 
-    let (producer_handle, mut producer_rx) =
-        spawn_sync_producer(store, series_key.clone(), chunk_size, max_chunk_bytes);
+        let exists_sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE series_key = $1)");
+        let row = tx
+            .query_one(exists_sql.as_str(), &[&series_key])
+            .await
+            .map_err(|source| LmdbError::Postgres {
+                context: "postgres check existing series failed".to_string(),
+                source,
+            })?;
+        let remote_exists: bool = row.try_get(0).map_err(|source| LmdbError::Postgres {
+            context: "postgres decode exists flag failed".to_string(),
+            source,
+        })?;
 
-    match producer_rx.recv().await {
-        Some(SyncStreamMsg::Preflight(true)) => {}
-        Some(SyncStreamMsg::Preflight(false)) => {
-            drop(producer_rx);
-            producer_handle.finish().await?;
-            if !remote_exists {
-                return Ok(0);
+        let (producer_handle, mut producer_rx) =
+            spawn_sync_producer(store, series_key.clone(), chunk_size, max_chunk_bytes);
+
+        let stream_res = consume_sync_producer(
+            &tx,
+            &table,
+            &series_key,
+            remote_exists,
+            config.allow_empty_overwrite,
+            &mut producer_rx,
+        )
+        .await;
+
+        drop(producer_rx);
+        let producer_total = producer_handle.finish().await;
+        match stream_res {
+            Ok(Some(inserted_rows)) => {
+                let producer_total = producer_total?;
+                if inserted_rows != producer_total {
+                    return Err(LmdbError::Validation(format!(
+                        "sync row count mismatch: inserted={inserted_rows}, produced={producer_total}"
+                    )));
+                }
+                Ok(Some(inserted_rows))
             }
-            if !config.allow_empty_overwrite {
-                return Err(LmdbError::Validation(EMPTY_OVERWRITE_ERR.to_string()));
+            Ok(None) => {
+                producer_total?;
+                Ok(None)
             }
-            delete_series_rows(&tx, &table, &series_key).await?;
+            Err((err, prefer_producer_err)) => {
+                if prefer_producer_err
+                    && let Err(prod_err) = producer_total
+                {
+                    return Err(prod_err);
+                }
+                Err(err)
+            }
+        }
+    }
+    .await;
+
+    match sync_outcome {
+        Ok(Some(inserted_rows)) => {
             tx.commit().await.map_err(|source| LmdbError::Postgres {
                 context: "postgres tx commit failed".to_string(),
                 source,
             })?;
-            return Ok(0);
+            Ok(inserted_rows)
+        }
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            Ok(0)
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+async fn consume_sync_producer(
+    tx: &tokio_postgres::Transaction<'_>,
+    table: &str,
+    series_key: &str,
+    remote_exists: bool,
+    allow_empty_overwrite: bool,
+    producer_rx: &mut mpsc::Receiver<SyncStreamMsg>,
+) -> Result<Option<usize>, (LmdbError, bool)> {
+    match producer_rx.recv().await {
+        Some(SyncStreamMsg::Preflight(true)) => {}
+        Some(SyncStreamMsg::Preflight(false)) => {
+            if !remote_exists {
+                return Ok(None);
+            }
+            if !allow_empty_overwrite {
+                return Err((
+                    LmdbError::Validation(EMPTY_OVERWRITE_ERR.to_string()),
+                    false,
+                ));
+            }
+            delete_series_rows(tx, table, series_key)
+                .await
+                .map_err(|e| (e, false))?;
+            return Ok(Some(0));
         }
         None => {
-            drop(producer_rx);
-            producer_handle.finish().await?;
-            return Err(LmdbError::Validation(
-                "sync producer ended before preflight: channel closed".to_string(),
+            return Err((
+                LmdbError::Validation(
+                    "sync producer ended before preflight: channel closed".to_string(),
+                ),
+                true,
             ));
         }
         Some(_) => {
-            drop(producer_rx);
-            producer_handle.finish().await?;
-            return Err(LmdbError::Validation(
-                "sync producer ended before preflight: unexpected stream message".to_string(),
+            return Err((
+                LmdbError::Validation(
+                    "sync producer ended before preflight: unexpected stream message".to_string(),
+                ),
+                true,
             ));
         }
     }
@@ -330,102 +398,92 @@ pub async fn sync_series_to_postgres(
     // executing a rollback-only DELETE statement.
     let mut next_msg = producer_rx.recv().await;
     if next_msg.is_none() {
-        drop(producer_rx);
-        producer_handle.finish().await?;
-        return Err(LmdbError::Validation(
-            "sync producer terminated before sending finish sentinel".to_string(),
+        return Err((
+            LmdbError::Validation(
+                "sync producer terminated before sending finish sentinel".to_string(),
+            ),
+            true,
         ));
     }
 
-    if let Err(err) = delete_series_rows(&tx, &table, &series_key).await {
-        drop(producer_rx);
-        let _ = producer_handle.finish().await;
-        return Err(err);
-    }
+    delete_series_rows(tx, table, series_key)
+        .await
+        .map_err(|e| (e, false))?;
 
     let insert_sql = format!(
         "INSERT INTO {table} (series_key, timestamp_ms, payload) SELECT $1, item.timestamp_ms, item.payload FROM unnest($2::bigint[], $3::bytea[]) AS item(timestamp_ms, payload)"
     );
-    let insert_stmt = match tx.prepare(insert_sql.as_str()).await {
-        Ok(stmt) => stmt,
-        Err(source) => {
-            drop(producer_rx);
-            let _ = producer_handle.finish().await;
-            return Err(LmdbError::Postgres {
+    let insert_stmt = tx.prepare(insert_sql.as_str()).await.map_err(|source| {
+        (
+            LmdbError::Postgres {
                 context: "postgres prepare insert statement failed".to_string(),
                 source,
-            });
-        }
-    };
+            },
+            false,
+        )
+    })?;
 
-    let mut insert_err: Option<LmdbError> = None;
     let mut inserted_rows = 0_usize;
     let mut finished_total: Option<usize> = None;
     while let Some(msg) = next_msg {
         match msg {
             SyncStreamMsg::Chunk((timestamps, payloads)) => {
-                match tx
+                let affected = tx
                     .execute(&insert_stmt, &[&series_key, &timestamps, &payloads])
                     .await
-                {
-                    Ok(affected) => {
-                        let expected = timestamps.len() as u64;
-                        if affected != expected {
-                            insert_err = Some(LmdbError::Validation(format!(
-                                "postgres batch insert affected row mismatch: affected={affected}, expected={expected}"
-                            )));
-                            break;
-                        }
-                        inserted_rows = inserted_rows.saturating_add(timestamps.len());
-                    }
-                    Err(source) => {
-                        insert_err = Some(LmdbError::Postgres {
-                            context: "postgres batch insert failed".to_string(),
-                            source,
-                        });
-                        break;
-                    }
+                    .map_err(|source| {
+                        (
+                            LmdbError::Postgres {
+                                context: "postgres batch insert failed".to_string(),
+                                source,
+                            },
+                            false,
+                        )
+                    })?;
+                let expected = timestamps.len() as u64;
+                if affected != expected {
+                    return Err((
+                        LmdbError::Validation(format!(
+                            "postgres batch insert affected row mismatch: affected={affected}, expected={expected}"
+                        )),
+                        false,
+                    ));
                 }
+                inserted_rows = inserted_rows.saturating_add(timestamps.len());
             }
             SyncStreamMsg::Finish(total_rows) => {
                 finished_total = Some(total_rows);
                 break;
             }
             SyncStreamMsg::Preflight(_) => {
-                insert_err = Some(LmdbError::Validation(
-                    "unexpected duplicate sync preflight message".to_string(),
+                return Err((
+                    LmdbError::Validation(
+                        "unexpected duplicate sync preflight message".to_string(),
+                    ),
+                    false,
                 ));
-                break;
             }
         }
         next_msg = producer_rx.recv().await;
     }
 
-    drop(producer_rx);
-    let producer_total = producer_handle.finish().await;
-    if let Some(err) = insert_err {
-        return Err(err);
-    }
-    let producer_total = producer_total?;
     let Some(finished_total) = finished_total else {
-        return Err(LmdbError::Validation(
-            "sync producer terminated before sending finish sentinel".to_string(),
+        return Err((
+            LmdbError::Validation(
+                "sync producer terminated before sending finish sentinel".to_string(),
+            ),
+            true,
         ));
     };
-    if finished_total != producer_total || inserted_rows != finished_total {
-        return Err(LmdbError::Validation(format!(
-            "sync row count mismatch: inserted={inserted_rows}, finished={finished_total}, produced={producer_total}"
-        )));
+    if inserted_rows != finished_total {
+        return Err((
+            LmdbError::Validation(format!(
+                "sync row count mismatch: inserted={inserted_rows}, finished={finished_total}"
+            )),
+            false,
+        ));
     }
-    if inserted_rows == 0 && remote_exists && !config.allow_empty_overwrite {
-        return Err(LmdbError::Validation(EMPTY_OVERWRITE_ERR.to_string()));
-    }
-
-    tx.commit().await.map_err(|source| LmdbError::Postgres {
-        context: "postgres tx commit failed".to_string(),
-        source,
-    })?;
-    Ok(inserted_rows)
+    Ok(Some(inserted_rows))
 }
 
 /// Restores `series_key` from PostgreSQL into LMDB inside a single atomic
@@ -436,7 +494,10 @@ pub async fn sync_series_to_postgres(
 /// Only `config.table_name` is validated strictly; `config.chunk_size` and
 /// `config.max_chunk_bytes` are clamped to `>= 1` and
 /// `1..=MAX_POSTGRES_CHUNK_BYTES` respectively. For strict config validation,
-/// prefer [`restore_series_from_postgres_streaming`].
+/// prefer [`restore_series_from_postgres_streaming`]. Returns the total number
+/// of input rows processed from PostgreSQL (which may exceed the final retained
+/// row count under [`crate::RotationPolicy::Circular`] or
+/// [`crate::RotationPolicy::MaxAgeMs`]).
 ///
 /// Acquiring LMDB's exclusive `RwTxn` is deferred until the first batch flushes
 /// (or end-of-stream is reached), and once acquired is held across the
@@ -479,7 +540,7 @@ pub async fn restore_series_from_postgres(
 /// any fetch error, decode error, or caller cancellation occurs before the
 /// explicit end-of-stream sentinel is received, or if the remote query returns
 /// zero rows while [`PostgresTimeseriesConfig::allow_empty_overwrite`] is
-/// `false`.
+/// `false`. Returns the total number of input rows processed from PostgreSQL.
 ///
 /// Production callers MUST configure PostgreSQL `statement_timeout` (and
 /// `lock_timeout`) and wrap calls in `tokio::time::timeout` so network stalls
@@ -538,6 +599,20 @@ async fn restore_from_client(
     .await
 }
 
+fn ensure_restore_writer<'a, F>(
+    writer: &'a mut Option<(BlockingHandle<usize>, mpsc::Sender<RestoreStreamMsg>)>,
+    spawn_writer: &mut Option<F>,
+) -> Option<&'a mpsc::Sender<RestoreStreamMsg>>
+where
+    F: FnOnce() -> (BlockingHandle<usize>, mpsc::Sender<RestoreStreamMsg>),
+{
+    if writer.is_none() {
+        let spawn = spawn_writer.take()?;
+        *writer = Some(spawn());
+    }
+    writer.as_ref().map(|(_, tx)| tx)
+}
+
 async fn stream_rows_to_restore<S, T, E>(
     chunk_size: usize,
     max_chunk_bytes: usize,
@@ -583,15 +658,9 @@ where
             ) {
                 let to_send = std::mem::take(&mut batch);
                 batch_bytes = 0;
-                let (_, tx) = match writer.take() {
-                    Some(w) => writer.insert(w),
-                    None => match spawn_writer.take() {
-                        Some(spawn) => writer.insert(spawn()),
-                        None => {
-                            writer_closed = true;
-                            break;
-                        }
-                    },
+                let Some(tx) = ensure_restore_writer(&mut writer, &mut spawn_writer) else {
+                    writer_closed = true;
+                    break;
                 };
                 if tx.send(RestoreStreamMsg::Batch(to_send)).await.is_err() {
                     writer_closed = true;
@@ -604,16 +673,10 @@ where
     }
 
     if fetch_err.is_none() && !writer_closed {
-        let (_, tx) = match writer.take() {
-            Some(w) => writer.insert(w),
-            None => match spawn_writer.take() {
-                Some(spawn) => writer.insert(spawn()),
-                None => {
-                    return Err(LmdbError::Validation(
-                        "streaming restore finished without starting writer".to_string(),
-                    ));
-                }
-            },
+        let Some(tx) = ensure_restore_writer(&mut writer, &mut spawn_writer) else {
+            return Err(LmdbError::Validation(
+                "streaming restore finished without starting writer".to_string(),
+            ));
         };
         let batch_ok = if batch.is_empty() {
             true
@@ -657,25 +720,6 @@ async fn delete_series_rows(
             source,
         })?;
     Ok(())
-}
-
-fn produce_sync_chunks(
-    store: &LmdbTimeseriesStore,
-    series_key: &str,
-    chunk_size: usize,
-    max_chunk_bytes: usize,
-    chunk_tx: &mpsc::Sender<SyncStreamMsg>,
-    cancelled: &AtomicBool,
-) -> Result<usize, LmdbError> {
-    produce_sync_chunks_with_limit(
-        store,
-        series_key,
-        chunk_size,
-        max_chunk_bytes,
-        MAX_POSTGRES_CHUNK_BYTES,
-        chunk_tx,
-        cancelled,
-    )
 }
 
 fn produce_sync_chunks_with_limit(
@@ -775,6 +819,12 @@ fn drive_restore_batches(
     mut batch_rx: mpsc::Receiver<RestoreStreamMsg>,
     cancelled: &AtomicBool,
 ) -> Result<usize, LmdbError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(LmdbError::Validation(format!(
+            "restore cancelled for series_key={}",
+            sanitize_for_log(series_key)
+        )));
+    }
     store.restore_series_from_batches(series_key, allow_empty_overwrite, |push_batch| {
         while let Some(msg) = batch_rx.blocking_recv() {
             if cancelled.load(Ordering::Acquire) {
@@ -852,7 +902,8 @@ fn quote_table_identifier(raw: &str) -> Result<String, LmdbError> {
     let parts = trimmed.split('.').collect::<Vec<_>>();
     if parts.len() > 2 {
         return Err(LmdbError::Validation(format!(
-            "invalid table identifier: {raw}"
+            "invalid table identifier: {}",
+            sanitize_for_log(raw)
         )));
     }
     let mut quoted = Vec::with_capacity(parts.len());
@@ -864,7 +915,8 @@ fn quote_table_identifier(raw: &str) -> Result<String, LmdbError> {
                 .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         {
             return Err(LmdbError::Validation(format!(
-                "invalid table identifier: {raw}"
+                "invalid table identifier: {}",
+                sanitize_for_log(raw)
             )));
         }
         quoted.push(format!("\"{part}\""));
@@ -887,9 +939,9 @@ mod tests {
 
     use super::{
         BlockingHandle, CancelOnDrop, MAX_POSTGRES_CHUNK_BYTES, PostgresTimeseriesConfig,
-        RestoreStreamMsg, SyncStreamMsg, drive_restore_batches, produce_sync_chunks,
-        produce_sync_chunks_with_limit, quote_table_identifier, row_wire_bytes, should_flush_chunk,
-        spawn_restore_writer, stream_rows_to_restore, validate_config,
+        RestoreStreamMsg, SyncStreamMsg, drive_restore_batches, produce_sync_chunks_with_limit,
+        quote_table_identifier, row_wire_bytes, should_flush_chunk, spawn_restore_writer,
+        stream_rows_to_restore, validate_config,
     };
     use crate::{DurabilityMode, LmdbError, LmdbTimeseriesStore, RotationPolicy, StoreConfig};
 
@@ -967,16 +1019,14 @@ mod tests {
         max_chunk_bytes: usize,
         expected_cap: usize,
     ) -> CollectedSyncChunks {
-        collect_sync_chunks_inner(expected_cap, |tx| {
-            produce_sync_chunks(
-                store,
-                key,
-                chunk_size,
-                max_chunk_bytes,
-                tx,
-                &AtomicBool::new(false),
-            )
-        })
+        collect_sync_chunks_with_limit(
+            store,
+            key,
+            chunk_size,
+            max_chunk_bytes,
+            MAX_POSTGRES_CHUNK_BYTES,
+            expected_cap,
+        )
     }
 
     fn collect_sync_chunks_with_limit(
@@ -1123,6 +1173,31 @@ mod tests {
                 "unexpected error for {name:?}: {msg}"
             );
         }
+
+        // Control characters in invalid table names must be hex-sanitized against log injection.
+        let injected = quote_table_identifier("bad\ntable")
+            .expect_err("newline table rejected")
+            .to_string();
+        assert!(
+            !injected.contains('\n'),
+            "unsanitized newline: {injected:?}"
+        );
+        assert!(injected.contains("0x"), "expected hex encoding: {injected}");
+    }
+
+    #[test]
+    fn drive_restore_batches_pre_cancelled_skips_write_txn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open_store(&dir, DurabilityMode::NoSync, None);
+        // Hold LMDB's exclusive write_txn on the current thread: if drive_restore_batches
+        // tried to acquire write_txn() when already cancelled, this single-threaded call
+        // would deadlock!
+        let _active_wtxn = store.env().write_txn().expect("hold write txn");
+        let (_tx, rx) = mpsc::channel(2);
+        let cancelled = AtomicBool::new(true);
+        let err = drive_restore_batches(&store, "pre_cancelled", false, rx, &cancelled)
+            .expect_err("pre-cancelled restore must fail immediately");
+        assert!(matches!(err, LmdbError::Validation(_)));
     }
 
     #[test]

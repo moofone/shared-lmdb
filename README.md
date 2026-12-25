@@ -149,7 +149,7 @@ Both `StoreConfig` and `MultiDbStoreConfig` default to `DurabilityMode::NoSync` 
 ### `postgres_sync` *(feature `postgres-sync`)*
 
 - Schema & sync: `ensure_timeseries_schema`, `sync_series_to_postgres` (canonical table OID `pg_advisory_xact_lock`, single-`RoTxn` preflight + streaming chunks)
-- Restore: `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Transaction::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready, `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability)
+- Restore: `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Client::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready, `CancelOnDrop` rollback, `force_sync()` under non-`Sync` durability)
 - Guardrails: verbatim `series_key` validation, `allow_empty_overwrite` (default `false`) enforced in **both** sync and restore directions
 
 ## Feature Flags
