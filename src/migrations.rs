@@ -654,8 +654,7 @@ fn probe_source_audit_matches(
         };
         Ok(raw == hex_lower(&expected_hash).as_bytes())
     })();
-    env.prepare_for_closing().wait();
-    drop(guard);
+    close_recovery_env(env, guard);
     match check_res {
         Ok(matched) => Ok(matched),
         Err(err) if is_invalid_env_error(&err) => Ok(false),
@@ -738,8 +737,7 @@ pub fn recover_interrupted_migration(
             SourceManifestProbe::MatchesJournal => {
                 let (env, guard) = open_recovery_env(source_dir)?;
                 let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
-                env.prepare_for_closing().wait();
-                drop(guard);
+                close_recovery_env(env, guard);
                 let verified = verified?;
                 if verified.manifest.manifest_hash != journal.manifest_hash {
                     return Err(MigrationError::Validation(
@@ -895,8 +893,7 @@ fn env_matches_journal(
         Err(err) => return Err(err),
     };
     let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
-    env.prepare_for_closing().wait();
-    drop(guard);
+    close_recovery_env(env, guard);
     match verified {
         Ok(v) => Ok(v.manifest.manifest_hash == expected_hash),
         Err(err) if is_artifact_mismatch_error(&err) => Ok(false),
@@ -1183,8 +1180,7 @@ impl<'a> MigrationRunner<'a> {
         // Re-verify after all cloned handles have closed to eliminate the TOCTOU write window.
         let (verify_env, verify_guard) = open_recovery_env(&source_path)?;
         let post_close_check = ensure_source_unmodified(&verify_env, snapshot_txn_id);
-        verify_env.prepare_for_closing().wait();
-        drop(verify_guard);
+        close_recovery_env(verify_env, verify_guard);
         post_close_check?;
 
         atomic_promote(
@@ -2785,6 +2781,10 @@ fn open_shadow_env(
 
 fn open_recovery_env(dir: &Path) -> Result<(Env<WithoutTls>, OpenEnvHandle), MigrationError> {
     open_recovery_env_guarded(dir, DEFAULT_LMDB_MAX_DBS).map_err(lmdb_err_to_migration_err)
+}
+
+fn close_recovery_env(env: Env<WithoutTls>, _guard: OpenEnvHandle) {
+    env.prepare_for_closing().wait();
 }
 
 fn with_audit_db_write<F>(
