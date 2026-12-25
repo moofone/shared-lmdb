@@ -29,12 +29,14 @@ use thiserror::Error;
 
 use crate::replication::{
     ActiveReplicatorState, ClusterMembership, CommitProof, CommittedBatch, CommittedRecord,
-    DEFAULT_MAX_FETCH_BATCH_BYTES, DurabilityPolicy, FetchOutcome, LeaderEpoch, LogHash, LogIndex,
-    PassiveReplicaState, PreparedRecord, ReplicaAck, ReplicaId, ReplicaReadiness, ReplicationError,
-    ReplicationTransport, SyncWatermark, ValidatedBatch, compute_record_hash,
-    is_passive_apply_eligible, same_record_identity, validate_commit_proof_with_policy,
-    validate_committed_batch, validate_committed_batch_with_membership, validate_fetch_next_link,
-    validate_fetch_watermark, validate_record_hash, validate_record_link,
+    DEFAULT_MAX_FETCH_BATCH_BYTES, DurabilityPolicy, FetchOutcome, InFlightCommitGuard,
+    LeaderEpoch, LogHash, LogIndex, PassiveReplicaState, PreparedRecord, ReplicaAck, ReplicaId,
+    ReplicaReadiness, ReplicationError, ReplicationTransport, SyncWatermark, ValidatedBatch,
+    compute_record_hash, is_passive_apply_eligible, same_record_identity,
+    validate_commit_proof_with_policy, validate_committed_batch,
+    validate_committed_batch_with_membership, validate_fetch_next_link, validate_fetch_watermark,
+    validate_membership_durability, validate_record_hash, validate_record_link,
+    validate_watermark_invariants,
 };
 use crate::{
     DurabilityMode, LmdbError, LmdbMultiDbReadTxn, LmdbMultiDbStore, LmdbMultiDbWriteTxn,
@@ -242,6 +244,11 @@ impl ReplicatedLmdbStore {
 
     /// Reads a single key from `db_name` after verifying persisted readiness
     /// allows serving reads via [`Self::ensure_read_eligible`].
+    ///
+    /// Note: this only checks sticky persisted error states (`Diverged` and
+    /// `OperatorRecoveryRequired`). Passive replicas serving reads should prefer
+    /// [`Self::read_as_passive`] so live `NotReady` / `Stale` states are also
+    /// rejected.
     pub fn read(
         &self,
         db_name: &str,
@@ -253,12 +260,56 @@ impl ReplicatedLmdbStore {
 
     /// Executes `f` inside a coherent read-only transaction after verifying
     /// persisted readiness allows serving reads via [`Self::ensure_read_eligible`].
+    ///
+    /// Note: this only checks sticky persisted error states (`Diverged` and
+    /// `OperatorRecoveryRequired`). Passive replicas serving reads should prefer
+    /// [`Self::read_transaction_as_passive`] so live `NotReady` / `Stale` states
+    /// are also rejected.
     pub fn read_transaction<T, F>(&self, f: F) -> Result<T, ReplicationStoreError>
     where
         F: FnOnce(&LmdbMultiDbReadTxn<'_>) -> Result<T, LmdbError>,
     {
         self.ensure_read_eligible()?;
         Ok(self.store.read_transaction(f)?)
+    }
+
+    /// Reads a single key from `db_name` after verifying both persisted readiness
+    /// and `passive`'s live state machine confirm
+    /// [`ReplicaReadiness::FreshReadReplica`].
+    pub fn read_as_passive(
+        &self,
+        passive: &PassiveReplicaState,
+        db_name: &str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, ReplicationStoreError> {
+        self.ensure_passive_read_eligible(passive)?;
+        Ok(self.store.read(db_name, key)?)
+    }
+
+    /// Executes `f` inside a coherent read-only transaction after verifying both
+    /// persisted readiness and `passive`'s live state machine confirm
+    /// [`ReplicaReadiness::FreshReadReplica`].
+    pub fn read_transaction_as_passive<T, F>(
+        &self,
+        passive: &PassiveReplicaState,
+        f: F,
+    ) -> Result<T, ReplicationStoreError>
+    where
+        F: FnOnce(&LmdbMultiDbReadTxn<'_>) -> Result<T, LmdbError>,
+    {
+        self.ensure_passive_read_eligible(passive)?;
+        Ok(self.store.read_transaction(f)?)
+    }
+
+    fn ensure_passive_read_eligible(
+        &self,
+        passive: &PassiveReplicaState,
+    ) -> Result<(), ReplicationStoreError> {
+        let readiness = self.effective_passive_readiness(passive)?;
+        if readiness != ReplicaReadiness::FreshReadReplica {
+            return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
+        }
+        Ok(())
     }
 
     /// Flushes committed LMDB pages to stable storage when the environment is
@@ -465,7 +516,7 @@ impl ReplicatedLmdbStore {
         durability_policy: DurabilityPolicy,
         membership: Option<ClusterMembership>,
     ) -> Result<ActiveReplicatorState, ReplicationStoreError> {
-        durability_policy.validate()?;
+        validate_membership_durability(durability_policy, membership.as_ref())?;
 
         let mut wtxn = self.env().write_txn().map_err(|source| LmdbError::Heed {
             context: "failed to open fence_active write txn".to_string(),
@@ -543,7 +594,7 @@ impl ReplicatedLmdbStore {
 
     /// Executes a single-transaction [`DurabilityPolicy::LocalOnly`] write:
     ///
-    /// 1. Acquires an RAII [`InFlightCommitGuard`](crate::replication::InFlightCommitGuard).
+    /// 1. Acquires an RAII [`InFlightCommitGuard`].
     /// 2. Calls non-mutating [`ActiveReplicatorState::prepare_payload`].
     /// 3. Runs `apply_domain`, appends the [`CommittedRecord`] to
     ///    [`REPL_LOG_DB_NAME`], and updates the persisted [`SyncWatermark`] in
@@ -574,7 +625,7 @@ impl ReplicatedLmdbStore {
         let prepared = active.prepare_payload(payload)?;
         let proof =
             CommitProof::local_only(prepared.leader_epoch, prepared.index, prepared.record_hash);
-        self.commit_prepared_with_guard(active, guard, prepared, proof, apply_domain)
+        self.commit_prepared_with_guard_atomic(active, guard, prepared, proof, apply_domain)
     }
 
     /// Phase 1 of two-phase active replication: validates active readiness and
@@ -602,13 +653,20 @@ impl ReplicatedLmdbStore {
         F: FnOnce(&mut LmdbMultiDbWriteTxn<'_>, &PreparedRecord) -> Result<(), LmdbError>,
     {
         let guard = active.begin_commit()?;
-        self.commit_prepared_with_guard(active, guard, prepared, proof, apply_domain)
+        self.commit_prepared_with_guard_atomic(active, guard, prepared, proof, apply_domain)
     }
 
-    fn commit_prepared_with_guard<F>(
+    /// Phase 2 of two-phase active replication using a pre-acquired
+    /// [`InFlightCommitGuard`], allowing commits admitted while
+    /// [`ReplicaReadiness::ActiveWriter`] to complete cleanly after transitioning
+    /// into draining or traffic-draining state.
+    ///
+    /// Returns [`ReplicationError::NotActiveWriter`] if `guard` does not belong
+    /// to `active`.
+    pub fn commit_prepared_with_guard_atomic<F>(
         &self,
         active: &mut ActiveReplicatorState,
-        _guard: crate::replication::InFlightCommitGuard,
+        guard: InFlightCommitGuard,
         prepared: PreparedRecord,
         proof: CommitProof,
         apply_domain: F,
@@ -616,8 +674,12 @@ impl ReplicatedLmdbStore {
     where
         F: FnOnce(&mut LmdbMultiDbWriteTxn<'_>, &PreparedRecord) -> Result<(), LmdbError>,
     {
+        if !guard.belongs_to(active) {
+            return Err(ReplicationError::NotActiveWriter.into());
+        }
         let target_watermark = active.validate_finalize_prepared(&prepared, &proof)?;
-        let encoded_record = encode_committed_record_parts(&prepared, &proof)?;
+        let encoded_record =
+            encode_committed_frame(&RecordFields::from_prepared(&prepared), &proof)?;
         let log_key = prepared.index.to_be_bytes();
         let staged_key = staged_meta_key(prepared.index);
         let active_epoch = active.leader_epoch();
@@ -627,24 +689,26 @@ impl ReplicatedLmdbStore {
             |wtxn| {
                 let meta = self.read_meta(wtxn)?;
                 if let Some(readiness) = meta.readiness.as_replica_readiness() {
-                    return Ok(Some(ReplicationError::ReplicaNotEligible { readiness }));
+                    return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                 }
                 if meta.highest_fenced_epoch > active_epoch {
-                    return Ok(Some(ReplicationError::StaleFence {
+                    return Err(ReplicationError::StaleFence {
                         current_epoch: meta.highest_fenced_epoch,
                         requested_epoch: active_epoch,
-                    }));
+                    }
+                    .into());
                 }
                 if meta.watermark.committed_index != active_wm.committed_index
                     || meta.watermark.applied_index != active_wm.applied_index
                     || meta.watermark.last_applied_hash != active_wm.last_applied_hash
                 {
-                    return Ok(Some(ReplicationError::WatermarkDiverged {
+                    return Err(ReplicationError::WatermarkDiverged {
                         local_index: meta.watermark.committed_index,
                         remote_index: active_wm.committed_index,
-                    }));
+                    }
+                    .into());
                 }
-                Ok(None)
+                Ok(())
             },
             |txn| apply_domain(txn, &prepared),
             |wtxn| {
@@ -717,6 +781,7 @@ impl ReplicatedLmdbStore {
             .into());
         }
 
+        let needs_epoch_update = prepared.leader_epoch > meta.highest_fenced_epoch;
         if let Some(raw) =
             self.meta_db
                 .get(&wtxn, &staged_key)
@@ -727,7 +792,18 @@ impl ReplicatedLmdbStore {
         {
             let existing = decode_prepared_record(raw, Some(prepared.index))?;
             if existing == *prepared {
-                drop(wtxn);
+                if needs_epoch_update {
+                    self.write_highest_fenced_epoch_rw(&mut wtxn, prepared.leader_epoch)?;
+                    wtxn.commit().map_err(|source| LmdbError::Heed {
+                        context: format!(
+                            "failed committing promised epoch update for staged proposal {}",
+                            prepared.index
+                        ),
+                        source,
+                    })?;
+                } else {
+                    drop(wtxn);
+                }
                 self.sync_if_needed()?;
                 return Ok(ack);
             }
@@ -739,6 +815,9 @@ impl ReplicatedLmdbStore {
             }
         }
 
+        if needs_epoch_update {
+            self.write_highest_fenced_epoch_rw(&mut wtxn, prepared.leader_epoch)?;
+        }
         self.meta_db
             .put(&mut wtxn, &staged_key, &encoded_prepared)
             .map_err(|source| LmdbError::Heed {
@@ -800,201 +879,221 @@ impl ReplicatedLmdbStore {
         };
         let staged_key = staged_meta_key(record.index);
         let log_key = record.index.to_be_bytes();
-        let encoded_record = encode_committed_record(record)?;
+        let encoded_record =
+            encode_committed_frame(&RecordFields::from_committed(record), &record.proof)?;
         let passive_readiness = passive.readiness();
         let passive_wm = passive.watermark();
 
         let mut apply_domain = Some(apply_domain);
-        let mut deferred_err: Option<ReplicationError> = None;
         let mut applied_new = false;
         let mut needs_sync = false;
         let mut meta_wm_after = SyncWatermark::default();
 
-        let txn_res = self.store.write_transaction(|txn| {
-            let should_apply = {
-                let wtxn = self.borrow_wtxn(txn)?;
-                let meta = self.read_meta(wtxn)?;
-                meta_wm_after = meta.watermark;
-                if let Some(readiness) = meta.readiness.as_replica_readiness() {
-                    deferred_err = Some(ReplicationError::ReplicaNotEligible { readiness });
-                    return Err(LmdbError::Conflict(
-                        "persisted readiness blocks confirm_staged_committed".to_string(),
-                    ));
-                }
-                if record.leader_epoch < meta.highest_fenced_epoch {
-                    deferred_err = Some(ReplicationError::LeaderEpochRegression {
-                        previous: meta.highest_fenced_epoch,
-                        actual: record.leader_epoch,
-                    });
-                    return Err(LmdbError::Conflict(
-                        "committed epoch regressed below persisted fenced epoch".to_string(),
-                    ));
-                }
-                match self
-                    .meta_db
-                    .get(wtxn, &staged_key)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed reading staged proposal {}", record.index),
-                        source,
-                    })? {
-                    Some(raw) => {
-                        let staged = decode_prepared_record(raw, Some(record.index))?;
-                        if !staged.matches_committed(record) {
-                            deferred_err = Some(ReplicationError::ConflictingRecord {
-                                index: record.index,
-                            });
-                            return Err(LmdbError::Conflict(
-                                "committed record conflicts with staged proposal".to_string(),
-                            ));
-                        }
-                        if !is_passive_apply_eligible(passive_readiness) {
-                            deferred_err = Some(ReplicationError::ReplicaNotEligible {
-                                readiness: passive_readiness,
-                            });
-                            return Err(LmdbError::Conflict(
-                                "passive readiness blocks confirm_staged_committed".to_string(),
-                            ));
-                        }
-                        if !passive_wm.is_fresh() {
-                            deferred_err = Some(ReplicationError::StaleLocalWatermark {
-                                committed_index: passive_wm.committed_index,
-                                applied_index: passive_wm.applied_index,
-                            });
-                            return Err(LmdbError::Conflict(
-                                "passive watermark is not fresh".to_string(),
-                            ));
-                        }
-                        if meta.watermark != passive_wm {
-                            deferred_err = Some(ReplicationError::WatermarkDiverged {
-                                local_index: meta.watermark.committed_index,
-                                remote_index: passive_wm.committed_index,
-                            });
-                            return Err(LmdbError::Conflict(
-                                "passive watermark disagrees with persisted LMDB watermark"
-                                    .to_string(),
-                            ));
-                        }
-                        let Some(expected_index) = passive_wm.committed_index.checked_add(1) else {
-                            deferred_err = Some(ReplicationError::LogIndexOverflow {
-                                index: passive_wm.committed_index,
-                            });
-                            return Err(LmdbError::Conflict("log index overflow".to_string()));
-                        };
-                        if let Err(err) = validate_record_link(
-                            record.leader_epoch,
-                            record.index,
-                            record.previous_hash,
-                            record.record_hash,
-                            record.writer_replica_id,
-                            &record.payload,
-                            expected_index,
-                            passive_wm.leader_epoch,
-                            passive_wm.last_applied_hash,
-                        ) {
-                            deferred_err = Some(err);
-                            return Err(LmdbError::Conflict(
-                                "committed record failed continuity check".to_string(),
-                            ));
-                        }
-                        true
+        self.store
+            .write_transaction_with_err::<(), ReplicationStoreError, _>(|txn| {
+                let (pre_meta, pre_staged) = {
+                    let wtxn = self.borrow_wtxn(txn)?;
+                    let meta = self.read_meta(wtxn)?;
+                    meta_wm_after = meta.watermark;
+                    if let Some(readiness) = meta.readiness.as_replica_readiness() {
+                        return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                     }
-                    None => {
-                        let Some(existing) = self.read_log_record_txn(wtxn, record.index)? else {
-                            return Err(LmdbError::Validation(format!(
-                                "no staged prepared record found for index {}",
-                                record.index
-                            )));
-                        };
-                        if !same_record_identity(&existing, record) {
-                            deferred_err = Some(ReplicationError::ConflictingRecord {
-                                index: record.index,
-                            });
-                            return Err(LmdbError::Conflict(
-                                "committed record conflicts with existing log entry".to_string(),
-                            ));
+                    if record.leader_epoch < meta.highest_fenced_epoch {
+                        return Err(ReplicationError::LeaderEpochRegression {
+                            previous: meta.highest_fenced_epoch,
+                            actual: record.leader_epoch,
                         }
-                        if !existing
-                            .proof
-                            .ack_replicas
-                            .is_superset(&record.proof.ack_replicas)
-                        {
-                            let merged_bytes = if record
+                        .into());
+                    }
+                    let pre_staged = match self
+                        .meta_db
+                        .get(wtxn, &staged_key)
+                        .map_err(|source| LmdbError::Heed {
+                            context: format!("failed reading staged proposal {}", record.index),
+                            source,
+                        })? {
+                        Some(raw) => {
+                            let staged = decode_prepared_record(raw, Some(record.index))?;
+                            if !staged.matches_committed(record) {
+                                return Err(ReplicationError::ConflictingRecord {
+                                    index: record.index,
+                                }
+                                .into());
+                            }
+                            if !is_passive_apply_eligible(passive_readiness) {
+                                return Err(ReplicationError::ReplicaNotEligible {
+                                    readiness: passive_readiness,
+                                }
+                                .into());
+                            }
+                            if !passive_wm.is_fresh() {
+                                return Err(ReplicationError::StaleLocalWatermark {
+                                    committed_index: passive_wm.committed_index,
+                                    applied_index: passive_wm.applied_index,
+                                }
+                                .into());
+                            }
+                            if meta.watermark != passive_wm {
+                                return Err(ReplicationError::WatermarkDiverged {
+                                    local_index: meta.watermark.committed_index,
+                                    remote_index: passive_wm.committed_index,
+                                }
+                                .into());
+                            }
+                            let expected_index = passive_wm.committed_index.checked_add(1).ok_or(
+                                ReplicationError::LogIndexOverflow {
+                                    index: passive_wm.committed_index,
+                                },
+                            )?;
+                            validate_record_link(
+                                record.leader_epoch,
+                                record.index,
+                                record.previous_hash,
+                                record.record_hash,
+                                record.writer_replica_id,
+                                &record.payload,
+                                expected_index,
+                                passive_wm.leader_epoch,
+                                passive_wm.last_applied_hash,
+                            )?;
+                            Some(raw.to_vec())
+                        }
+                        None => {
+                            if !is_passive_apply_eligible(passive_readiness) {
+                                return Err(ReplicationError::ReplicaNotEligible {
+                                    readiness: passive_readiness,
+                                }
+                                .into());
+                            }
+                            let Some(existing) = self.read_log_record_txn(wtxn, record.index)?
+                            else {
+                                if record.index < meta.min_retained_index
+                                    && record.index <= meta.watermark.committed_index
+                                {
+                                    return Err(LmdbError::Validation(format!(
+                                        "cannot idempotently verify committed record {}: compacted below min_retained_index {}",
+                                        record.index, meta.min_retained_index
+                                    ))
+                                    .into());
+                                }
+                                return Err(LmdbError::Validation(format!(
+                                    "no staged prepared record found for index {}",
+                                    record.index
+                                ))
+                                .into());
+                            };
+                            if !same_record_identity(&existing, record) {
+                                return Err(ReplicationError::ConflictingRecord {
+                                    index: record.index,
+                                }
+                                .into());
+                            }
+                            let merged_owned = if existing
+                                .proof
+                                .ack_replicas
+                                .is_superset(&record.proof.ack_replicas)
+                            {
+                                None
+                            } else if record
                                 .proof
                                 .ack_replicas
                                 .is_superset(&existing.proof.ack_replicas)
                             {
-                                None
+                                Some(None)
                             } else {
+                                let new_count = record
+                                    .proof
+                                    .ack_replicas
+                                    .difference(&existing.proof.ack_replicas)
+                                    .count();
+                                let merged_len = existing.proof.ack_replicas.len() + new_count;
+                                if u16::try_from(merged_len).is_err() {
+                                    return Err(ReplicationError::InvalidCommitProof {
+                                        index: record.index,
+                                        declared_count: u16::MAX,
+                                        actual_count: merged_len,
+                                    }
+                                    .into());
+                                }
                                 let mut merged_set = existing.proof.ack_replicas;
                                 merged_set.extend(&record.proof.ack_replicas);
-                                let merged_proof = match CommitProof::try_from_replica_set(
+                                let merged_proof = CommitProof::try_from_replica_set(
                                     record.leader_epoch,
                                     record.index,
                                     record.record_hash,
                                     merged_set,
-                                ) {
-                                    Ok(proof) => proof,
-                                    Err(err) => {
-                                        deferred_err = Some(err);
-                                        return Err(LmdbError::Conflict(
-                                            "merged commit proof exceeded u16::MAX".to_string(),
-                                        ));
-                                    }
-                                };
-                                Some(encode_committed_record_borrowed(record, &merged_proof)?)
+                                )?;
+                                Some(Some(encode_committed_frame(
+                                    &RecordFields::from_committed(record),
+                                    &merged_proof,
+                                )?))
                             };
-                            let bytes = merged_bytes.as_deref().unwrap_or(&encoded_record);
-                            self.log_db.put(wtxn, &log_key, bytes).map_err(|source| {
-                                LmdbError::Heed {
-                                    context: format!(
-                                        "failed merging acks into committed record {}",
-                                        record.index
-                                    ),
-                                    source,
-                                }
-                            })?;
-                            needs_sync = true;
+                            if let Some(maybe_owned) = merged_owned {
+                                let bytes = maybe_owned.as_deref().unwrap_or(&encoded_record);
+                                self.log_db.put(wtxn, &log_key, bytes).map_err(|source| {
+                                    LmdbError::Heed {
+                                        context: format!(
+                                            "failed merging acks into committed record {}",
+                                            record.index
+                                        ),
+                                        source,
+                                    }
+                                })?;
+                                needs_sync = true;
+                            }
+                            None
                         }
-                        false
+                    };
+                    (meta, pre_staged)
+                };
+
+                if let Some(expected_staged) = pre_staged {
+                    if let Some(f) = apply_domain.take() {
+                        f(txn, record)?;
                     }
+                    let wtxn = self.borrow_wtxn(txn)?;
+                    let post_meta = self.read_meta(wtxn)?;
+                    let post_staged =
+                        self.meta_db
+                            .get(wtxn, &staged_key)
+                            .map_err(|source| LmdbError::Heed {
+                                context: format!(
+                                    "failed verifying staged proposal {} after domain apply",
+                                    record.index
+                                ),
+                                source,
+                            })?;
+                    if post_meta != pre_meta || post_staged != Some(expected_staged.as_slice()) {
+                        return Err(LmdbError::Validation(format!(
+                            "domain callback must not mutate internal {REPL_META_DB_NAME} database"
+                        ))
+                        .into());
+                    }
+                    self.log_db
+                        .put(wtxn, &log_key, &encoded_record)
+                        .map_err(|source| LmdbError::Heed {
+                            context: format!("failed promoting committed record {}", record.index),
+                            source,
+                        })?;
+                    self.clear_staged_in_range_rw(wtxn, None, Some(record.index))?;
+                    self.write_watermark_rw(wtxn, target_watermark)?;
+                    meta_wm_after = target_watermark;
+                    applied_new = true;
+                    needs_sync = true;
                 }
-            };
-
-            if should_apply {
-                if let Some(f) = apply_domain.take() {
-                    f(txn, record)?;
-                }
-                let wtxn = self.borrow_wtxn(txn)?;
-                self.log_db
-                    .put(wtxn, &log_key, &encoded_record)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed promoting committed record {}", record.index),
-                        source,
-                    })?;
-                self.clear_staged_in_range_rw(wtxn, None, Some(record.index))?;
-                self.write_watermark_rw(wtxn, target_watermark)?;
-                meta_wm_after = target_watermark;
-                applied_new = true;
-                needs_sync = true;
-            }
-            Ok(())
-        });
-
-        if let Some(err) = deferred_err {
-            return Err(err.into());
-        }
-        txn_res?;
+                Ok(())
+            })?;
 
         if applied_new {
             self.sync_passive_after_commit(passive, target_watermark)?;
             passive.commit_persisted_state(target_watermark, ReplicaReadiness::FreshReadReplica);
-        } else if needs_sync {
-            self.sync_if_needed()?;
         } else if passive.watermark() == meta_wm_after
             && passive.readiness() == ReplicaReadiness::Stale
         {
             self.sync_passive_after_commit(passive, meta_wm_after)?;
             passive.commit_persisted_state(meta_wm_after, ReplicaReadiness::FreshReadReplica);
+        } else if needs_sync {
+            self.sync_if_needed()?;
         }
         Ok(())
     }
@@ -1034,7 +1133,12 @@ impl ReplicatedLmdbStore {
         let encoded_records = batch
             .records
             .iter()
-            .map(|r| Ok((r.index, encode_committed_record(r)?)))
+            .map(|r| {
+                Ok((
+                    r.index,
+                    encode_committed_frame(&RecordFields::from_committed(r), &r.proof)?,
+                ))
+            })
             .collect::<Result<Vec<_>, LmdbError>>()?;
         let passive_wm = passive.watermark();
         let first_epoch = batch.records.first().map(|r| r.leader_epoch);
@@ -1043,23 +1147,25 @@ impl ReplicatedLmdbStore {
             |wtxn| {
                 let meta = self.read_meta(wtxn)?;
                 if let Some(readiness) = meta.readiness.as_replica_readiness() {
-                    return Ok(Some(ReplicationError::ReplicaNotEligible { readiness }));
+                    return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                 }
                 if meta.watermark != passive_wm {
-                    return Ok(Some(ReplicationError::WatermarkDiverged {
+                    return Err(ReplicationError::WatermarkDiverged {
                         local_index: meta.watermark.committed_index,
                         remote_index: passive_wm.committed_index,
-                    }));
+                    }
+                    .into());
                 }
                 if let Some(epoch) = first_epoch
                     && epoch < meta.highest_fenced_epoch
                 {
-                    return Ok(Some(ReplicationError::LeaderEpochRegression {
+                    return Err(ReplicationError::LeaderEpochRegression {
                         previous: meta.highest_fenced_epoch,
                         actual: epoch,
-                    }));
+                    }
+                    .into());
                 }
-                Ok(None)
+                Ok(())
             },
             |txn| apply_domain(txn, &batch.records),
             |wtxn| {
@@ -1109,43 +1215,24 @@ impl ReplicatedLmdbStore {
         let clamped = min_retained_index.min(max_allowed);
         let new_min_retained = meta.min_retained_index.max(clamped);
 
-        let mut deleted = 0usize;
-        if new_min_retained > 0 {
+        let deleted = if new_min_retained > 0 {
             let end_key = new_min_retained.to_be_bytes();
-            let mut iter = self
-                .log_db
-                .remap_data_type::<DecodeIgnore>()
-                .range_mut(
-                    &mut wtxn,
-                    &(
-                        Bound::<&[u8]>::Unbounded,
-                        Bound::Excluded(end_key.as_slice()),
-                    ),
-                )
-                .map_err(|source| LmdbError::Heed {
-                    context: "failed opening log compaction cursor".to_string(),
-                    source,
-                })?;
-            while let Some(row) = iter.next() {
-                let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                    context: "failed reading log compaction entry".to_string(),
-                    source,
-                })?;
+            let range = (
+                Bound::<&[u8]>::Unbounded,
+                Bound::Excluded(end_key.as_slice()),
+            );
+            delete_range_with_guard(self.log_db, &mut wtxn, &range, "log compaction", |key| {
                 if key.len() != 8 {
                     return Err(LmdbError::Validation(format!(
                         "corrupt log key length {} during compaction",
                         key.len()
                     )));
                 }
-                // SAFETY: `key` is not referenced after `del_current`.
-                if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                    context: "failed deleting compacted log record".to_string(),
-                    source,
-                })? {
-                    deleted += 1;
-                }
-            }
-        }
+                Ok(true)
+            })?
+        } else {
+            0
+        };
 
         self.write_min_retained_index_rw(&mut wtxn, new_min_retained)?;
         wtxn.commit().map_err(|source| LmdbError::Heed {
@@ -1202,7 +1289,7 @@ impl ReplicatedLmdbStore {
         snapshot_watermark: SyncWatermark,
         source_db_name: &str,
         destination_db_names: &[&str],
-        apply_row: ApplyRow,
+        mut apply_row: ApplyRow,
     ) -> Result<(), ReplicationStoreError>
     where
         ApplyRow: FnMut(&mut LmdbMultiDbWriteTxn<'_>, &[u8], &[u8]) -> Result<(), LmdbError>,
@@ -1210,29 +1297,20 @@ impl ReplicatedLmdbStore {
         let mut dry_run = passive.clone();
         dry_run.install_snapshot(snapshot_watermark)?;
 
-        let mut deferred_repl_err: Option<ReplicationError> = None;
-        let txn_res = self.store.install_snapshot_from_db(
+        self.store.install_snapshot_from_db_checked(
             source_db_name,
             destination_db_names,
-            apply_row,
             |txn| {
                 let wtxn = self.borrow_wtxn(txn)?;
-                if let Some(err) =
-                    self.validate_snapshot_against_meta_rw(wtxn, snapshot_watermark)?
-                {
-                    deferred_repl_err = Some(err);
-                    return Err(LmdbError::Conflict(
-                        "persisted metadata rejected snapshot install".to_string(),
-                    ));
-                }
-                self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark)
+                self.validate_snapshot_against_meta_rw(wtxn, snapshot_watermark)
             },
-        );
-
-        if let Some(repl_err) = deferred_repl_err {
-            return Err(repl_err.into());
-        }
-        txn_res?;
+            |txn, key, value| apply_row(txn, key, value).map_err(Into::into),
+            |txn| {
+                let wtxn = self.borrow_wtxn(txn)?;
+                self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark)
+                    .map_err(Into::into)
+            },
+        )?;
         self.sync_passive_after_commit(passive, snapshot_watermark)?;
         passive.install_snapshot(snapshot_watermark)?;
         Ok(())
@@ -1394,56 +1472,64 @@ impl ReplicatedLmdbStore {
         post_write: Post,
     ) -> Result<(), ReplicationStoreError>
     where
-        Pre: FnOnce(&heed::RwTxn<'_>) -> Result<Option<ReplicationError>, LmdbError>,
+        Pre: FnOnce(&heed::RwTxn<'_>) -> Result<(), ReplicationStoreError>,
         Domain: FnOnce(&mut LmdbMultiDbWriteTxn<'_>) -> Result<(), LmdbError>,
         Post: FnOnce(&mut heed::RwTxn<'_>) -> Result<(), LmdbError>,
     {
-        let mut deferred_repl_err: Option<ReplicationError> = None;
-        let txn_res = self.store.write_transaction(|txn| {
-            {
+        self.store.write_transaction_with_err(|txn| {
+            let pre_meta = {
                 let wtxn = self.borrow_wtxn(txn)?;
-                if let Some(err) = pre_check(wtxn)? {
-                    deferred_repl_err = Some(err);
-                    return Err(LmdbError::Conflict(
-                        "persisted replication metadata rejected write".to_string(),
-                    ));
-                }
-            }
+                pre_check(wtxn)?;
+                self.read_meta(wtxn)?
+            };
             domain_op(txn)?;
             let wtxn = self.borrow_wtxn(txn)?;
-            post_write(wtxn)
-        });
-        if let Some(repl_err) = deferred_repl_err {
-            return Err(repl_err.into());
-        }
-        txn_res?;
-        Ok(())
+            let post_meta = self.read_meta(wtxn)?;
+            if post_meta != pre_meta {
+                return Err(LmdbError::Validation(format!(
+                    "domain callback must not mutate internal {REPL_META_DB_NAME} database"
+                ))
+                .into());
+            }
+            post_write(wtxn).map_err(Into::into)
+        })
     }
 
     fn validate_snapshot_against_meta_rw(
         &self,
         wtxn: &heed::RwTxn<'_>,
         snapshot_watermark: SyncWatermark,
-    ) -> Result<Option<ReplicationError>, LmdbError> {
+    ) -> Result<(), ReplicationStoreError> {
         let meta = self.read_meta(wtxn)?;
         if meta.readiness == PersistedReadiness::OperatorRecoveryRequired {
-            return Ok(Some(ReplicationError::ReplicaNotEligible {
+            return Err(ReplicationError::ReplicaNotEligible {
                 readiness: ReplicaReadiness::OperatorRecoveryRequired,
-            }));
+            }
+            .into());
         }
+        if !snapshot_watermark.is_fresh() {
+            return Err(ReplicationError::StaleLocalWatermark {
+                committed_index: snapshot_watermark.committed_index,
+                applied_index: snapshot_watermark.applied_index,
+            }
+            .into());
+        }
+        validate_watermark_invariants(snapshot_watermark)?;
         if snapshot_watermark.leader_epoch < meta.highest_fenced_epoch {
-            return Ok(Some(ReplicationError::LeaderEpochRegression {
+            return Err(ReplicationError::LeaderEpochRegression {
                 previous: meta.highest_fenced_epoch,
                 actual: snapshot_watermark.leader_epoch,
-            }));
+            }
+            .into());
         }
         if snapshot_watermark.applied_index < meta.watermark.applied_index {
-            return Ok(Some(ReplicationError::SnapshotIndexRegression {
+            return Err(ReplicationError::SnapshotIndexRegression {
                 current_index: meta.watermark.applied_index,
                 snapshot_index: snapshot_watermark.applied_index,
-            }));
+            }
+            .into());
         }
-        Ok(None)
+        Ok(())
     }
 
     fn finalize_snapshot_meta_rw(
@@ -1478,32 +1564,10 @@ impl ReplicatedLmdbStore {
             Some(k) => Bound::Included(k.as_slice()),
             None => Bound::Excluded(META_PREFIX_STAGED_UPPER),
         };
-        let mut iter = self
-            .meta_db
-            .remap_data_type::<DecodeIgnore>()
-            .range_mut(wtxn, &(start_bound, end_bound))
-            .map_err(|source| LmdbError::Heed {
-                context: "failed opening staged-cleanup cursor".to_string(),
-                source,
-            })?;
-        let mut deleted = 0usize;
-        while let Some(row) = iter.next() {
-            let (key, ()) = row.map_err(|source| LmdbError::Heed {
-                context: "failed reading staged key during cleanup".to_string(),
-                source,
-            })?;
-            if !key.starts_with(META_PREFIX_STAGED) {
-                break;
-            }
-            // SAFETY: `key` is not referenced after `del_current`.
-            if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-                context: "failed deleting staged proposal during cleanup".to_string(),
-                source,
-            })? {
-                deleted += 1;
-            }
-        }
-        Ok(deleted)
+        let range = (start_bound, end_bound);
+        delete_range_with_guard(self.meta_db, wtxn, &range, "staged cleanup", |key| {
+            Ok(key.starts_with(META_PREFIX_STAGED))
+        })
     }
 
     fn first_staged_index_txn(
@@ -1553,68 +1617,91 @@ impl ReplicatedLmdbStore {
             })
     }
 
+    fn read_meta_key<T>(
+        &self,
+        txn: &heed::RoTxn<'_, heed::WithoutTls>,
+        key: &[u8],
+        context: &str,
+        default: T,
+        decode: fn(&[u8]) -> Result<T, LmdbError>,
+    ) -> Result<T, LmdbError> {
+        match self
+            .meta_db
+            .get(txn, key)
+            .map_err(|source| LmdbError::Heed {
+                context: format!("failed reading {context}"),
+                source,
+            })? {
+            Some(raw) => decode(raw),
+            None => Ok(default),
+        }
+    }
+
+    fn write_meta_key(
+        &self,
+        wtxn: &mut heed::RwTxn<'_>,
+        key: &[u8],
+        context: &str,
+        encoded: &[u8],
+    ) -> Result<(), LmdbError> {
+        self.meta_db
+            .put(wtxn, key, encoded)
+            .map_err(|source| LmdbError::Heed {
+                context: format!("failed writing {context}"),
+                source,
+            })
+    }
+
     fn read_highest_fenced_epoch(
         &self,
         txn: &heed::RoTxn<'_, heed::WithoutTls>,
     ) -> Result<LeaderEpoch, LmdbError> {
-        match self
-            .meta_db
-            .get(txn, META_KEY_HIGHEST_FENCED_EPOCH)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed reading highest_fenced_epoch".to_string(),
-                source,
-            })? {
-            Some(raw) => decode_u64_framed(MAGIC_EPOCH, raw),
-            None => Ok(0),
-        }
+        self.read_meta_key(
+            txn,
+            META_KEY_HIGHEST_FENCED_EPOCH,
+            "highest_fenced_epoch",
+            0,
+            |raw| decode_u64_framed(MAGIC_EPOCH, raw),
+        )
     }
 
     fn read_watermark(
         &self,
         txn: &heed::RoTxn<'_, heed::WithoutTls>,
     ) -> Result<SyncWatermark, LmdbError> {
-        match self
-            .meta_db
-            .get(txn, META_KEY_WATERMARK)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed reading replication watermark".to_string(),
-                source,
-            })? {
-            Some(raw) => decode_watermark(raw),
-            None => Ok(SyncWatermark::default()),
-        }
+        self.read_meta_key(
+            txn,
+            META_KEY_WATERMARK,
+            "replication watermark",
+            SyncWatermark::default(),
+            decode_watermark,
+        )
     }
 
     fn read_readiness(
         &self,
         txn: &heed::RoTxn<'_, heed::WithoutTls>,
     ) -> Result<PersistedReadiness, LmdbError> {
-        match self
-            .meta_db
-            .get(txn, META_KEY_READINESS)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed reading replication readiness".to_string(),
-                source,
-            })? {
-            Some(raw) => decode_readiness(raw),
-            None => Ok(PersistedReadiness::Normal),
-        }
+        self.read_meta_key(
+            txn,
+            META_KEY_READINESS,
+            "replication readiness",
+            PersistedReadiness::Normal,
+            decode_readiness,
+        )
     }
 
     fn read_min_retained_index(
         &self,
         txn: &heed::RoTxn<'_, heed::WithoutTls>,
     ) -> Result<LogIndex, LmdbError> {
-        match self
-            .meta_db
-            .get(txn, META_KEY_MIN_RETAINED_INDEX)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed reading min_retained_index".to_string(),
-                source,
-            })? {
-            Some(raw) => decode_u64_framed(MAGIC_MIN_RETAINED, raw),
-            None => Ok(0),
-        }
+        self.read_meta_key(
+            txn,
+            META_KEY_MIN_RETAINED_INDEX,
+            "min_retained_index",
+            0,
+            |raw| decode_u64_framed(MAGIC_MIN_RETAINED, raw),
+        )
     }
 
     fn read_meta(
@@ -1634,13 +1721,12 @@ impl ReplicatedLmdbStore {
         wtxn: &mut heed::RwTxn<'_>,
         epoch: LeaderEpoch,
     ) -> Result<(), LmdbError> {
-        let encoded = encode_u64_framed(MAGIC_EPOCH, epoch);
-        self.meta_db
-            .put(wtxn, META_KEY_HIGHEST_FENCED_EPOCH, &encoded)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed writing highest_fenced_epoch".to_string(),
-                source,
-            })
+        self.write_meta_key(
+            wtxn,
+            META_KEY_HIGHEST_FENCED_EPOCH,
+            "highest_fenced_epoch",
+            &encode_u64_framed(MAGIC_EPOCH, epoch),
+        )
     }
 
     fn write_watermark_rw(
@@ -1648,13 +1734,12 @@ impl ReplicatedLmdbStore {
         wtxn: &mut heed::RwTxn<'_>,
         watermark: SyncWatermark,
     ) -> Result<(), LmdbError> {
-        let encoded = encode_watermark(watermark);
-        self.meta_db
-            .put(wtxn, META_KEY_WATERMARK, &encoded)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed writing replication watermark".to_string(),
-                source,
-            })
+        self.write_meta_key(
+            wtxn,
+            META_KEY_WATERMARK,
+            "replication watermark",
+            &encode_watermark(watermark),
+        )
     }
 
     fn write_readiness_rw(
@@ -1662,13 +1747,12 @@ impl ReplicatedLmdbStore {
         wtxn: &mut heed::RwTxn<'_>,
         readiness: PersistedReadiness,
     ) -> Result<(), LmdbError> {
-        let encoded = encode_readiness(readiness);
-        self.meta_db
-            .put(wtxn, META_KEY_READINESS, &encoded)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed writing replication readiness".to_string(),
-                source,
-            })
+        self.write_meta_key(
+            wtxn,
+            META_KEY_READINESS,
+            "replication readiness",
+            &encode_readiness(readiness),
+        )
     }
 
     fn write_min_retained_index_rw(
@@ -1676,13 +1760,12 @@ impl ReplicatedLmdbStore {
         wtxn: &mut heed::RwTxn<'_>,
         min_retained_index: LogIndex,
     ) -> Result<(), LmdbError> {
-        let encoded = encode_u64_framed(MAGIC_MIN_RETAINED, min_retained_index);
-        self.meta_db
-            .put(wtxn, META_KEY_MIN_RETAINED_INDEX, &encoded)
-            .map_err(|source| LmdbError::Heed {
-                context: "failed writing min_retained_index".to_string(),
-                source,
-            })
+        self.write_meta_key(
+            wtxn,
+            META_KEY_MIN_RETAINED_INDEX,
+            "min_retained_index",
+            &encode_u64_framed(MAGIC_MIN_RETAINED, min_retained_index),
+        )
     }
 
     fn read_log_record_txn(
@@ -1718,7 +1801,14 @@ impl ReplicatedLmdbStore {
                     context: "failed reading earliest replication log key".to_string(),
                     source,
                 })?;
-                decode_log_key(key)
+                let first_index = decode_log_key(key)?;
+                let expected_floor = meta.min_retained_index.max(1);
+                if first_index > expected_floor && meta.watermark.committed_index >= first_index {
+                    return Err(LmdbError::Validation(format!(
+                        "corrupt replication log: missing head record at index {expected_floor} (earliest present is {first_index})"
+                    )));
+                }
+                Ok(first_index)
             }
             None => Ok(meta
                 .min_retained_index
@@ -1737,6 +1827,43 @@ impl ReplicationTransport for ReplicatedLmdbStore {
     ) -> Result<FetchOutcome, Self::Error> {
         self.fetch_after_with_byte_limit(watermark, max_records, DEFAULT_MAX_FETCH_BATCH_BYTES)
     }
+}
+
+fn delete_range_with_guard<G>(
+    db: heed::Database<Bytes, Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    range: &(Bound<&[u8]>, Bound<&[u8]>),
+    context: &str,
+    mut guard: G,
+) -> Result<usize, LmdbError>
+where
+    G: FnMut(&[u8]) -> Result<bool, LmdbError>,
+{
+    let mut iter = db
+        .remap_data_type::<DecodeIgnore>()
+        .range_mut(wtxn, range)
+        .map_err(|source| LmdbError::Heed {
+            context: format!("failed opening {context} cursor"),
+            source,
+        })?;
+    let mut deleted = 0usize;
+    while let Some(row) = iter.next() {
+        let (key, ()) = row.map_err(|source| LmdbError::Heed {
+            context: format!("failed reading {context} entry"),
+            source,
+        })?;
+        if !guard(key)? {
+            break;
+        }
+        // SAFETY: `key` is not referenced after `del_current`.
+        if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
+            context: format!("failed deleting {context} entry"),
+            source,
+        })? {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 
 fn staged_meta_key(index: LogIndex) -> [u8; 15] {
@@ -1878,25 +2005,8 @@ fn decode_watermark(raw: &[u8]) -> Result<SyncWatermark, LmdbError> {
         applied_index: u64::from_le_bytes(body[16..24].try_into().unwrap()),
         last_applied_hash: body[24..56].try_into().unwrap(),
     };
-    if wm.applied_index > wm.committed_index {
-        return Err(LmdbError::Validation(format!(
-            "corrupt persisted watermark: applied_index {} exceeds committed_index {}",
-            wm.applied_index, wm.committed_index
-        )));
-    }
-    if wm.committed_index == 0 && (wm.leader_epoch != 0 || wm.last_applied_hash != [0; 32]) {
-        return Err(LmdbError::Validation(format!(
-            "corrupt persisted genesis watermark (epoch={}, non_zero_hash={})",
-            wm.leader_epoch,
-            wm.last_applied_hash != [0; 32]
-        )));
-    }
-    if wm.committed_index > 0 && wm.leader_epoch == 0 {
-        return Err(LmdbError::Validation(format!(
-            "corrupt persisted watermark: committed_index {} has leader_epoch 0",
-            wm.committed_index
-        )));
-    }
+    validate_watermark_invariants(wm)
+        .map_err(|err| LmdbError::Validation(format!("corrupt persisted watermark: {err}")))?;
     Ok(wm)
 }
 
@@ -1917,7 +2027,7 @@ fn decode_readiness(raw: &[u8]) -> Result<PersistedReadiness, LmdbError> {
     PersistedReadiness::from_tag(body[0])
 }
 
-struct RecordHeader<'a> {
+struct RecordFields<'a> {
     leader_epoch: LeaderEpoch,
     index: LogIndex,
     previous_hash: LogHash,
@@ -1926,25 +2036,41 @@ struct RecordHeader<'a> {
     payload: &'a [u8],
 }
 
-fn write_record_header(
-    enc: &mut FrameEncoder,
-    leader_epoch: LeaderEpoch,
-    index: LogIndex,
-    previous_hash: LogHash,
-    record_hash: LogHash,
-    writer_replica_id: ReplicaId,
-    payload: &[u8],
-) {
-    enc.write_u64(leader_epoch);
-    enc.write_u64(index);
-    enc.write_bytes(&previous_hash);
-    enc.write_bytes(&record_hash);
-    enc.write_u16(writer_replica_id);
-    enc.write_u32(payload.len() as u32);
-    enc.write_bytes(payload);
+impl<'a> RecordFields<'a> {
+    fn from_prepared(prepared: &'a PreparedRecord) -> Self {
+        Self {
+            leader_epoch: prepared.leader_epoch,
+            index: prepared.index,
+            previous_hash: prepared.previous_hash,
+            record_hash: prepared.record_hash,
+            writer_replica_id: prepared.writer_replica_id,
+            payload: &prepared.payload,
+        }
+    }
+
+    fn from_committed(record: &'a CommittedRecord) -> Self {
+        Self {
+            leader_epoch: record.leader_epoch,
+            index: record.index,
+            previous_hash: record.previous_hash,
+            record_hash: record.record_hash,
+            writer_replica_id: record.writer_replica_id,
+            payload: &record.payload,
+        }
+    }
 }
 
-fn read_record_header_raw<'a>(cursor: &mut Cursor<'a>) -> Result<RecordHeader<'a>, LmdbError> {
+fn write_record_header(enc: &mut FrameEncoder, fields: &RecordFields<'_>) {
+    enc.write_u64(fields.leader_epoch);
+    enc.write_u64(fields.index);
+    enc.write_bytes(&fields.previous_hash);
+    enc.write_bytes(&fields.record_hash);
+    enc.write_u16(fields.writer_replica_id);
+    enc.write_u32(fields.payload.len() as u32);
+    enc.write_bytes(fields.payload);
+}
+
+fn read_record_header_raw<'a>(cursor: &mut Cursor<'a>) -> Result<RecordFields<'a>, LmdbError> {
     let leader_epoch = cursor.read_u64()?;
     let index = cursor.read_u64()?;
     let previous_hash = cursor.read_hash()?;
@@ -1952,7 +2078,7 @@ fn read_record_header_raw<'a>(cursor: &mut Cursor<'a>) -> Result<RecordHeader<'a
     let writer_replica_id = cursor.read_u16()?;
     let payload_len = cursor.read_u32()? as usize;
     let payload = cursor.read_bytes(payload_len)?;
-    Ok(RecordHeader {
+    Ok(RecordFields {
         leader_epoch,
         index,
         previous_hash,
@@ -1963,7 +2089,7 @@ fn read_record_header_raw<'a>(cursor: &mut Cursor<'a>) -> Result<RecordHeader<'a
 }
 
 fn validate_record_header(
-    header: &RecordHeader<'_>,
+    header: &RecordFields<'_>,
     label: &str,
     expected_index: Option<LogIndex>,
 ) -> Result<(), LmdbError> {
@@ -2008,20 +2134,13 @@ fn encode_payload_len(label: &str, payload: &[u8]) -> Result<(), LmdbError> {
 }
 
 fn encode_prepared_record(prepared: &PreparedRecord) -> Result<Vec<u8>, LmdbError> {
-    encode_payload_len("prepared record", &prepared.payload)?;
+    let fields = RecordFields::from_prepared(prepared);
+    encode_payload_len("prepared record", fields.payload)?;
     let mut enc = FrameEncoder::new(
         MAGIC_PREPARED,
-        RECORD_HEADER_BODY_LEN + prepared.payload.len(),
+        RECORD_HEADER_BODY_LEN + fields.payload.len(),
     );
-    write_record_header(
-        &mut enc,
-        prepared.leader_epoch,
-        prepared.index,
-        prepared.previous_hash,
-        prepared.record_hash,
-        prepared.writer_replica_id,
-        &prepared.payload,
-    );
+    write_record_header(&mut enc, &fields);
     Ok(enc.finish())
 }
 
@@ -2043,17 +2162,11 @@ fn decode_prepared_record(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_committed_frame(
-    leader_epoch: LeaderEpoch,
-    index: LogIndex,
-    previous_hash: LogHash,
-    record_hash: LogHash,
-    writer_replica_id: ReplicaId,
-    payload: &[u8],
+    fields: &RecordFields<'_>,
     proof: &CommitProof,
 ) -> Result<Vec<u8>, LmdbError> {
-    encode_payload_len("committed record", payload)?;
+    encode_payload_len("committed record", fields.payload)?;
     let ack_len = u16::try_from(proof.ack_replicas.len()).map_err(|_| {
         LmdbError::Validation(format!(
             "committed record ack replica count {} exceeds u16::MAX",
@@ -2062,17 +2175,12 @@ fn encode_committed_frame(
     })?;
     let mut enc = FrameEncoder::new(
         MAGIC_COMMITTED,
-        RECORD_HEADER_BODY_LEN + payload.len() + PROOF_HEADER_BODY_LEN + (ack_len as usize * 2),
+        RECORD_HEADER_BODY_LEN
+            + fields.payload.len()
+            + PROOF_HEADER_BODY_LEN
+            + (ack_len as usize * 2),
     );
-    write_record_header(
-        &mut enc,
-        leader_epoch,
-        index,
-        previous_hash,
-        record_hash,
-        writer_replica_id,
-        payload,
-    );
+    write_record_header(&mut enc, fields);
     enc.write_u64(proof.leader_epoch);
     enc.write_u64(proof.index);
     enc.write_bytes(&proof.record_hash);
@@ -2082,40 +2190,6 @@ fn encode_committed_frame(
         enc.write_u16(replica_id);
     }
     Ok(enc.finish())
-}
-
-fn encode_committed_record(record: &CommittedRecord) -> Result<Vec<u8>, LmdbError> {
-    encode_committed_record_borrowed(record, &record.proof)
-}
-
-fn encode_committed_record_borrowed(
-    record: &CommittedRecord,
-    proof: &CommitProof,
-) -> Result<Vec<u8>, LmdbError> {
-    encode_committed_frame(
-        record.leader_epoch,
-        record.index,
-        record.previous_hash,
-        record.record_hash,
-        record.writer_replica_id,
-        &record.payload,
-        proof,
-    )
-}
-
-fn encode_committed_record_parts(
-    prepared: &PreparedRecord,
-    proof: &CommitProof,
-) -> Result<Vec<u8>, LmdbError> {
-    encode_committed_frame(
-        prepared.leader_epoch,
-        prepared.index,
-        prepared.previous_hash,
-        prepared.record_hash,
-        prepared.writer_replica_id,
-        &prepared.payload,
-        proof,
-    )
 }
 
 fn decode_committed_record(

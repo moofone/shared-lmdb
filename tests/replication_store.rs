@@ -753,24 +753,53 @@ fn staged_proposal_membership_overwrite_fence_discard_and_snapshot_cleanup() {
         .expect("epoch 2 overwrites uncommitted epoch 1 staged proposal");
     assert_eq!(store.read_staged_prepared(1).unwrap().as_ref(), Some(&p2));
 
-    // 6. install_snapshot_atomic at index 0 clears pending staged proposal at index 1.
-    store
-        .install_snapshot_atomic(
+    // 6. Because P0-2 persists the promised epoch 2 on stage_prepared_atomic, a genesis
+    // snapshot at epoch 0 is rejected as LeaderEpochRegression, while a valid snapshot at
+    // epoch 2 clears the pending staged proposal at index 1.
+    assert!(matches!(
+        store.install_snapshot_atomic(
             &mut passive,
             shared_lmdb::replication::SyncWatermark::default(),
             |_| Ok(()),
-        )
+        ),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::LeaderEpochRegression {
+                previous: 2,
+                actual: 0,
+            }
+        ))
+    ));
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 2);
+    let snap_wm = shared_lmdb::replication::SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: p2_hash,
+    };
+    store
+        .install_snapshot_atomic(&mut passive, snap_wm, |_| Ok(()))
         .expect("snapshot clears pending staged proposal");
     assert!(store.list_staged_prepared().unwrap().is_empty());
 
-    // 7. Re-stage epoch 1, discard via discard_staged_from, then fence_active at epoch 2 succeeds.
+    // 7. Stage epoch 2 at index 2, discard via discard_staged_from, then fence_active at epoch 3 succeeds.
+    let p3_payload = encode_kv_payload(b"k2", b"epoch2-discard");
+    let p3_hash = shared_lmdb::replication::compute_record_hash(2, 2, p2_hash, 3, &p3_payload);
+    let p3 = shared_lmdb::replication::PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: p2_hash,
+        record_hash: p3_hash,
+        writer_replica_id: 3,
+        payload: p3_payload,
+    };
     store
-        .stage_prepared_atomic(&passive, &p1, Some(&membership))
+        .stage_prepared_atomic(&passive, &p3, Some(&membership))
         .unwrap();
-    assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+    assert_eq!(store.discard_staged_from(2).unwrap(), 1);
     assert!(store.list_staged_prepared().unwrap().is_empty());
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 2);
     let _active = store
-        .fence_active(2, 2, DurabilityPolicy::LocalOnly, Some(membership.clone()))
+        .fence_active(2, 3, DurabilityPolicy::LocalOnly, Some(membership.clone()))
         .expect("fence succeeds after discard");
 
     // 8. confirm_staged_committed_atomic rejects leader_epoch < highest_fenced_epoch (P1-F).
@@ -785,7 +814,7 @@ fn staged_proposal_membership_overwrite_fence_discard_and_snapshot_cleanup() {
         ),
         Err(ReplicationStoreError::Replication(
             ReplicationError::LeaderEpochRegression {
-                previous: 2,
+                previous: 3,
                 actual: 1,
             }
         ))
@@ -933,4 +962,488 @@ fn internal_reserved_dbs_fits_all_four_internal_dbs_with_max_dbs_one() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn p0_1_genesis_snapshot_rejects_invalid_epoch_or_hash_without_bricking_store() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let store = open_store_with_snap_db(&path);
+        let _active = store
+            .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let mut passive = store.restore_passive_state(2).unwrap();
+
+        let bad_epoch = shared_lmdb::replication::SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 0,
+            applied_index: 0,
+            last_applied_hash: [0; 32],
+        };
+        let bad_hash = shared_lmdb::replication::SyncWatermark {
+            leader_epoch: 0,
+            committed_index: 0,
+            applied_index: 0,
+            last_applied_hash: [1; 32],
+        };
+
+        assert!(matches!(
+            store.install_snapshot_atomic(&mut passive, bad_epoch, |_| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::InvalidLeaderEpoch { epoch: 2 }
+            ))
+        ));
+        assert!(matches!(
+            store.install_snapshot_atomic(&mut passive, bad_hash, |_| Ok(())),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::DomainValidation(_)
+            ))
+        ));
+        assert!(matches!(
+            store.install_snapshot_from_db_atomic(
+                &mut passive,
+                bad_epoch,
+                SNAP_DB,
+                &[KV_DB],
+                |txn, k, v| txn.put(KV_DB, k, v)
+            ),
+            Err(ReplicationStoreError::Replication(
+                ReplicationError::InvalidLeaderEpoch { epoch: 2 }
+            ))
+        ));
+        let meta = store.load_meta().expect("load_meta must remain healthy");
+        assert_eq!(meta.highest_fenced_epoch, 2);
+        assert_eq!(meta.watermark.committed_index, 0);
+    }
+
+    let reopened = open_store_with_snap_db(&path);
+    let meta = reopened
+        .load_meta()
+        .expect("reopen load_meta must not be poisoned");
+    assert_eq!(meta.highest_fenced_epoch, 2);
+    assert_eq!(meta.watermark.committed_index, 0);
+}
+
+#[test]
+fn p0_2_stage_persists_promised_epoch_across_discard() {
+    use shared_lmdb::replication::{CommittedBatch, PreparedRecord, compute_record_hash};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let passive = store.restore_passive_state(2).unwrap();
+
+    let payload2 = encode_kv_payload(b"k", b"epoch2");
+    let hash2 = compute_record_hash(2, 1, [0; 32], 1, &payload2);
+    let prep2 = PreparedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: hash2,
+        writer_replica_id: 1,
+        payload: payload2,
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep2, None)
+        .expect("stage epoch 2");
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 2);
+
+    // Discarding the staged entry MUST NOT erase the promised epoch 2.
+    assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 2);
+
+    let payload1 = encode_kv_payload(b"k", b"epoch1");
+    let hash1 = compute_record_hash(1, 1, [0; 32], 1, &payload1);
+    let prep1 = PreparedRecord {
+        leader_epoch: 1,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: hash1,
+        writer_replica_id: 1,
+        payload: payload1,
+    };
+    assert!(matches!(
+        store.stage_prepared_atomic(&passive, &prep1, None),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::LeaderEpochRegression {
+                previous: 2,
+                actual: 1,
+            }
+        ))
+    ));
+
+    let mut passive = passive;
+    let stale_batch = CommittedBatch {
+        records: vec![prep1.into_committed(CommitProof::from_ack_replicas(1, 1, hash1, [2]))],
+    };
+    assert!(matches!(
+        store.apply_committed_batch_atomic(
+            &mut passive,
+            &stale_batch,
+            DurabilityPolicy::LocalOnly,
+            None,
+            |_, _| Ok(()),
+        ),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::LeaderEpochRegression {
+                previous: 2,
+                actual: 1,
+            }
+        ))
+    ));
+}
+
+#[test]
+fn p1_5_commit_prepared_with_guard_drains_pre_admitted_commit_and_rejects_foreign_guard() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+
+    // Foreign guard from a different ActiveReplicatorState instance is rejected.
+    let other_active = active.clone();
+    let foreign_guard = other_active.begin_commit().unwrap();
+    let prep_foreign = store
+        .prepare_write(&active, encode_kv_payload(b"bad", b"guard"))
+        .unwrap();
+    let proof_foreign = CommitProof::local_only(
+        prep_foreign.leader_epoch,
+        prep_foreign.index,
+        prep_foreign.record_hash,
+    );
+    assert!(matches!(
+        store.commit_prepared_with_guard_atomic(
+            &mut active,
+            foreign_guard,
+            prep_foreign,
+            proof_foreign,
+            |_, _| panic!("domain must not run with foreign guard"),
+        ),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::NotActiveWriter
+        ))
+    ));
+    assert_eq!(active.watermark().committed_index, 0);
+
+    // Pre-admitted commit finishes cleanly after transitioning into Draining.
+    let guard = active.begin_commit().unwrap();
+    let prep = store
+        .prepare_write(&active, encode_kv_payload(b"drain", b"ok"))
+        .unwrap();
+    let proof = CommitProof::local_only(prep.leader_epoch, prep.index, prep.record_hash);
+    active.start_draining().unwrap();
+    assert!(!active.can_shutdown_cleanly());
+
+    let committed = store
+        .commit_prepared_with_guard_atomic(&mut active, guard, prep, proof, |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .expect("pre-admitted commit must succeed during draining");
+    assert_eq!(committed.index, 1);
+    assert!(active.can_shutdown_cleanly());
+    active.complete_clean_shutdown().unwrap();
+    assert_eq!(
+        store.store().read(KV_DB, b"drain").unwrap().as_deref(),
+        Some(b"ok".as_slice())
+    );
+}
+
+#[test]
+fn p1_6_confirm_ack_merge_retry_promotes_stale_passive_to_fresh() {
+    let active_dir = TempDir::new().unwrap();
+    let passive_dir = TempDir::new().unwrap();
+    let policy = DurabilityPolicy::RequirePassiveAcks { min_acks: 1 };
+    let active_store = open_store(active_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let passive_store = open_store(passive_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+
+    let mut active = active_store.fence_active(1, 1, policy, None).unwrap();
+    let mut passive = passive_store.restore_passive_state(2).unwrap();
+
+    // Commit record 1 on active using a passive stage ack.
+    let prep1 = active_store
+        .prepare_write(&active, encode_kv_payload(b"k1", b"v1"))
+        .unwrap();
+    let ack1 = passive_store
+        .stage_prepared_atomic(&passive, &prep1, None)
+        .unwrap();
+    let proof1 = CommitProof::from_acks(&prep1, &[ack1]).unwrap();
+    let rec1 = active_store
+        .commit_prepared_atomic(&mut active, prep1, proof1, |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    // Passive applies rec1 and becomes FreshReadReplica.
+    passive_store
+        .confirm_staged_committed_atomic(&mut passive, &rec1, policy, None, |txn, r| {
+            let (k, v) = decode_kv_payload(&r.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
+
+    // Simulate SyncAfterCommit downgrade by restoring via install_snapshot_atomic (Stale at same watermark).
+    // Wait: install_snapshot_atomic clears log_db, so instead re-apply a committed batch after reopen?
+    // Even simpler: apply_batch from a second store isn't needed — use restore_passive_state (NotReady)?
+    // Wait: trigger Stale cleanly by calling install_snapshot_atomic at wm0 on a fresh store or checking
+    // via a second passive replica that enters Stale via PassiveReplicaState::install_snapshot.
+    let wm1 = passive.watermark();
+    let mut stale_passive = shared_lmdb::replication::PassiveReplicaState::new(2, wm1);
+    stale_passive.install_snapshot(wm1).unwrap();
+    assert_eq!(stale_passive.readiness(), ReplicaReadiness::Stale);
+    assert_eq!(
+        stale_passive.watermark(),
+        passive_store.watermark().unwrap()
+    );
+
+    // Retry confirm with an extra ack replica (needs_sync = true from ack-merge):
+    // must STILL promote Stale -> FreshReadReplica without re-running apply_domain.
+    let mut rec1_extra_ack = rec1.clone();
+    rec1_extra_ack.proof =
+        CommitProof::from_ack_replicas(rec1.leader_epoch, rec1.index, rec1.record_hash, [2, 3]);
+    passive_store
+        .confirm_staged_committed_atomic(
+            &mut stale_passive,
+            &rec1_extra_ack,
+            policy,
+            None,
+            |_, _| panic!("apply_domain must not re-run during ack-merge retry"),
+        )
+        .unwrap();
+    assert_eq!(
+        stale_passive.readiness(),
+        ReplicaReadiness::FreshReadReplica
+    );
+    let persisted = passive_store.read_log_record(1).unwrap().unwrap();
+    assert_eq!(persisted.proof.ack_replicas, [2, 3].into_iter().collect());
+}
+
+#[test]
+fn p2_5_passive_gated_reads_and_repl_meta_tamper_rollback() {
+    use shared_lmdb::heed::types::Bytes;
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    // NotReady rejects read_as_passive / read_transaction_as_passive.
+    assert!(matches!(
+        store.read_as_passive(&passive, KV_DB, b"k"),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::NotReady
+            }
+        ))
+    ));
+    assert!(matches!(
+        store.read_transaction_as_passive(&passive, |txn| txn.get(KV_DB, b"k")),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::NotReady
+            }
+        ))
+    ));
+
+    // Normal #23 write_txn_for domain write succeeds inside apply_domain.
+    let env_ref = store.env();
+    let kv_db = {
+        let rtxn = env_ref.read_txn().unwrap();
+        env_ref
+            .open_database::<Bytes, Bytes>(&rtxn, Some(KV_DB))
+            .unwrap()
+            .unwrap()
+    };
+    let rec1 = store
+        .execute_active_write(&mut active, encode_kv_payload(b"ok", b"yes"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            let wtxn = txn.write_txn_for(env_ref).expect("belongs to env");
+            kv_db.put(wtxn, k, v).unwrap();
+            Ok(())
+        })
+        .expect("normal #23 write_txn_for domain write must succeed");
+    assert_eq!(rec1.index, 1);
+    assert_eq!(
+        store.read(KV_DB, b"ok").unwrap().as_deref(),
+        Some(b"yes".as_slice())
+    );
+
+    // Domain callback mutating __shared_lmdb_repl_meta via write_txn_for MUST roll back!
+    let meta_db = {
+        let rtxn = env_ref.read_txn().unwrap();
+        env_ref
+            .open_database::<Bytes, Bytes>(&rtxn, Some(REPL_META_DB_NAME))
+            .unwrap()
+            .unwrap()
+    };
+    let tamper_err = store
+        .execute_active_write(&mut active, encode_kv_payload(b"bad", b"meta"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)?;
+            let wtxn = txn.write_txn_for(env_ref).expect("belongs to env");
+            meta_db
+                .put(wtxn, b"highest_fenced_epoch", b"corrupt")
+                .unwrap();
+            Ok(())
+        })
+        .expect_err("tampering with repl_meta must abort and roll back");
+    assert!(matches!(tamper_err, ReplicationStoreError::Lmdb(_)));
+    assert_eq!(store.read(KV_DB, b"bad").unwrap(), None);
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 1);
+    assert_eq!(active.watermark().committed_index, 1);
+
+    // Stale rejects read_as_passive; FreshReadReplica allows read_as_passive.
+    let wm1 = store.watermark().unwrap();
+    passive.install_snapshot(wm1).unwrap();
+    assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+    assert!(matches!(
+        store.read_as_passive(&passive, KV_DB, b"ok"),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::Stale
+            }
+        ))
+    ));
+
+    let p_dir = TempDir::new().unwrap();
+    let p_store = open_store(p_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut p_state = p_store.restore_passive_state(2).unwrap();
+    p_store
+        .apply_committed_batch_atomic(
+            &mut p_state,
+            &shared_lmdb::replication::CommittedBatch {
+                records: vec![rec1],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, recs| {
+                for r in recs {
+                    let (k, v) = decode_kv_payload(&r.payload);
+                    txn.put(KV_DB, k, v)?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(p_state.readiness(), ReplicaReadiness::FreshReadReplica);
+    assert_eq!(
+        p_store
+            .read_as_passive(&p_state, KV_DB, b"ok")
+            .unwrap()
+            .as_deref(),
+        Some(b"yes".as_slice())
+    );
+    assert_eq!(
+        p_store
+            .read_transaction_as_passive(&p_state, |txn| txn.get(KV_DB, b"ok"))
+            .unwrap()
+            .as_deref(),
+        Some(b"yes".as_slice())
+    );
+}
+
+#[test]
+fn p2_6_fence_active_rejects_unsatisfiable_membership_without_persisting() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let membership = ClusterMembership::new([1, 2]).unwrap();
+    let err = store
+        .fence_active(
+            1,
+            5,
+            DurabilityPolicy::RequirePassiveAcks { min_acks: 2 },
+            Some(membership),
+        )
+        .expect_err("min_acks > passive members must fail");
+    assert!(matches!(
+        err,
+        ReplicationStoreError::Replication(ReplicationError::InvalidDurabilityPolicy { .. })
+    ));
+    assert_eq!(store.highest_fenced_epoch().unwrap(), 0);
+}
+
+#[test]
+fn p2_7_snapshot_pre_check_preserves_dest_db_and_missing_head_record_fails_closed() {
+    use shared_lmdb::heed::types::Bytes;
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store_with_snap_db(dir.path());
+    let mut active = store
+        .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    store
+        .execute_active_write(&mut active, encode_kv_payload(b"k2", b"v2"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    // Pre-check inside install_snapshot_from_db_checked rejects epoch regression BEFORE clearing
+    // destination DBs. Use a fresh epoch-0 passive state so dry_run passes and the on-disk LMDB
+    // pre_check is what rejects the regressed snapshot.
+    let mut passive = shared_lmdb::replication::PassiveReplicaState::new(
+        2,
+        shared_lmdb::replication::SyncWatermark::default(),
+    );
+    let regressed_wm = shared_lmdb::replication::SyncWatermark {
+        leader_epoch: 1,
+        committed_index: 2,
+        applied_index: 2,
+        last_applied_hash: [0x99; 32],
+    };
+    assert!(matches!(
+        store.install_snapshot_from_db_atomic(
+            &mut passive,
+            regressed_wm,
+            SNAP_DB,
+            &[KV_DB],
+            |txn, k, v| txn.put(KV_DB, k, v),
+        ),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::LeaderEpochRegression {
+                previous: 2,
+                actual: 1,
+            }
+        ))
+    ));
+    // Destination DB must remain completely intact!
+    assert_eq!(
+        store.read(KV_DB, b"k1").unwrap().as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        store.read(KV_DB, b"k2").unwrap().as_deref(),
+        Some(b"v2".as_slice())
+    );
+
+    // Deleting head log record 1 while min_retained_index == 0 must fail as corrupt Validation,
+    // not be masked as FetchOutcome::SnapshotRequired.
+    let mut wtxn = store.env().write_txn().unwrap();
+    let log_db = store
+        .env()
+        .open_database::<Bytes, Bytes>(&wtxn, Some(REPL_LOG_DB_NAME))
+        .unwrap()
+        .unwrap();
+    assert!(log_db.delete(&mut wtxn, &1_u64.to_be_bytes()).unwrap());
+    wtxn.commit().unwrap();
+
+    let err = store
+        .fetch_after(shared_lmdb::replication::SyncWatermark::default(), 10)
+        .expect_err("missing head log record must fail closed");
+    assert!(matches!(
+        err,
+        ReplicationStoreError::Lmdb(LmdbError::Validation(_))
+    ));
+    assert!(err.to_string().contains("missing head record"));
 }

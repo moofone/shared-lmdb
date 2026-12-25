@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use heed::types::Bytes;
 use shared_lmdb::postgres_sync::{
-    DEFAULT_POSTGRES_CHUNK_SIZE, DEFAULT_POSTGRES_MAX_CHUNK_BYTES, PostgresTimeseriesConfig,
-    ensure_timeseries_schema, restore_series_from_postgres, restore_series_from_postgres_streaming,
-    sync_series_to_postgres,
+    DEFAULT_POSTGRES_CHUNK_SIZE, DEFAULT_POSTGRES_MAX_CHUNK_BYTES, MAX_POSTGRES_CHUNK_BYTES,
+    PostgresTimeseriesConfig, ensure_timeseries_schema, restore_series_from_postgres,
+    restore_series_from_postgres_streaming, sync_series_to_postgres,
 };
 use shared_lmdb::{
     DurabilityMode, LmdbError, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME,
@@ -17,10 +17,18 @@ use shared_lmdb::{
 
 static TABLE_NONCE: AtomicU64 = AtomicU64::new(1);
 
-fn open_test_store(dir: &tempfile::TempDir, durability: DurabilityMode) -> LmdbTimeseriesStore {
-    let mut cfg = StoreConfig::new("series", RotationPolicy::Forever).with_durability(durability);
+fn open_test_store_with_policy(
+    dir: &tempfile::TempDir,
+    policy: RotationPolicy,
+    durability: DurabilityMode,
+) -> LmdbTimeseriesStore {
+    let mut cfg = StoreConfig::new("series", policy).with_durability(durability);
     cfg.map_size_bytes = 64 * 1024 * 1024;
     LmdbTimeseriesStore::open(dir.path(), cfg, "pg_sync_test").expect("open test store")
+}
+
+fn open_test_store(dir: &tempfile::TempDir, durability: DurabilityMode) -> LmdbTimeseriesStore {
+    open_test_store_with_policy(dir, RotationPolicy::Forever, durability)
 }
 
 fn run_with_postgres<F, Fut>(tag: &str, f: F)
@@ -594,6 +602,14 @@ fn live_validation_rejects_zero_chunk_limits_and_negative_timestamps() {
             Err(LmdbError::Validation(_))
         ));
 
+        let oversized_bytes = base_cfg
+            .clone()
+            .with_max_chunk_bytes(MAX_POSTGRES_CHUNK_BYTES + 1);
+        assert!(matches!(
+            sync_series_to_postgres(&store, &mut client, key, &oversized_bytes).await,
+            Err(LmdbError::Validation(_))
+        ));
+
         let insert_sql = format!(
             "INSERT INTO \"{}\" (series_key, timestamp_ms, payload) VALUES ($1, $2, $3)",
             base_cfg.table_name
@@ -807,5 +823,89 @@ fn live_concurrent_advisory_lock_serializes_sync() {
 
         drop(client_b);
         let _ = conn_b_task.await;
+    });
+}
+
+#[test]
+fn live_circular_rotation_and_mixed_case_table_roundtrip() {
+    run_with_postgres("MyMixedCaseTable", |mut client, base_cfg| async move {
+        let src_dir = tempfile::tempdir().expect("src tempdir");
+        let dst_dir = tempfile::tempdir().expect("dst tempdir");
+        let stream_dir = tempfile::tempdir().expect("stream tempdir");
+        let src = open_test_store(&src_dir, DurabilityMode::NoSync);
+        let policy = RotationPolicy::Circular { max_count: 3 };
+        let dst = open_test_store_with_policy(&dst_dir, policy, DurabilityMode::Sync);
+        let stream_dst = open_test_store_with_policy(&stream_dir, policy, DurabilityMode::Sync);
+
+        let quoted_table = format!("\"{}\"", base_cfg.table_name);
+        let lower_table = base_cfg.table_name.to_ascii_lowercase();
+        let exact_exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&quoted_table])
+            .await
+            .expect("check mixed-case table exists")
+            .get(0);
+        assert!(exact_exists, "quoted mixed-case table must exist");
+        let lower_exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&lower_table])
+            .await
+            .expect("check lowercased table absent")
+            .get(0);
+        assert!(
+            !lower_exists,
+            "lowercased unquoted table name must not match mixed-case table"
+        );
+
+        let key = "circular:mixed";
+        let rows: Vec<(u64, &[u8])> = vec![
+            (10, b"r1"),
+            (20, b"r2"),
+            (30, b"r3"),
+            (40, b"r4"),
+            (50, b"r5"),
+            (60, b"r6"),
+            (70, b"r7"),
+        ];
+        src.upsert_batch_refs(key, &rows, |_, _, _| Ok(()))
+            .expect("seed src");
+
+        let cfg = base_cfg.with_chunk_size(2);
+        assert_eq!(
+            sync_series_to_postgres(&src, &mut client, key, &cfg)
+                .await
+                .expect("sync to mixed-case table"),
+            rows.len()
+        );
+
+        let expected_retained = vec![
+            (50, b"r5".to_vec()),
+            (60, b"r6".to_vec()),
+            (70, b"r7".to_vec()),
+        ];
+
+        assert_eq!(
+            restore_series_from_postgres(&dst, &client, key, &cfg)
+                .await
+                .expect("restore circular"),
+            rows.len()
+        );
+        assert_eq!(dst.load_from(key, 0).expect("load dst"), expected_retained);
+
+        assert_eq!(
+            restore_series_from_postgres_streaming(&stream_dst, &mut client, key, &cfg)
+                .await
+                .expect("streaming restore circular"),
+            rows.len()
+        );
+        assert_eq!(
+            stream_dst.load_from(key, 0).expect("load stream_dst"),
+            expected_retained
+        );
+
+        stream_dst.prepare_for_closing().wait();
+        let reopened = open_test_store_with_policy(&stream_dir, policy, DurabilityMode::Sync);
+        assert_eq!(
+            reopened.load_from(key, 0).expect("load reopened"),
+            expected_retained
+        );
     });
 }

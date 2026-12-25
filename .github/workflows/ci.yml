@@ -25,20 +25,20 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy across feature matrix
         run: |
-          cargo clippy --all-targets --no-default-features -- -D warnings
-          cargo clippy --all-targets --features postgres-sync -- -D warnings
-          cargo clippy --all-targets --features migrations -- -D warnings
-          cargo clippy --all-targets --features migrations-test -- -D warnings
-          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets --features postgres-sync -- -D warnings
+          cargo clippy --locked --all-targets --features migrations -- -D warnings
+          cargo clippy --locked --all-targets --features migrations-test -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Rustdoc check across feature matrix
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc --no-deps --no-default-features
-          cargo doc --no-deps --features postgres-sync
-          cargo doc --no-deps --features migrations
-          cargo doc --no-deps --features migrations-test
-          cargo doc --no-deps --all-features
+          cargo doc --locked --no-deps --no-default-features
+          cargo doc --locked --no-deps --features postgres-sync
+          cargo doc --locked --no-deps --features migrations
+          cargo doc --locked --no-deps --features migrations-test
+          cargo doc --locked --no-deps --all-features
 
   msrv:
     name: MSRV Check (1.89)
@@ -49,10 +49,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check MSRV across feature bounds
         run: |
-          cargo check --all-targets --no-default-features
-          cargo check --all-targets --features postgres-sync
-          cargo check --all-targets --features migrations
-          cargo check --all-targets --all-features
+          cargo check --locked --all-targets --no-default-features
+          cargo check --locked --all-targets --features postgres-sync
+          cargo check --locked --all-targets --features migrations
+          cargo check --locked --all-targets --features migrations-test
+          cargo check --locked --all-targets --all-features
 
   test-matrix:
     name: Test (${{ matrix.os }} / ${{ matrix.features || 'default' }})
@@ -73,9 +74,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run unit, integration, and doc tests
-        run: cargo test ${{ matrix.features }}
+        run: cargo test --locked ${{ matrix.features }}
       - name: Check examples compile
-        run: cargo check --examples ${{ matrix.features }}
+        run: cargo check --locked --examples ${{ matrix.features }}
 
   windows-check:
     name: Windows Check
@@ -87,11 +88,17 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Clippy all targets with all features
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Check feature matrix targets and examples
+        run: |
+          cargo check --locked --all-targets --features migrations
+          cargo check --locked --all-targets --features migrations-test
+          cargo check --locked --all-targets --features postgres-sync
+          cargo check --locked --examples --all-features
       - name: Run tests with no default features
-        run: cargo test --no-default-features
+        run: cargo test --locked --no-default-features
       - name: Run tests with all features
-        run: cargo test --all-features
+        run: cargo test --locked --all-features
 
   postgres-integration:
     name: PostgreSQL 16 Integration
@@ -118,4 +125,6 @@ jobs:
         env:
           SHARED_LMDB_REQUIRE_POSTGRES: "1"
           TEST_DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/shared_lmdb_test
-        run: cargo test --features postgres-sync --test postgres_sync
+        run: |
+          cargo test --locked --lib --features postgres-sync postgres_sync
+          cargo test --locked --features postgres-sync --test postgres_sync

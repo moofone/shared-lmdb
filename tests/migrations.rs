@@ -56,6 +56,29 @@ impl TestPaths {
     }
 }
 
+fn write_test_journal(
+    paths: &TestPaths,
+    prev_dir: Option<&Path>,
+    manifest_hash: &str,
+    extra: &str,
+) -> PathBuf {
+    let journal_path = paths.journal();
+    let prev = prev_dir
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    std::fs::write(
+        &journal_path,
+        format!(
+            "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir={prev}\nmanifest_hash={manifest_hash}\n{extra}",
+            paths.live.display(),
+            paths.shadow.display(),
+            paths.backup.display(),
+        ),
+    )
+    .expect("write journal");
+    journal_path
+}
+
 fn open_store(root: &Path) -> LmdbTimeseriesStore {
     LmdbTimeseriesStore::open(
         root,
@@ -1862,18 +1885,8 @@ fn pb04_cutover_journal_blocks_empty_open_and_recovers_forward_and_back() {
         };
 
         std::fs::rename(&paths.live, &paths.backup).expect("simulate live -> backup rename");
-        let journal_path = paths.journal();
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={}\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                report.manifest.manifest_hash_hex(),
-            ),
-        )
-        .expect("write journal");
+        let journal_path =
+            write_test_journal(&paths, None, &report.manifest.manifest_hash_hex(), "");
 
         let open_err = LmdbTimeseriesStore::open(
             &paths.live,
@@ -1913,19 +1926,7 @@ fn pb04_cutover_journal_blocks_empty_open_and_recovers_forward_and_back() {
         std::fs::write(paths.shadow.join(".in_progress"), "incomplete").expect("sentinel");
         std::fs::rename(&paths.live, &paths.backup).expect("simulate live -> backup");
 
-        let journal_path = paths.journal();
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir={}\nmanifest_hash={}\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                prev.display(),
-                "00".repeat(32),
-            ),
-        )
-        .expect("write journal");
+        let journal_path = write_test_journal(&paths, Some(&prev), &"00".repeat(32), "");
 
         assert_eq!(
             recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
@@ -1956,39 +1957,30 @@ fn pb04_cutover_journal_blocks_empty_open_and_recovers_forward_and_back() {
         );
         std::fs::create_dir_all(&paths.backup).expect("create old backup");
         let missing_prev = paths.dir.path().join(".live.preupgrade.prev.9.9");
-        let journal_path = paths.journal();
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir={}\nmanifest_hash={}\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                missing_prev.display(),
-                "00".repeat(32),
-            ),
-        )
-        .expect("write journal");
+        let journal_path = write_test_journal(&paths, Some(&missing_prev), &"00".repeat(32), "");
+
+        // Without shadow_dir, source+backup with prev=Some(missing) is indistinguishable from
+        // post-promotion post-prev-cleanup with a deleted manifest -> must fail closed.
+        let err =
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("absent shadow must fail closed");
+        assert!(err.to_string().contains("cannot safely recover"));
+        assert!(journal_path.exists());
+
+        // With shadow_dir still present, this is a pre-cutover crash before backup->prev rename -> RolledBack.
+        std::fs::create_dir_all(&paths.shadow).expect("create pre-cutover shadow");
         assert_eq!(
             recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
-                .expect("intact source + existing backup + absent prev rolls back"),
+                .expect(
+                    "intact source + existing backup + absent prev + present shadow rolls back"
+                ),
             CutoverRecoveryOutcome::RolledBack
         );
         assert!(!journal_path.exists());
 
         // source intact + prev=None + shadow deleted (no backup).
         std::fs::remove_dir_all(&paths.backup).expect("remove backup");
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={}\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                "00".repeat(32),
-            ),
-        )
-        .expect("write journal");
+        write_test_journal(&paths, None, &"00".repeat(32), "");
         assert_eq!(
             recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
                 .expect("intact source + prev=None + shadow gone rolls back"),
@@ -1997,17 +1989,7 @@ fn pb04_cutover_journal_blocks_empty_open_and_recovers_forward_and_back() {
         assert!(!journal_path.exists());
 
         // Unknown field rejected.
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={}\nextra_field=boom\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                "00".repeat(32),
-            ),
-        )
-        .expect("write bad journal");
+        write_test_journal(&paths, None, &"00".repeat(32), "extra_field=boom\n");
         let err =
             recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
                 .expect_err("unknown field must fail");
@@ -2021,18 +2003,8 @@ fn pb04_cutover_journal_blocks_empty_open_and_recovers_forward_and_back() {
             seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
         let verified = verify_migration_artifacts(open_store(&paths.live).env(), &codec, &auth)
             .expect("verified");
-        let journal_path = paths.journal();
-        std::fs::write(
-            &journal_path,
-            format!(
-                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={}\n",
-                paths.live.display(),
-                paths.shadow.display(),
-                paths.backup.display(),
-                verified.manifest.manifest_hash_hex(),
-            ),
-        )
-        .expect("write journal");
+        let journal_path =
+            write_test_journal(&paths, None, &verified.manifest.manifest_hash_hex(), "");
         assert_eq!(
             recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
                 .expect("already promoted source rolls forward"),
@@ -2397,17 +2369,7 @@ fn symlinked_source_dir_shares_canonical_lock_and_journal() {
     drop(lock_file);
 
     // Journal placed at canonical sibling path must be discovered and resolved via symlink.
-    std::fs::write(
-        paths.journal(),
-        format!(
-            "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={}\n",
-            paths.live.display(),
-            paths.shadow.display(),
-            paths.backup.display(),
-            "00".repeat(32),
-        ),
-    )
-    .expect("write canonical journal");
+    write_test_journal(&paths, None, &"00".repeat(32), "");
     assert_eq!(
         recover_interrupted_migration(&link_dir, &paths.shadow, &paths.backup, &codec, &auth)
             .expect("recover through symlink"),
@@ -4088,5 +4050,205 @@ proptest! {
             let want = expected.get(name).cloned().unwrap_or_default();
             prop_assert_eq!(actual, want, "mismatch for series {}", name);
         }
+    }
+}
+
+struct AltKeyCodec(u8);
+
+impl Codec for AltKeyCodec {
+    fn decode(&self, raw: &[u8], _aad: CodecAad<'_>) -> Result<Vec<u8>, CodecError> {
+        Ok(raw.to_vec())
+    }
+
+    fn encode(&self, plain: &[u8], _aad: CodecAad<'_>) -> Result<Vec<u8>, CodecError> {
+        Ok(plain.to_vec())
+    }
+
+    fn key_fingerprint(&self) -> [u8; 32] {
+        [self.0; 32]
+    }
+}
+
+#[test]
+fn p0_3_recover_promoted_source_fails_closed_on_wrong_codec_or_auth_and_preserves_journal() {
+    let (paths, codec, auth) =
+        seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
+    assert!(paths.backup.exists());
+    assert!(!paths.shadow.exists());
+    let verified =
+        verify_migration_artifacts(open_store(&paths.live).env(), &codec, &auth).expect("verified");
+    let journal_path = write_test_journal(&paths, None, &verified.manifest.manifest_hash_hex(), "");
+
+    // Wrong codec_out must fail closed and leave the journal intact.
+    let wrong_codec = AltKeyCodec(0xFE);
+    let err = recover_interrupted_migration(
+        &paths.live,
+        &paths.shadow,
+        &paths.backup,
+        &wrong_codec,
+        &auth,
+    )
+    .expect_err("wrong codec must not roll back promoted source");
+    assert!(
+        err.to_string().contains("codec fingerprint mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Wrong manifest_auth must fail closed and leave the journal intact.
+    let wrong_auth = TestManifestAuth::new([0x77; 32]);
+    let err = recover_interrupted_migration(
+        &paths.live,
+        &paths.shadow,
+        &paths.backup,
+        &codec,
+        &wrong_auth,
+    )
+    .expect_err("wrong auth must not roll back promoted source");
+    assert!(matches!(err, MigrationError::Auth { .. }), "{err:?}");
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Retrying with the right keys rolls forward cleanly.
+    assert_eq!(
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect("retry with right keys must roll forward"),
+        CutoverRecoveryOutcome::RolledForward
+    );
+    assert!(!journal_path.exists());
+    assert_eq!(
+        open_store(&paths.live)
+            .load_from("auth", 0)
+            .expect("load promoted"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+}
+
+#[test]
+fn p0_3_migration_2_pre_cutover_crash_with_rotated_codec_rolls_back_cleanly() {
+    let (paths, old_codec, auth) =
+        seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
+    let new_codec = AltKeyCodec(0x55);
+    let registry = MigrationRegistry::new().add::<V2ToV3>();
+    let store = open_store(&paths.live);
+    let report = MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &paths.shadow,
+        backup_dir: &paths.backup,
+        series_keys: &["auth"],
+        source_epoch: 2,
+        target_epoch: 3,
+        codec_in: &old_codec,
+        codec_out: &new_codec,
+        manifest_auth: &auth,
+        lossy_consent_verifier: None,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect("build rotated-key shadow for migration #2");
+    drop(store);
+
+    // Simulate crash right after journal write, before rename(backup_dir, prev_dir).
+    let missing_prev = paths.dir.path().join(".live.preupgrade.prev.42.1");
+    let journal_path = write_test_journal(
+        &paths,
+        Some(&missing_prev),
+        &report.manifest.manifest_hash_hex(),
+        "",
+    );
+    assert_eq!(
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &old_codec, &auth)
+            .expect("pre-cutover migration #2 crash must roll back even with old codec"),
+        CutoverRecoveryOutcome::RolledBack
+    );
+    assert!(!journal_path.exists());
+    verify_migration_artifacts(open_store(&paths.live).env(), &old_codec, &auth)
+        .expect("migration #1 live store intact");
+}
+
+#[test]
+fn p2_8_9_run_rejects_journal_manifest_rejects_unknown_field_and_creates_nested_shadow_parent() {
+    // 1. Pre-existing cutover journal blocks MigrationRunner::run on raw &Env.
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let store = open_store(&paths.live);
+        let journal_path = write_test_journal(&paths, None, &"00".repeat(32), "");
+        let registry = MigrationRegistry::new().add::<V1ToV2>();
+        let codec = AadRecordingCodec::default();
+        let auth = TestManifestAuth::default();
+        let err = make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .run()
+        .expect_err("commit run must reject pre-existing cutover journal");
+        assert!(err.to_string().contains("cutover journal"), "{err}");
+        assert!(journal_path.exists());
+    }
+
+    // 2. verify_migration_artifacts rejects unknown extra fields in .migration.manifest.
+    {
+        let (paths, codec, auth) =
+            seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
+        let manifest_path = paths.live.join(".migration.manifest");
+        let mut contents = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        contents.push_str("unexpected_field=boom\n");
+        std::fs::write(&manifest_path, contents).expect("tamper manifest");
+        let err = verify_migration_artifacts(open_store(&paths.live).env(), &codec, &auth)
+            .expect_err("unknown manifest field must fail");
+        assert!(
+            err.to_string().contains("unknown migration manifest field"),
+            "{err}"
+        );
+    }
+
+    // 3. run() with default validate_with_dry_run_first=true creates missing nested shadow parent.
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let nested_shadow = paths.dir.path().join("nested/sub/live.shadow");
+        let store = open_store(&paths.live);
+        let registry = MigrationRegistry::new().add::<V1ToV2>();
+        let codec = AadRecordingCodec::default();
+        let auth = TestManifestAuth::default();
+        let policies = RunnerPolicies {
+            validate_with_dry_run_first: true,
+            ..run_policy()
+        };
+        let report = MigrationRunner {
+            registry: &registry,
+            source_env: store.env(),
+            shadow_dir: &nested_shadow,
+            backup_dir: &paths.backup,
+            series_keys: &["auth"],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            lossy_consent_verifier: None,
+            progress: None,
+            policies,
+        }
+        .run()
+        .expect("run with nested missing shadow parent must succeed");
+        assert_eq!(report.records_out, 1);
     }
 }

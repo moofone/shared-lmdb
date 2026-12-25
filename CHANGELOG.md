@@ -51,7 +51,7 @@ Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte 
   - `FetchOutcome::SnapshotRequired`, `InMemoryCommittedLog::trim_before`, `SafeShutdownPlan`, `TrafficDrain`.
 - **Persisted Replication Store (`src/replication_store.rs`):**
   - `ReplicatedLmdbStore` wrapping `LmdbMultiDbStore` with reserved internal DBs `__shared_lmdb_repl_meta` and `__shared_lmdb_repl_log`.
-  - Stage-only two-phase flow (`stage_prepared_atomic` -> `confirm_staged_committed_atomic` / `discard_staged_from`), `fence_active` rejecting pending `staged:` proposals (`ReplicationError::PendingStagedProposals`), `PassiveReplicaState::validate_prepared` and `apply_prepared_with_membership` (downgrading `FreshReadReplica -> Stale`), `fetch_after_with_byte_limit` (`DEFAULT_MAX_FETCH_BATCH_BYTES = 64 MiB`), readiness-gated `read` / `read_transaction`, `restore_passive_state` preserving `OperatorRecoveryRequired`, `ReplicationStoreError::SyncAfterCommit`, atomic single-`RwTxn` domain + replication metadata/log writes, sticky `PersistedReadiness`, and automatic `force_sync()` under non-`Sync` durability modes.
+  - Stage-only two-phase flow (`stage_prepared_atomic` with promised-epoch durability -> `confirm_staged_committed_atomic` / `discard_staged_from`), `fence_active` rejecting pending `staged:` proposals (`ReplicationError::PendingStagedProposals`), `PassiveReplicaState::validate_prepared` and `apply_prepared_with_membership` (downgrading `FreshReadReplica -> Stale`), `fetch_after_with_byte_limit` (`DEFAULT_MAX_FETCH_BATCH_BYTES = 64 MiB`), readiness-gated `read` / `read_as_passive` / `read_transaction`, `commit_prepared_with_guard_atomic`, `restore_passive_state` preserving `OperatorRecoveryRequired`, `ReplicationStoreError::SyncAfterCommit`, atomic single-`RwTxn` domain + replication metadata/log writes, sticky `PersistedReadiness`, and automatic `force_sync()` under non-`Sync` durability modes.
 - **Migrations (`--features migrations`):**
   - Sibling `.<dir_name>.migration.lock` advisory lock and `.<dir_name>.migration.journal` cutover journal.
   - `recover_interrupted_migration` returning `CutoverRecoveryOutcome::{NoJournal, RolledForward, RolledBack}`.
@@ -62,7 +62,7 @@ Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte 
 - **PostgreSQL Sync (`--features postgres-sync`):**
   - Canonical table OID `pg_advisory_xact_lock` (`COALESCE(to_regclass($1)::oid::text, $1) || ':' || $2`).
   - Single-`RoTxn` `sync_series_to_postgres` preflight + streaming chunks with 16-byte wire framing overhead accounting.
-  - Single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Transaction::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready) with `CancelOnDrop` rollback and `force_sync()` when `durability != Sync`.
+  - Single-`RwTxn` atomic `restore_series_from_postgres` and `restore_series_from_postgres_streaming` (incremental row streaming via `tokio_postgres::Client::query_raw` / `RowStream`, row-by-row `max_chunk_bytes` enforcement capped by `MAX_POSTGRES_CHUNK_BYTES = 256 MiB`, deferred LMDB `RwTxn` acquisition until the first batch/completion is ready) with `CancelOnDrop` rollback and `force_sync()` when `durability != Sync`.
   - `allow_empty_overwrite` guard enforced in both sync and restore directions.
 - **Platform & Packaging Reliability:**
   - `heed 0.22.1` with `WithoutTls` reader slots and `clear_stale_readers()` on open.
@@ -75,7 +75,7 @@ Clean Rust 2024 / `heed 0.22.1` release (MSRV `1.89`) introducing fixed 16-byte 
 
 ### Fixed
 
-- Optional dependencies (`tokio-postgres`, `tokio`) stay `optional = true` in the plain `[dependencies]` table, `binary-keys` stays removed, and Unix target deps stay scoped to `libc` (guarded by `tests/manifest_dependency_layout.rs`).
+- Optional dependencies (`tokio-postgres`, `tokio`, `futures-core`) stay `optional = true` in the plain `[dependencies]` table, `binary-keys` stays removed, and Unix target deps stay scoped to `libc` (guarded by `tests/manifest_dependency_layout.rs`).
 - `install_snapshot_from_db` acquires its write transaction before capturing the source read snapshot, eliminating lost-update windows.
 - `copy_env_image_fast` and `export_snapshot_envelope` reject symlinks, directories, and live `data.mdb` / `lock.mdb` self-overwrites, writing via sibling `O_EXCL` temp files (`0o600` on Unix) + `sync_all` + atomic rename + directory `fsync`.
 - `examples/lmdb_batch_bench.rs` handles `-h`/`--help`, rejects invalid counts with exit code 1, and prints `durability={:?}`.

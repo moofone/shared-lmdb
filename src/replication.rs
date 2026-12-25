@@ -447,6 +447,10 @@ impl CommitProof {
 
     /// Builds a bound proof from [`ReplicaAck`] values after verifying binding, ack digests,
     /// and cryptographic authenticity via `authenticator`.
+    ///
+    /// Identical duplicate `(replica_id, auth_tag)` pairs are only passed to
+    /// `authenticator` once, while distinct authentication tags for the same
+    /// replica are still authenticated so forged duplicates fail closed.
     pub fn from_verified_acks<A>(
         prepared: &PreparedRecord,
         acks: &[ReplicaAck],
@@ -456,10 +460,19 @@ impl CommitProof {
         A: AckAuthenticator,
     {
         let mut ack_replicas = BTreeSet::new();
+        let mut verified = BTreeSet::new();
         for ack in acks {
-            ack.verify_binding_for_prepared(prepared)?;
-            ack.verify_with(authenticator)?;
-            ack_replicas.insert(ack.replica_id);
+            ack.verify_for_prepared(prepared)?;
+            if verified.insert((ack.replica_id, ack.auth_tag.as_deref())) {
+                authenticator.verify_ack(ack).map_err(|err| {
+                    ReplicationError::AckAuthenticationFailed {
+                        replica_id: ack.replica_id,
+                        index: ack.index,
+                        reason: err.to_string(),
+                    }
+                })?;
+                ack_replicas.insert(ack.replica_id);
+            }
         }
         Self::try_from_replica_set(
             prepared.leader_epoch,
@@ -495,6 +508,54 @@ impl CommitProof {
             .saturating_sub(excluded)
             .min(u16::MAX as usize) as u16
     }
+}
+
+/// Validates structural invariants of a [`SyncWatermark`].
+///
+/// Enforces `applied_index <= committed_index`, genesis index-0 rules
+/// (`leader_epoch == 0` and zero `last_applied_hash`), and non-genesis rules
+/// (`leader_epoch > 0`). Callers requiring a fresh watermark should check
+/// [`SyncWatermark::is_fresh`] as well.
+pub(crate) fn validate_watermark_invariants(wm: SyncWatermark) -> Result<(), ReplicationError> {
+    if wm.applied_index > wm.committed_index {
+        return Err(ReplicationError::StaleLocalWatermark {
+            committed_index: wm.committed_index,
+            applied_index: wm.applied_index,
+        });
+    }
+    if wm.committed_index == 0 {
+        if wm.leader_epoch != 0 {
+            return Err(ReplicationError::InvalidLeaderEpoch {
+                epoch: wm.leader_epoch,
+            });
+        }
+        if wm.last_applied_hash != [0; 32] {
+            return Err(ReplicationError::DomainValidation(
+                "genesis watermark at index 0 must have zero last_applied_hash".to_string(),
+            ));
+        }
+    } else if wm.leader_epoch == 0 {
+        return Err(ReplicationError::InvalidLeaderEpoch { epoch: 0 });
+    }
+    Ok(())
+}
+
+/// Validates `durability_policy` and verifies that when `membership` is
+/// supplied, `RequirePassiveAcks` can be satisfied by the non-writer members.
+pub(crate) fn validate_membership_durability(
+    durability_policy: DurabilityPolicy,
+    membership: Option<&ClusterMembership>,
+) -> Result<(), ReplicationError> {
+    durability_policy.validate()?;
+    if let (DurabilityPolicy::RequirePassiveAcks { min_acks }, Some(m)) =
+        (durability_policy, membership)
+        && m.members().len().saturating_sub(1) < usize::from(min_acks)
+    {
+        return Err(ReplicationError::InvalidDurabilityPolicy {
+            reason: "RequirePassiveAcks min_acks exceeds available passive members in cluster membership",
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_commit_proof(
@@ -1030,30 +1091,10 @@ impl PassiveReplicaState {
         domain
             .validate_payload_chain(self.watermark, batch.records.as_slice())
             .map_err(|err| ReplicationError::DomainValidation(err.to_string()))?;
-        let applied = match domain.apply_committed_batch(batch.records.as_slice()) {
-            Ok(watermark) => watermark,
-            Err(err) => {
-                if self.readiness == ReplicaReadiness::FreshReadReplica {
-                    self.readiness = ReplicaReadiness::Stale;
-                }
-                return Err(ReplicationError::DomainApply(err.to_string()));
-            }
-        };
-        if applied != plan.target_watermark {
-            self.readiness = ReplicaReadiness::OperatorRecoveryRequired;
-            return Err(ReplicationError::AppliedWatermarkMismatch {
-                expected: plan.target_watermark,
-                actual: applied,
-            });
-        }
-        if let Err(err) = domain.sync_durable() {
-            if self.readiness == ReplicaReadiness::FreshReadReplica {
-                self.readiness = ReplicaReadiness::Stale;
-            }
-            return Err(ReplicationError::DomainSync(err.to_string()));
-        }
-        self.watermark = applied;
-        self.readiness = ReplicaReadiness::FreshReadReplica;
+        let applied = domain.apply_committed_batch(batch.records.as_slice());
+        self.finish_domain_apply(domain, plan.target_watermark, applied, |_| {
+            ReplicaReadiness::FreshReadReplica
+        })?;
         Ok(plan)
     }
 
@@ -1153,7 +1194,29 @@ impl PassiveReplicaState {
             applied_index: prepared.index,
             last_applied_hash: prepared.record_hash,
         };
-        let applied = match domain.apply_prepared_record(prepared) {
+        let applied = domain.apply_prepared_record(prepared);
+        self.finish_domain_apply(domain, target_watermark, applied, |readiness| {
+            if readiness == ReplicaReadiness::FreshReadReplica {
+                ReplicaReadiness::Stale
+            } else {
+                readiness
+            }
+        })?;
+        Ok(ack)
+    }
+
+    fn finish_domain_apply<D>(
+        &mut self,
+        domain: &mut D,
+        target_watermark: SyncWatermark,
+        applied: Result<SyncWatermark, D::Error>,
+        success_readiness: impl FnOnce(ReplicaReadiness) -> ReplicaReadiness,
+    ) -> Result<(), ReplicationError>
+    where
+        D: ReplicatedLmdbDomain,
+        D::Error: std::fmt::Display,
+    {
+        let applied = match applied {
             Ok(watermark) => watermark,
             Err(err) => {
                 if self.readiness == ReplicaReadiness::FreshReadReplica {
@@ -1170,16 +1233,15 @@ impl PassiveReplicaState {
             });
         }
         if let Err(err) = domain.sync_durable() {
+            self.watermark = applied;
             if self.readiness == ReplicaReadiness::FreshReadReplica {
                 self.readiness = ReplicaReadiness::Stale;
             }
             return Err(ReplicationError::DomainSync(err.to_string()));
         }
         self.watermark = applied;
-        if self.readiness == ReplicaReadiness::FreshReadReplica {
-            self.readiness = ReplicaReadiness::Stale;
-        }
-        Ok(ack)
+        self.readiness = success_readiness(self.readiness);
+        Ok(())
     }
 
     /// Direct post-commit state transition used by [`ReplicatedLmdbStore`](crate::replication_store::ReplicatedLmdbStore)
@@ -1220,9 +1282,7 @@ impl PassiveReplicaState {
                 applied_index: snapshot_watermark.applied_index,
             });
         }
-        if snapshot_watermark.applied_index > 0 && snapshot_watermark.leader_epoch == 0 {
-            return Err(ReplicationError::InvalidLeaderEpoch { epoch: 0 });
-        }
+        validate_watermark_invariants(snapshot_watermark)?;
         if snapshot_watermark.leader_epoch < self.watermark.leader_epoch {
             return Err(ReplicationError::LeaderEpochRegression {
                 previous: self.watermark.leader_epoch,
@@ -1261,6 +1321,12 @@ pub struct InFlightCommitGuard {
     counter: Arc<AtomicU32>,
 }
 
+impl InFlightCommitGuard {
+    pub(crate) fn belongs_to(&self, active: &ActiveReplicatorState) -> bool {
+        Arc::ptr_eq(&self.counter, &active.in_flight_commits)
+    }
+}
+
 impl Drop for InFlightCommitGuard {
     fn drop(&mut self) {
         let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
@@ -1280,6 +1346,9 @@ pub struct ActiveReplicatorState {
 }
 
 impl Clone for ActiveReplicatorState {
+    /// Clones the writer state with an isolated in-flight commit counter
+    /// initialized to `0` so a stale clone cannot corrupt the live writer's
+    /// drain tracking.
     fn clone(&self) -> Self {
         Self {
             replica_id: self.replica_id,
@@ -1288,7 +1357,7 @@ impl Clone for ActiveReplicatorState {
             durability_policy: self.durability_policy,
             readiness: self.readiness,
             membership: self.membership.clone(),
-            in_flight_commits: Arc::clone(&self.in_flight_commits),
+            in_flight_commits: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -1422,7 +1491,7 @@ impl ActiveReplicatorState {
         durability_policy: DurabilityPolicy,
         membership: Option<ClusterMembership>,
     ) -> Result<Self, ReplicationError> {
-        durability_policy.validate()?;
+        validate_membership_durability(durability_policy, membership.as_ref())?;
         if leader_epoch <= watermark.leader_epoch {
             return Err(ReplicationError::StaleFence {
                 current_epoch: watermark.leader_epoch,
@@ -1871,16 +1940,23 @@ impl InMemoryCommittedLog {
             {
                 return Ok(());
             }
+            let new_count = record
+                .proof
+                .ack_replicas
+                .difference(&existing.proof.ack_replicas)
+                .count();
+            let merged_len = existing.proof.ack_replicas.len() + new_count;
+            let durable_ack_count =
+                u16::try_from(merged_len).map_err(|_| ReplicationError::InvalidCommitProof {
+                    index: existing.index,
+                    declared_count: u16::MAX,
+                    actual_count: merged_len,
+                })?;
             existing
                 .proof
                 .ack_replicas
                 .extend(record.proof.ack_replicas);
-            existing.proof.durable_ack_count = u16::try_from(existing.proof.ack_replicas.len())
-                .map_err(|_| ReplicationError::InvalidCommitProof {
-                    index: existing.index,
-                    declared_count: u16::MAX,
-                    actual_count: existing.proof.ack_replicas.len(),
-                })?;
+            existing.proof.durable_ack_count = durable_ack_count;
             return Ok(());
         }
         let tip = self
@@ -1949,6 +2025,41 @@ impl InMemoryCommittedLog {
         })
     }
 
+    fn collect_range(
+        &self,
+        start: LogIndex,
+        max_records: u16,
+        max_bytes: usize,
+        mut expected_epoch: Option<LeaderEpoch>,
+    ) -> Result<CommittedBatch, ReplicationError> {
+        if max_records == 0 {
+            return Ok(CommittedBatch::empty());
+        }
+        let mut records = Vec::new();
+        let mut total_bytes = 0usize;
+        for (_, record) in self.records.range(start..) {
+            if records.len() >= max_records as usize {
+                break;
+            }
+            if let Some(prev_epoch) = expected_epoch {
+                if record.leader_epoch < prev_epoch {
+                    return Err(ReplicationError::LeaderEpochRegression {
+                        previous: prev_epoch,
+                        actual: record.leader_epoch,
+                    });
+                }
+                expected_epoch = Some(record.leader_epoch);
+            }
+            let rec_bytes = estimated_record_bytes(record);
+            if !records.is_empty() && total_bytes.saturating_add(rec_bytes) > max_bytes {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(rec_bytes);
+            records.push(record.clone());
+        }
+        Ok(CommittedBatch { records })
+    }
+
     /// Fetches up to `max_records` retained records strictly after `watermark`,
     /// bounded by [`DEFAULT_MAX_FETCH_BATCH_BYTES`].
     ///
@@ -1968,26 +2079,11 @@ impl InMemoryCommittedLog {
         max_records: u16,
         max_bytes: usize,
     ) -> CommittedBatch {
-        if max_records == 0 {
-            return CommittedBatch::empty();
-        }
         let Some(start) = watermark.committed_index.checked_add(1) else {
             return CommittedBatch::empty();
         };
-        let mut records = Vec::new();
-        let mut total_bytes = 0usize;
-        for (_, record) in self.records.range(start..) {
-            if records.len() >= max_records as usize {
-                break;
-            }
-            let rec_bytes = estimated_record_bytes(record);
-            if !records.is_empty() && total_bytes.saturating_add(rec_bytes) > max_bytes {
-                break;
-            }
-            total_bytes = total_bytes.saturating_add(rec_bytes);
-            records.push(record.clone());
-        }
-        CommittedBatch { records }
+        self.collect_range(start, max_records, max_bytes, None)
+            .expect("unchecked range fetch cannot return an epoch regression error")
     }
 
     /// Fetches up to `max_records` records strictly after `watermark`, bounded by
@@ -2032,31 +2128,8 @@ impl InMemoryCommittedLog {
         if let Some(next_record) = self.records.get(&start) {
             validate_fetch_next_link(watermark, self.latest_watermark, next_record)?;
         }
-        if max_records == 0 {
-            return Ok(FetchOutcome::Batch(CommittedBatch::empty()));
-        }
-        let mut records = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut expected_epoch = watermark.leader_epoch;
-        for (_, record) in self.records.range(start..) {
-            if records.len() >= max_records as usize {
-                break;
-            }
-            if record.leader_epoch < expected_epoch {
-                return Err(ReplicationError::LeaderEpochRegression {
-                    previous: expected_epoch,
-                    actual: record.leader_epoch,
-                });
-            }
-            let rec_bytes = estimated_record_bytes(record);
-            if !records.is_empty() && total_bytes.saturating_add(rec_bytes) > max_bytes {
-                break;
-            }
-            expected_epoch = record.leader_epoch;
-            total_bytes = total_bytes.saturating_add(rec_bytes);
-            records.push(record.clone());
-        }
-        Ok(FetchOutcome::Batch(CommittedBatch { records }))
+        self.collect_range(start, max_records, max_bytes, Some(watermark.leader_epoch))
+            .map(FetchOutcome::Batch)
     }
 
     /// Fetches up to `max_records` records strictly after `watermark`, returning
