@@ -1380,7 +1380,18 @@ impl PassiveReplicaState {
             self.watermark.leader_epoch,
             self.watermark.applied_index,
             snapshot_watermark,
-        )
+        )?;
+        if self.readiness != ReplicaReadiness::Diverged
+            && snapshot_watermark.applied_index > 0
+            && self.watermark.applied_index == snapshot_watermark.applied_index
+            && self.watermark.leader_epoch == snapshot_watermark.leader_epoch
+            && self.watermark.last_applied_hash != snapshot_watermark.last_applied_hash
+        {
+            return Err(ReplicationError::ConflictingRecord {
+                index: snapshot_watermark.applied_index,
+            });
+        }
+        Ok(())
     }
 
     /// Installs a trusted snapshot watermark after external snapshot restore.

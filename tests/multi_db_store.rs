@@ -2046,3 +2046,190 @@ fn cross_kind_and_same_dir_inode_aliasing_is_rejected() {
         Some(b"intact".to_vec())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn open_rejects_symlink_data_and_lock_files_without_overwriting_or_creating_targets() {
+    use shared_lmdb::{LmdbTimeseriesStore, RotationPolicy, StoreConfig};
+
+    let dir = temp_dir("shared-lmdb-symlink-data-lock");
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"precious-data").expect("write victim");
+    let dangling_lock = dir.path().join("nonexistent_lock");
+    let dangling_data = dir.path().join("nonexistent_data");
+
+    // 1. Symlink lock.mdb -> existing unrelated file (victim.txt)
+    let lock_victim_dir = dir.path().join("lock_victim");
+    std::fs::create_dir_all(&lock_victim_dir).expect("create lock_victim_dir");
+    std::os::unix::fs::symlink(&victim, lock_victim_dir.join("lock.mdb"))
+        .expect("symlink lock.mdb -> victim");
+
+    let err = LmdbMultiDbStore::open(
+        &lock_victim_dir,
+        MultiDbStoreConfig::new(["raft_log"]),
+        "multi-lock-victim",
+    )
+    .expect_err("multi-db open must reject symlink lock.mdb -> victim");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read victim"),
+        b"precious-data"
+    );
+
+    let err = LmdbTimeseriesStore::open(
+        &lock_victim_dir,
+        StoreConfig::new("ts", RotationPolicy::Forever),
+        "ts-lock-victim",
+    )
+    .expect_err("timeseries open must reject symlink lock.mdb -> victim");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).expect("read victim"),
+        b"precious-data"
+    );
+
+    // 2. Dangling symlink lock.mdb -> nonexistent_lock
+    let lock_dangling_dir = dir.path().join("lock_dangling");
+    std::fs::create_dir_all(&lock_dangling_dir).expect("create lock_dangling_dir");
+    std::os::unix::fs::symlink(&dangling_lock, lock_dangling_dir.join("lock.mdb"))
+        .expect("symlink lock.mdb -> nonexistent_lock");
+
+    let err = LmdbMultiDbStore::open(
+        &lock_dangling_dir,
+        MultiDbStoreConfig::new(["raft_log"]),
+        "multi-lock-dangling",
+    )
+    .expect_err("multi-db open must reject dangling symlink lock.mdb");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert!(
+        !dangling_lock.exists(),
+        "dangling lock target must not be created"
+    );
+
+    let err = LmdbTimeseriesStore::open(
+        &lock_dangling_dir,
+        StoreConfig::new("ts", RotationPolicy::Forever),
+        "ts-lock-dangling",
+    )
+    .expect_err("timeseries open must reject dangling symlink lock.mdb");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert!(
+        !dangling_lock.exists(),
+        "dangling lock target must not be created"
+    );
+
+    // 3. Dangling symlink data.mdb -> nonexistent_data
+    let data_dangling_dir = dir.path().join("data_dangling");
+    std::fs::create_dir_all(&data_dangling_dir).expect("create data_dangling_dir");
+    std::os::unix::fs::symlink(&dangling_data, data_dangling_dir.join("data.mdb"))
+        .expect("symlink data.mdb -> nonexistent_data");
+
+    let err = LmdbMultiDbStore::open(
+        &data_dangling_dir,
+        MultiDbStoreConfig::new(["raft_log"]),
+        "multi-data-dangling",
+    )
+    .expect_err("multi-db open must reject dangling symlink data.mdb");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert!(
+        !dangling_data.exists(),
+        "dangling data target must not be created"
+    );
+
+    let err = LmdbTimeseriesStore::open(
+        &data_dangling_dir,
+        StoreConfig::new("ts", RotationPolicy::Forever),
+        "ts-data-dangling",
+    )
+    .expect_err("timeseries open must reject dangling symlink data.mdb");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+    assert!(
+        !dangling_data.exists(),
+        "dangling data target must not be created"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn open_rejects_fifo_data_and_lock_files_without_blocking() {
+    use shared_lmdb::{LmdbTimeseriesStore, RotationPolicy, StoreConfig};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn mkfifo(path: &std::path::Path) {
+        let c = CString::new(path.as_os_str().as_bytes()).expect("cstr");
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    }
+
+    let dir = temp_dir("shared-lmdb-fifo-data-lock");
+
+    // 1. FIFO at data.mdb with open_existing_read_only
+    let data_fifo_dir = dir.path().join("data_fifo");
+    std::fs::create_dir_all(&data_fifo_dir).expect("create data_fifo_dir");
+    mkfifo(&data_fifo_dir.join("data.mdb"));
+
+    let (tx, rx) = mpsc::channel();
+    let path_for_thread = data_fifo_dir.clone();
+    std::thread::spawn(move || {
+        let res = LmdbMultiDbStore::open_existing_read_only(
+            &path_for_thread,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "ro-fifo-data",
+        );
+        let _ = tx.send(res.map(|_| ()));
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open_existing_read_only on FIFO data.mdb must not block");
+    let err = res.expect_err("FIFO data.mdb must be rejected");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+
+    // 2. FIFO at lock.mdb with LmdbMultiDbStore::open and LmdbTimeseriesStore::open
+    let lock_fifo_dir = dir.path().join("lock_fifo");
+    std::fs::create_dir_all(&lock_fifo_dir).expect("create lock_fifo_dir");
+    mkfifo(&lock_fifo_dir.join("lock.mdb"));
+
+    let err = LmdbMultiDbStore::open(
+        &lock_fifo_dir,
+        MultiDbStoreConfig::new(["raft_log"]),
+        "multi-fifo-lock",
+    )
+    .expect_err("FIFO lock.mdb must be rejected by multi-db open");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+
+    let err = LmdbTimeseriesStore::open(
+        &lock_fifo_dir,
+        StoreConfig::new("ts", RotationPolicy::Forever),
+        "ts-fifo-lock",
+    )
+    .expect_err("FIFO lock.mdb must be rejected by timeseries open");
+    assert!(
+        matches!(err, LmdbError::Validation(_)),
+        "expected Validation, got {err:?}"
+    );
+}

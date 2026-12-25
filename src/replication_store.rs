@@ -350,6 +350,15 @@ impl ReplicatedLmdbStore {
         if readiness != ReplicaReadiness::FreshReadReplica {
             return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
         }
+        let persisted_wm = self.read_watermark(rtxn)?;
+        let passive_wm = passive.watermark();
+        if persisted_wm != passive_wm {
+            return Err(ReplicationError::WatermarkDiverged {
+                local_index: persisted_wm.committed_index,
+                remote_index: passive_wm.committed_index,
+            }
+            .into());
+        }
         Ok(())
     }
 
@@ -1715,53 +1724,76 @@ impl ReplicatedLmdbStore {
             meta.watermark.applied_index,
             snapshot_watermark,
         )?;
-        if snapshot_watermark.applied_index > 0 {
-            let idx = snapshot_watermark.applied_index;
-            let reject_same_epoch_conflict =
-                meta.readiness == PersistedReadiness::Normal && !passive_is_diverged;
-            let check_entry = |entry_epoch: LeaderEpoch, entry_hash: LogHash| {
-                if entry_epoch > snapshot_watermark.leader_epoch {
-                    return Err(ReplicationStoreError::Replication(
-                        ReplicationError::LeaderEpochRegression {
-                            previous: entry_epoch,
-                            actual: snapshot_watermark.leader_epoch,
-                        },
-                    ));
-                }
-                if reject_same_epoch_conflict
-                    && entry_epoch == snapshot_watermark.leader_epoch
-                    && entry_hash != snapshot_watermark.last_applied_hash
-                {
-                    return Err(ReplicationStoreError::Replication(
-                        ReplicationError::ConflictingRecord { index: idx },
-                    ));
-                }
-                Ok(())
-            };
-            let staged_key = staged_meta_key(idx);
-            if let Some(raw) =
-                self.meta_db
-                    .get(wtxn, &staged_key)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed reading staged proposal {idx}"),
-                        source,
-                    })?
-            {
-                let staged = decode_prepared_record(raw, Some(idx))?;
-                check_entry(staged.leader_epoch, staged.record_hash)?;
+        let reject_same_epoch_conflict =
+            meta.readiness == PersistedReadiness::Normal && !passive_is_diverged;
+        if reject_same_epoch_conflict
+            && snapshot_watermark.applied_index > 0
+            && meta.watermark.applied_index == snapshot_watermark.applied_index
+            && meta.watermark.leader_epoch == snapshot_watermark.leader_epoch
+            && meta.watermark.last_applied_hash != snapshot_watermark.last_applied_hash
+        {
+            return Err(ReplicationError::ConflictingRecord {
+                index: snapshot_watermark.applied_index,
             }
-            let discarded_key = discarded_meta_key(idx);
-            if let Some(raw) =
-                self.meta_db
-                    .get(wtxn, &discarded_key)
-                    .map_err(|source| LmdbError::Heed {
-                        context: format!("failed reading discarded stage tombstone {idx}"),
-                        source,
-                    })?
-            {
-                let (disc_epoch, disc_hash) = decode_discarded_entry(raw)?;
-                check_entry(disc_epoch, disc_hash)?;
+            .into());
+        }
+        let check_entry = |idx: LogIndex, entry_epoch: LeaderEpoch, entry_hash: LogHash| {
+            if entry_epoch > snapshot_watermark.leader_epoch {
+                return Err(ReplicationStoreError::Replication(
+                    ReplicationError::LeaderEpochRegression {
+                        previous: entry_epoch,
+                        actual: snapshot_watermark.leader_epoch,
+                    },
+                ));
             }
+            if reject_same_epoch_conflict
+                && snapshot_watermark.applied_index > 0
+                && idx == snapshot_watermark.applied_index
+                && entry_epoch == snapshot_watermark.leader_epoch
+                && entry_hash != snapshot_watermark.last_applied_hash
+            {
+                return Err(ReplicationStoreError::Replication(
+                    ReplicationError::ConflictingRecord { index: idx },
+                ));
+            }
+            Ok(())
+        };
+        let staged_range = staged_prefix_range();
+        let staged_iter =
+            self.meta_db
+                .range(wtxn, &staged_range)
+                .map_err(|source| LmdbError::Heed {
+                    context: "failed scanning staged proposals on snapshot install".to_string(),
+                    source,
+                })?;
+        for row in staged_iter {
+            let (key, raw) = row.map_err(|source| LmdbError::Heed {
+                context: "failed reading staged proposal on snapshot install".to_string(),
+                source,
+            })?;
+            let idx = decode_staged_meta_key(key)?;
+            let staged = decode_prepared_record(raw, Some(idx))?;
+            check_entry(idx, staged.leader_epoch, staged.record_hash)?;
+        }
+        let discarded_range = (
+            Bound::Included(META_PREFIX_DISCARDED),
+            Bound::Excluded(META_PREFIX_DISCARDED_UPPER),
+        );
+        let discarded_iter = self
+            .meta_db
+            .range(wtxn, &discarded_range)
+            .map_err(|source| LmdbError::Heed {
+                context: "failed scanning discarded tombstones on snapshot install".to_string(),
+                source,
+            })?;
+        for row in discarded_iter {
+            let (key, raw) = row.map_err(|source| LmdbError::Heed {
+                context: "failed reading discarded tombstone on snapshot install".to_string(),
+                source,
+            })?;
+            let idx = decode_discarded_meta_key(key)?;
+            let (disc_epoch, disc_hash) = decode_discarded_entry(raw)?;
+            check_entry(idx, disc_epoch, disc_hash)?;
         }
         Ok(())
     }
@@ -2340,6 +2372,12 @@ impl ReplicatedLmdbStore {
             if last_index > meta.watermark.committed_index {
                 return Err(LmdbError::Validation(format!(
                     "corrupt replication log: orphan record at index {last_index} exceeds committed_index {}",
+                    meta.watermark.committed_index
+                )));
+            }
+            if last_index < meta.watermark.committed_index {
+                return Err(LmdbError::Validation(format!(
+                    "corrupt replication log: missing tail record after index {last_index} (committed_index is {})",
                     meta.watermark.committed_index
                 )));
             }
@@ -4193,5 +4231,327 @@ mod tests {
             ),
             "expected LeaderEpochRegression(3 -> 1), got {err:?}"
         );
+    }
+
+    #[test]
+    fn install_snapshot_scans_all_staged_and_discarded_entries_for_epoch_and_corruption() {
+        let dir = TempDir::new().unwrap();
+        let mut config =
+            MultiDbStoreConfig::new(["kv", "snap_src"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 2;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "snap-scan-all-entries").unwrap();
+        store
+            .store()
+            .write_transaction(|txn| txn.put("snap_src", b"sk", b"sv"))
+            .unwrap();
+        let mut passive = store.restore_passive_state(2).unwrap();
+
+        let wm0 = SyncWatermark::default();
+        let wm2_e3 = SyncWatermark {
+            leader_epoch: 3,
+            committed_index: 2,
+            applied_index: 2,
+            last_applied_hash: [0x22; 32],
+        };
+
+        let h1_e5 = compute_record_hash(5, 1, [0; 32], 1, b"s1");
+        let staged_1_e5 = encode_prepared_record(&PreparedRecord {
+            leader_epoch: 5,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: h1_e5,
+            writer_replica_id: 1,
+            payload: b"s1".to_vec(),
+        })
+        .unwrap();
+        let h3_e5 = compute_record_hash(5, 3, [0x11; 32], 1, b"s3");
+        let staged_3_e5 = encode_prepared_record(&PreparedRecord {
+            leader_epoch: 5,
+            index: 3,
+            previous_hash: [0x11; 32],
+            record_hash: h3_e5,
+            writer_replica_id: 1,
+            payload: b"s3".to_vec(),
+        })
+        .unwrap();
+
+        // 1a. staged:1 at epoch 5 blocks both genesis (epoch=0, idx=0) and (epoch=3, idx=2).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(1), &staged_1_e5)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        assert_eq!(store.highest_fenced_epoch().unwrap(), 0);
+        assert_eq!(store.watermark().unwrap(), wm0);
+        for target in [wm0, wm2_e3] {
+            let err = store
+                .install_snapshot_atomic(&mut passive, target, |_| Ok(()))
+                .expect_err("staged:1 at epoch 5 must block lower-epoch snapshot");
+            assert!(
+                matches!(
+                    err,
+                    ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                        previous: 5,
+                        actual,
+                    }) if actual == target.leader_epoch
+                ),
+                "expected LeaderEpochRegression(5 -> {}), got {err:?}",
+                target.leader_epoch
+            );
+        }
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &staged_meta_key(1))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 1b. discarded:1 at epoch 5 blocks both genesis (epoch=0, idx=0) and (epoch=3, idx=2).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &staged_meta_key(1))
+                .unwrap();
+            store
+                .meta_db
+                .put(
+                    &mut wtxn,
+                    &discarded_meta_key(1),
+                    &encode_discarded_entry(5, h1_e5),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        for target in [wm0, wm2_e3] {
+            let err = store
+                .install_snapshot_atomic(&mut passive, target, |_| Ok(()))
+                .expect_err("discarded:1 at epoch 5 must block lower-epoch snapshot");
+            assert!(
+                matches!(
+                    err,
+                    ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                        previous: 5,
+                        actual,
+                    }) if actual == target.leader_epoch
+                ),
+                "expected LeaderEpochRegression(5 -> {}), got {err:?}",
+                target.leader_epoch
+            );
+        }
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &discarded_meta_key(1))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 2a. staged:3 at epoch 5 blocks snapshot at (epoch=3, idx=2).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &discarded_meta_key(1))
+                .unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(3), &staged_3_e5)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let err = store
+            .install_snapshot_atomic(&mut passive, wm2_e3, |_| Ok(()))
+            .expect_err("staged:3 at epoch 5 must block snapshot at (3, 2)");
+        assert!(
+            matches!(
+                err,
+                ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                    previous: 5,
+                    actual: 3,
+                })
+            ),
+            "expected LeaderEpochRegression(5 -> 3), got {err:?}"
+        );
+
+        // 2b. discarded:3 at epoch 5 blocks snapshot at (epoch=3, idx=2).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &staged_meta_key(3))
+                .unwrap();
+            store
+                .meta_db
+                .put(
+                    &mut wtxn,
+                    &discarded_meta_key(3),
+                    &encode_discarded_entry(5, h3_e5),
+                )
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        let err = store
+            .install_snapshot_atomic(&mut passive, wm2_e3, |_| Ok(()))
+            .expect_err("discarded:3 at epoch 5 must block snapshot at (3, 2)");
+        assert!(
+            matches!(
+                err,
+                ReplicationStoreError::Replication(ReplicationError::LeaderEpochRegression {
+                    previous: 5,
+                    actual: 3,
+                })
+            ),
+            "expected LeaderEpochRegression(5 -> 3), got {err:?}"
+        );
+
+        // 3a. Corrupt staged:1 BLAKE3 checksum fails closed for both snapshot entrypoints at (epoch=2, idx=2).
+        let wm2_e2 = SyncWatermark {
+            leader_epoch: 2,
+            committed_index: 2,
+            applied_index: 2,
+            last_applied_hash: [0x22; 32],
+        };
+        let mut corrupt_staged_1 = staged_1_e5;
+        let last = corrupt_staged_1.len() - 1;
+        corrupt_staged_1[last] ^= 0x5A;
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &discarded_meta_key(3))
+                .unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &staged_meta_key(1), &corrupt_staged_1)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        for err in [
+            store
+                .install_snapshot_atomic(&mut passive, wm2_e2, |_| Ok(()))
+                .expect_err("install_snapshot_atomic must reject corrupt staged:1"),
+            store
+                .install_snapshot_from_db_atomic(
+                    &mut passive,
+                    wm2_e2,
+                    "snap_src",
+                    &["kv"],
+                    |txn, k, v| txn.put("kv", k, v),
+                )
+                .expect_err("install_snapshot_from_db_atomic must reject corrupt staged:1"),
+        ] {
+            assert!(
+                matches!(err, ReplicationStoreError::Lmdb(LmdbError::Validation(_))),
+                "expected Validation error, got {err:?}"
+            );
+        }
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &staged_meta_key(1))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // 3b. Corrupt discarded:1 BLAKE3 checksum fails closed for both snapshot entrypoints at (epoch=2, idx=2).
+        let mut corrupt_disc_1 = encode_discarded_entry(2, [0xAA; 32]);
+        let last = corrupt_disc_1.len() - 1;
+        corrupt_disc_1[last] ^= 0x5A;
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .meta_db
+                .delete(&mut wtxn, &staged_meta_key(1))
+                .unwrap();
+            store
+                .meta_db
+                .put(&mut wtxn, &discarded_meta_key(1), &corrupt_disc_1)
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+        for err in [
+            store
+                .install_snapshot_atomic(&mut passive, wm2_e2, |_| Ok(()))
+                .expect_err("install_snapshot_atomic must reject corrupt discarded:1"),
+            store
+                .install_snapshot_from_db_atomic(
+                    &mut passive,
+                    wm2_e2,
+                    "snap_src",
+                    &["kv"],
+                    |txn, k, v| txn.put("kv", k, v),
+                )
+                .expect_err("install_snapshot_from_db_atomic must reject corrupt discarded:1"),
+        ] {
+            assert!(
+                matches!(err, ReplicationStoreError::Lmdb(LmdbError::Validation(_))),
+                "expected Validation error, got {err:?}"
+            );
+        }
+        {
+            let rtxn = store.env().read_txn().unwrap();
+            assert!(
+                store
+                    .meta_db
+                    .get(&rtxn, &discarded_meta_key(1))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_after_detects_missing_tail_record_below_committed_index() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store = ReplicatedLmdbStore::open(dir.path(), config, "missing-tail-record").unwrap();
+        let mut active = store
+            .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        for i in 1_u8..=3 {
+            store
+                .execute_active_write(&mut active, vec![i], |txn, _| txn.put("kv", &[i], &[i]))
+                .unwrap();
+        }
+        assert_eq!(store.watermark().unwrap().committed_index, 3);
+
+        // Delete record 3 directly from log_db so last_index (2) < committed_index (3).
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .log_db
+                .delete(&mut wtxn, &3_u64.to_be_bytes())
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        for max_records in [0_u16, 1_u16] {
+            let err = store
+                .fetch_after_with_byte_limit(SyncWatermark::default(), max_records, 64 * 1024)
+                .expect_err("fetch_after must fail closed on missing tail record");
+            assert!(
+                matches!(
+                    &err,
+                    ReplicationStoreError::Lmdb(LmdbError::Validation(msg))
+                        if msg.contains("missing tail record")
+                ),
+                "max_records={max_records}: expected Validation containing 'missing tail record', got {err:?}"
+            );
+        }
     }
 }
