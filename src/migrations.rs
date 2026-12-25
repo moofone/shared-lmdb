@@ -2236,6 +2236,7 @@ fn validate_target_map_size(target_map_size: Option<usize>) -> Result<(), Migrat
     Ok(())
 }
 
+#[cfg(unix)]
 fn nearest_existing_ancestor(path: &Path) -> &Path {
     let mut probe = path;
     while !probe.exists() {

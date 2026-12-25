@@ -1020,7 +1020,7 @@ impl EnvIdentity {
 #[cfg(unix)]
 pub(crate) type OpenEnvHandle = Arc<OpenEnvGuard>;
 #[cfg(not(unix))]
-pub(crate) type OpenEnvHandle = ();
+pub(crate) struct OpenEnvHandle;
 
 #[cfg(unix)]
 pub(crate) struct OpenEnvGuard {
@@ -1317,7 +1317,7 @@ fn open_env_guarded(
     {
         let env = open_env(root)?;
         let env_id = EnvIdentity::from_env(&env)?;
-        Ok((env, env_id, ()))
+        Ok((env, env_id, OpenEnvHandle))
     }
 }
 
@@ -1704,7 +1704,7 @@ impl LmdbMultiDbStore {
         #[cfg(unix)]
         let (env_id, open_guard) = register_existing_env_guard(&env)?;
         #[cfg(not(unix))]
-        let (env_id, open_guard) = (EnvIdentity::from_env(&env)?, ());
+        let (env_id, open_guard) = (EnvIdentity::from_env(&env)?, OpenEnvHandle);
         Self::from_env_with_guard(env, env_id, open_guard, collected_names, label, None)
     }
 
@@ -1748,7 +1748,7 @@ impl LmdbMultiDbStore {
         })?;
 
         #[cfg(not(unix))]
-        let () = open_guard;
+        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             env_id,
@@ -1847,7 +1847,7 @@ impl LmdbMultiDbStore {
         };
 
         #[cfg(not(unix))]
-        let () = open_guard;
+        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             env_id,
@@ -2667,7 +2667,7 @@ impl LmdbTimeseriesStore {
         })?;
 
         #[cfg(not(unix))]
-        let () = open_guard;
+        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             db,
