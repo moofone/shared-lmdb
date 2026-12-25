@@ -1512,6 +1512,7 @@ enum WindowsPathRoot {
     Relative,
     RootDir,
     Unc,
+    Device,
     Disk,
 }
 
@@ -1522,11 +1523,20 @@ fn split_windows_path(s: &str) -> (WindowsPathRoot, Vec<&str>) {
             .filter(|part| !part.is_empty() && *part != ".")
             .collect()
     }
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    let raw_bytes = s.as_bytes();
+    if raw_bytes.len() >= 8 && raw_bytes[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         return (WindowsPathRoot::Unc, collect_parts(&s[8..]));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\.\").or_else(|| s.strip_prefix("//./")) {
+        return (WindowsPathRoot::Device, collect_parts(rest));
     }
     let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
     if let Some(rest) = stripped.strip_prefix(r"\\") {
+        return (WindowsPathRoot::Unc, collect_parts(rest));
+    }
+    if !stripped.starts_with("//?/")
+        && let Some(rest) = stripped.strip_prefix("//")
+    {
         return (WindowsPathRoot::Unc, collect_parts(rest));
     }
     let bytes = stripped.as_bytes();
@@ -1555,13 +1565,10 @@ fn windows_paths_equal_str(a: &str, b: &str) -> bool {
             .all(|(pa, pb)| pa.eq_ignore_ascii_case(pb))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(all(windows, feature = "migrations"), test))]
 fn windows_path_starts_with_str(path: &str, base: &str) -> bool {
     let (root_p, parts_p) = split_windows_path(path);
     let (root_b, parts_b) = split_windows_path(base);
-    if root_b == WindowsPathRoot::Relative && parts_b.is_empty() {
-        return true;
-    }
     root_p == root_b
         && parts_p.len() >= parts_b.len()
         && parts_b
@@ -6118,8 +6125,44 @@ mod tests {
             r"\\?\UNC\Srv\Share\Live\nested",
             r"\\srv\share\live"
         ));
-        assert!(windows_path_starts_with_str(r"C:\Data\Live", ""));
+        assert!(!windows_path_starts_with_str(r"C:\Data\Live", ""));
+        assert!(windows_path_starts_with_str(r"a\b", ""));
         assert!(!windows_path_starts_with_str(r"a\b\c", r"\a\b"));
+    }
+
+    #[test]
+    fn windows_path_split_handles_utf8_boundaries_forward_unc_and_device_paths() {
+        // Multi-byte UTF-8 character straddling byte index 8 must not panic.
+        assert!(windows_paths_equal_str(
+            r"C:\dir\日本語",
+            r"\\?\c:/dir/日本語/"
+        ));
+        assert!(windows_paths_equal_str(r"C:\dataé", r"c:\DATAé"));
+        assert!(windows_path_starts_with_str(
+            r"C:\dir\日本語\sub",
+            r"c:\dir\日本語"
+        ));
+
+        // Forward-slash UNC paths must parse as UNC, not RootDir.
+        assert!(windows_paths_equal_str(
+            r"//server/share/db",
+            r"\\SERVER\Share\Db"
+        ));
+        assert!(windows_paths_equal_str(
+            r"//server/share/db",
+            r"\\?\UNC\server\share\db"
+        ));
+        assert!(!windows_paths_equal_str(
+            r"//server/share",
+            r"/server/share"
+        ));
+
+        // Device namespace paths must not collide with UNC or disk paths.
+        assert!(windows_paths_equal_str(r"\\.\C:\foo", r"//./c:/FOO"));
+        assert!(!windows_paths_equal_str(r"\\.\C:\foo", r"C:\foo"));
+        assert!(!windows_paths_equal_str(r"\\.\pipe\foo", r"\\pipe\foo"));
+        assert!(!windows_paths_equal_str(r"\\.\foo", r"//foo"));
+        assert!(!windows_paths_equal_str(r"//?/C:/foo", r"\\?\C:/foo"));
     }
 }
 

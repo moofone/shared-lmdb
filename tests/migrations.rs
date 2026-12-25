@@ -4650,3 +4650,132 @@ fn recover_interrupted_migration_rejects_symlink_shadow_and_backup() {
             .expect_err("symlink backup_dir must be rejected by recovery");
     assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn recover_interrupted_migration_handles_dangling_source_symlink_roll_forward_and_back() {
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+
+    // Roll-forward case: source_dir is a symlink whose target was renamed to backup before crash.
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let link_dir = paths.dir.path().join("live_symlink");
+        std::os::unix::fs::symlink(&paths.live, &link_dir).expect("create symlink");
+
+        let report = {
+            let store = open_store(&paths.live);
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &codec,
+                &auth,
+                run_policy(),
+            )
+            .dry_run()
+            .expect("build shadow")
+        };
+
+        std::fs::rename(&paths.live, &paths.backup).expect("simulate live -> backup rename");
+        assert!(
+            std::fs::symlink_metadata(&link_dir)
+                .expect("lstat link")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            !link_dir.exists(),
+            "link_dir should be dangling mid-cutover"
+        );
+        let journal_path =
+            write_test_journal(&paths, None, &report.manifest.manifest_hash_hex(), "");
+
+        assert_eq!(
+            recover_interrupted_migration(&link_dir, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect("recover roll-forward through dangling symlink"),
+            CutoverRecoveryOutcome::RolledForward
+        );
+        assert!(!journal_path.exists());
+        assert!(
+            std::fs::symlink_metadata(&link_dir)
+                .expect("lstat link after recovery")
+                .file_type()
+                .is_symlink()
+        );
+        let live_store = open_store(&link_dir);
+        assert_eq!(
+            live_store.load_from("auth", 0).expect("live rows"),
+            vec![(1_u64, b"v2:alice".to_vec())]
+        );
+        verify_migration_artifacts(live_store.env(), &codec, &auth).expect("verify rolled forward");
+    }
+
+    // Roll-back case: source_dir is a dangling symlink and shadow is incomplete.
+    {
+        let paths = TestPaths::new();
+        let prev = paths.dir.path().join(".live.preupgrade.prev.1.1");
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"orig".as_slice())])],
+            1,
+        );
+        let link_dir = paths.dir.path().join("live_symlink");
+        std::os::unix::fs::symlink(&paths.live, &link_dir).expect("create symlink");
+
+        std::fs::create_dir_all(&prev).expect("create prev dir");
+        std::fs::write(prev.join("marker"), "old-backup").expect("prev marker");
+        std::fs::create_dir_all(&paths.shadow).expect("create incomplete shadow");
+        std::fs::write(paths.shadow.join(".in_progress"), "incomplete").expect("sentinel");
+        std::fs::rename(&paths.live, &paths.backup).expect("simulate live -> backup");
+        assert!(
+            !link_dir.exists(),
+            "link_dir should be dangling mid-cutover"
+        );
+
+        let journal_path = write_test_journal(&paths, Some(&prev), &"00".repeat(32), "");
+
+        assert_eq!(
+            recover_interrupted_migration(&link_dir, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect("recover rollback through dangling symlink"),
+            CutoverRecoveryOutcome::RolledBack
+        );
+        assert!(!journal_path.exists());
+        assert_eq!(
+            std::fs::read_to_string(paths.backup.join("marker")).expect("restored prev backup"),
+            "old-backup"
+        );
+        assert_eq!(
+            open_store(&link_dir)
+                .load_from("auth", 0)
+                .expect("restored via symlink"),
+            vec![(1_u64, b"orig".to_vec())]
+        );
+    }
+
+    // Symlink cycle must be rejected with Validation.
+    {
+        let paths = TestPaths::new();
+        let cyc_a = paths.dir.path().join("cyc_a");
+        let cyc_b = paths.dir.path().join("cyc_b");
+        std::os::unix::fs::symlink(&cyc_b, &cyc_a).expect("symlink a->b");
+        std::os::unix::fs::symlink(&cyc_a, &cyc_b).expect("symlink b->a");
+
+        let err =
+            recover_interrupted_migration(&cyc_a, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("symlink cycle must be rejected");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for symlink cycle, got {err:?}"
+        );
+    }
+}
