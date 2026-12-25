@@ -4621,3 +4621,32 @@ fn journal_gates_propagate_non_not_found_io_errors_and_validate_prev_dir() {
     assert!(rogue_prev.join("precious").exists());
     assert!(journal_path.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn recover_interrupted_migration_rejects_symlink_shadow_and_backup() {
+    let paths = TestPaths::new();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let real_shadow = paths.dir.path().join("real_shadow");
+    let real_backup = paths.dir.path().join("real_backup");
+    std::fs::create_dir_all(&real_shadow).expect("create real_shadow");
+    std::fs::create_dir_all(&real_backup).expect("create real_backup");
+    std::os::unix::fs::symlink(&real_shadow, &paths.shadow).expect("symlink shadow");
+    std::os::unix::fs::symlink(&real_backup, &paths.backup).expect("symlink backup");
+
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let err =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &real_backup, &codec, &auth)
+            .expect_err("symlink shadow_dir must be rejected by recovery");
+    assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+
+    let err =
+        recover_interrupted_migration(&paths.live, &real_shadow, &paths.backup, &codec, &auth)
+            .expect_err("symlink backup_dir must be rejected by recovery");
+    assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+}
