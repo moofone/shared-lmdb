@@ -215,12 +215,7 @@ impl PreparedRecord {
     /// Returns `true` when this prepared record carries the exact same identity
     /// and payload fields as `record` (ignoring `record.proof`).
     pub(crate) fn matches_committed(&self, record: &CommittedRecord) -> bool {
-        self.leader_epoch == record.leader_epoch
-            && self.index == record.index
-            && self.previous_hash == record.previous_hash
-            && self.record_hash == record.record_hash
-            && self.writer_replica_id == record.writer_replica_id
-            && self.payload == record.payload
+        RecordFields::from_prepared(self).matches_identity(&RecordFields::from_committed(record))
     }
 }
 
@@ -306,11 +301,8 @@ impl ReplicaAck {
         self.leader_epoch == leader_epoch && self.index == index && self.record_hash == record_hash
     }
 
-    /// Verifies only that this acknowledgement is bound to `prepared`'s record tuple.
-    fn verify_binding_for_prepared(
-        &self,
-        prepared: &PreparedRecord,
-    ) -> Result<(), ReplicationError> {
+    /// Verifies both the canonical ack digest and binding to `prepared`.
+    pub fn verify_for_prepared(&self, prepared: &PreparedRecord) -> Result<(), ReplicationError> {
         if !self.matches_record(prepared.leader_epoch, prepared.index, prepared.record_hash) {
             return Err(ReplicationError::InvalidReplicaAck {
                 replica_id: self.replica_id,
@@ -318,12 +310,6 @@ impl ReplicaAck {
                 reason: "ack tuple does not match prepared record",
             });
         }
-        Ok(())
-    }
-
-    /// Verifies both the canonical ack digest and binding to `prepared`.
-    pub fn verify_for_prepared(&self, prepared: &PreparedRecord) -> Result<(), ReplicationError> {
-        self.verify_binding_for_prepared(prepared)?;
         if !self.verify_digest() {
             return Err(ReplicationError::InvalidReplicaAck {
                 replica_id: self.replica_id,
@@ -726,13 +712,99 @@ pub(crate) fn validate_record_link(
     )
 }
 
+/// Borrowed canonical identity fields shared between [`PreparedRecord`] and
+/// [`CommittedRecord`] for equality comparisons and frame encoding/decoding.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RecordFields<'a> {
+    pub(crate) leader_epoch: LeaderEpoch,
+    pub(crate) index: LogIndex,
+    pub(crate) previous_hash: LogHash,
+    pub(crate) record_hash: LogHash,
+    pub(crate) writer_replica_id: ReplicaId,
+    pub(crate) payload: &'a [u8],
+}
+
+impl<'a> RecordFields<'a> {
+    pub(crate) fn from_prepared(prepared: &'a PreparedRecord) -> Self {
+        Self {
+            leader_epoch: prepared.leader_epoch,
+            index: prepared.index,
+            previous_hash: prepared.previous_hash,
+            record_hash: prepared.record_hash,
+            writer_replica_id: prepared.writer_replica_id,
+            payload: &prepared.payload,
+        }
+    }
+
+    pub(crate) fn from_committed(record: &'a CommittedRecord) -> Self {
+        Self {
+            leader_epoch: record.leader_epoch,
+            index: record.index,
+            previous_hash: record.previous_hash,
+            record_hash: record.record_hash,
+            writer_replica_id: record.writer_replica_id,
+            payload: &record.payload,
+        }
+    }
+
+    pub(crate) fn matches_identity(&self, other: &RecordFields<'_>) -> bool {
+        self.leader_epoch == other.leader_epoch
+            && self.index == other.index
+            && self.previous_hash == other.previous_hash
+            && self.record_hash == other.record_hash
+            && self.writer_replica_id == other.writer_replica_id
+            && self.payload == other.payload
+    }
+
+    pub(crate) fn matches_prepared(&self, prepared: &PreparedRecord) -> bool {
+        self.matches_identity(&RecordFields::from_prepared(prepared))
+    }
+}
+
 pub(crate) fn same_record_identity(a: &CommittedRecord, b: &CommittedRecord) -> bool {
-    a.leader_epoch == b.leader_epoch
-        && a.index == b.index
-        && a.previous_hash == b.previous_hash
-        && a.record_hash == b.record_hash
-        && a.writer_replica_id == b.writer_replica_id
-        && a.payload == b.payload
+    RecordFields::from_committed(a).matches_identity(&RecordFields::from_committed(b))
+}
+
+/// Pre-loop fetch decision shared between [`InMemoryCommittedLog`] and
+/// [`crate::replication_store::ReplicatedLmdbStore`].
+pub(crate) enum FetchStart<T> {
+    Outcome(FetchOutcome),
+    Ready {
+        start: LogIndex,
+        next_record: Option<T>,
+    },
+}
+
+pub(crate) fn resolve_fetch_start<T, E>(
+    watermark: SyncWatermark,
+    latest_watermark: SyncWatermark,
+    earliest_available_index: LogIndex,
+    load_next: impl FnOnce(LogIndex) -> Result<Option<T>, E>,
+) -> Result<FetchStart<T>, E> {
+    let Some(start) = watermark.committed_index.checked_add(1) else {
+        return Ok(FetchStart::Outcome(FetchOutcome::Batch(
+            CommittedBatch::empty(),
+        )));
+    };
+    if start < earliest_available_index
+        && watermark.committed_index < latest_watermark.committed_index
+    {
+        return Ok(FetchStart::Outcome(FetchOutcome::SnapshotRequired {
+            earliest_available_index,
+            latest_watermark,
+        }));
+    }
+    let next_record = load_next(start)?;
+    if watermark.committed_index < latest_watermark.committed_index
+        && start == LogIndex::MAX
+        && next_record.is_none()
+    {
+        return Ok(FetchStart::Outcome(FetchOutcome::SnapshotRequired {
+            earliest_available_index,
+            latest_watermark,
+        }));
+    }
+    Ok(FetchStart::Ready { start, next_record })
 }
 
 pub(crate) fn validate_fetch_watermark(
@@ -811,12 +883,6 @@ pub struct CommittedRecord {
     pub payload: Vec<u8>,
     /// Bound durability acknowledgement proof attached to this record.
     pub proof: CommitProof,
-}
-
-impl CommittedRecord {
-    fn same_identity(&self, other: &Self) -> bool {
-        same_record_identity(self, other)
-    }
 }
 
 /// Ordered sequence of committed records transferred between replicas.
@@ -1938,7 +2004,7 @@ impl InMemoryCommittedLog {
             record.record_hash,
         )?;
         if let Some(existing) = self.records.get_mut(&record.index) {
-            if !existing.same_identity(&record) {
+            if !same_record_identity(existing, &record) {
                 return Err(ReplicationError::ConflictingRecord {
                     index: record.index,
                 });
@@ -2101,27 +2167,15 @@ impl InMemoryCommittedLog {
             .flatten();
         validate_fetch_watermark(watermark, self.latest_watermark, retained)?;
         let earliest_available_index = self.earliest_available_index();
-        let Some(start) = watermark.committed_index.checked_add(1) else {
-            return Ok(FetchOutcome::Batch(CommittedBatch::empty()));
+        let (start, next_record) = match resolve_fetch_start(
+            watermark,
+            self.latest_watermark,
+            earliest_available_index,
+            |start| Ok::<_, ReplicationError>(self.records.get(&start)),
+        )? {
+            FetchStart::Outcome(outcome) => return Ok(outcome),
+            FetchStart::Ready { start, next_record } => (start, next_record),
         };
-        if start < earliest_available_index
-            && watermark.committed_index < self.latest_watermark.committed_index
-        {
-            return Ok(FetchOutcome::SnapshotRequired {
-                earliest_available_index,
-                latest_watermark: self.latest_watermark,
-            });
-        }
-        let next_record = self.records.get(&start);
-        if watermark.committed_index < self.latest_watermark.committed_index
-            && start == LogIndex::MAX
-            && next_record.is_none()
-        {
-            return Ok(FetchOutcome::SnapshotRequired {
-                earliest_available_index,
-                latest_watermark: self.latest_watermark,
-            });
-        }
         if let Some(next_record) = next_record {
             validate_fetch_next_link(watermark, self.latest_watermark, next_record)?;
         }

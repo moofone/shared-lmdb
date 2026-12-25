@@ -68,29 +68,55 @@ const MAX_LOG_KEY_HEX_BYTES: usize = 64;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(unix)]
 struct RetiredEnvEntry {
+    #[cfg(unix)]
     data_key: (u64, u64),
+    #[cfg(unix)]
     lock_key: Option<(u64, u64)>,
     canon_root: PathBuf,
     closing_event: heed::EnvClosingEvent,
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct OpenEnvRegistry {
+    #[cfg(unix)]
     data_inodes: HashMap<(u64, u64), (PathBuf, usize)>,
+    #[cfg(unix)]
     lock_inodes: HashMap<(u64, u64), (PathBuf, usize)>,
+    #[cfg(not(unix))]
+    active_roots: Vec<(PathBuf, usize)>,
     retired: Vec<RetiredEnvEntry>,
 }
 
-#[cfg(unix)]
 impl OpenEnvRegistry {
     fn reap_retired(&mut self) {
         self.retired
             .retain(|entry| !entry.closing_event.wait_timeout(std::time::Duration::ZERO));
     }
 
+    fn find_path_conflict(&self, predicate: impl Fn(&Path) -> bool) -> Option<(&Path, bool)> {
+        #[cfg(unix)]
+        let active = self
+            .data_inodes
+            .values()
+            .find(|(env_root, _)| predicate(env_root))
+            .map(|(env_root, _)| env_root.as_path());
+        #[cfg(not(unix))]
+        let active = self
+            .active_roots
+            .iter()
+            .find(|(env_root, _)| predicate(env_root))
+            .map(|(env_root, _)| env_root.as_path());
+        if let Some(env_root) = active {
+            return Some((env_root, false));
+        }
+        self.retired
+            .iter()
+            .find(|entry| predicate(&entry.canon_root))
+            .map(|entry| (entry.canon_root.as_path(), true))
+    }
+
+    #[cfg(unix)]
     fn find_any_inode(&self, key: (u64, u64)) -> Option<(&Path, bool)> {
         if let Some((existing, _)) = self
             .data_inodes
@@ -105,6 +131,7 @@ impl OpenEnvRegistry {
             .map(|entry| (entry.canon_root.as_path(), true))
     }
 
+    #[cfg(unix)]
     fn check_kind_conflict(
         active_map: &HashMap<(u64, u64), (PathBuf, usize)>,
         retired: &[RetiredEnvEntry],
@@ -139,6 +166,7 @@ impl OpenEnvRegistry {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn check_all_conflicts(
         &mut self,
         data_key: Option<(u64, u64)>,
@@ -169,6 +197,7 @@ impl OpenEnvRegistry {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn register_env(
         &mut self,
         data_key: (u64, u64),
@@ -193,57 +222,7 @@ impl OpenEnvRegistry {
         })
     }
 
-    fn insert_ref(
-        map: &mut HashMap<(u64, u64), (PathBuf, usize)>,
-        key: (u64, u64),
-        canon_root: &Path,
-    ) {
-        match map.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().1 += 1;
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((canon_root.to_path_buf(), 1));
-            }
-        }
-    }
-
-    fn remove_ref(map: &mut HashMap<(u64, u64), (PathBuf, usize)>, key: (u64, u64)) -> bool {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(key) {
-            if entry.get().1 <= 1 {
-                entry.remove();
-                return true;
-            }
-            entry.get_mut().1 -= 1;
-        }
-        false
-    }
-}
-
-#[cfg(unix)]
-static OPEN_ENV_PATHS: LazyLock<Mutex<OpenEnvRegistry>> =
-    LazyLock::new(|| Mutex::new(OpenEnvRegistry::default()));
-
-#[cfg(not(unix))]
-struct RetiredNonUnixEnv {
-    canon_root: PathBuf,
-    closing_event: heed::EnvClosingEvent,
-}
-
-#[cfg(not(unix))]
-#[derive(Default)]
-struct NonUnixEnvRegistry {
-    active_roots: Vec<(PathBuf, usize)>,
-    retired: Vec<RetiredNonUnixEnv>,
-}
-
-#[cfg(not(unix))]
-impl NonUnixEnvRegistry {
-    fn reap_retired(&mut self) {
-        self.retired
-            .retain(|entry| !entry.closing_event.wait_timeout(std::time::Duration::ZERO));
-    }
-
+    #[cfg(not(unix))]
     fn register_env(
         &mut self,
         canon_root: PathBuf,
@@ -266,11 +245,91 @@ impl NonUnixEnvRegistry {
             closing_event,
         })
     }
+
+    fn unregister_guard(&mut self, guard: &mut OpenEnvGuard) {
+        #[cfg(unix)]
+        let removed_last = {
+            let data_removed = Self::remove_ref(&mut self.data_inodes, guard.data_key);
+            if let Some(lock_key) = guard.lock_key {
+                let _ = Self::remove_ref(&mut self.lock_inodes, lock_key);
+            }
+            data_removed
+        };
+        #[cfg(not(unix))]
+        let removed_last = {
+            let mut removed = false;
+            if let Some(pos) = self
+                .active_roots
+                .iter()
+                .position(|(p, _)| paths_equal_target(p, &guard.canon_root))
+            {
+                if self.active_roots[pos].1 <= 1 {
+                    self.active_roots.swap_remove(pos);
+                    removed = true;
+                } else {
+                    self.active_roots[pos].1 -= 1;
+                }
+            }
+            removed
+        };
+        self.reap_retired();
+        if !removed_last || guard.closing_event.wait_timeout(std::time::Duration::ZERO) {
+            return;
+        }
+        #[cfg(unix)]
+        let already_retired = self.retired.iter().any(|entry| {
+            entry.data_key == guard.data_key
+                && entry.lock_key == guard.lock_key
+                && entry.canon_root == guard.canon_root
+        });
+        #[cfg(not(unix))]
+        let already_retired = self
+            .retired
+            .iter()
+            .any(|entry| paths_equal_target(&entry.canon_root, &guard.canon_root));
+        if !already_retired {
+            self.retired.push(RetiredEnvEntry {
+                #[cfg(unix)]
+                data_key: guard.data_key,
+                #[cfg(unix)]
+                lock_key: guard.lock_key,
+                canon_root: std::mem::take(&mut guard.canon_root),
+                closing_event: guard.closing_event.clone(),
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    fn insert_ref(
+        map: &mut HashMap<(u64, u64), (PathBuf, usize)>,
+        key: (u64, u64),
+        canon_root: &Path,
+    ) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().1 += 1;
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((canon_root.to_path_buf(), 1));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn remove_ref(map: &mut HashMap<(u64, u64), (PathBuf, usize)>, key: (u64, u64)) -> bool {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = map.entry(key) {
+            if entry.get().1 <= 1 {
+                entry.remove();
+                return true;
+            }
+            entry.get_mut().1 -= 1;
+        }
+        false
+    }
 }
 
-#[cfg(not(unix))]
-static OPEN_ENV_PATHS: LazyLock<Mutex<NonUnixEnvRegistry>> =
-    LazyLock::new(|| Mutex::new(NonUnixEnvRegistry::default()));
+static OPEN_ENV_PATHS: LazyLock<Mutex<OpenEnvRegistry>> =
+    LazyLock::new(|| Mutex::new(OpenEnvRegistry::default()));
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MIN_PAGE_ALIGNMENT: usize = 16 * 1024;
@@ -428,6 +487,121 @@ fn check_no_unfinished_migration_journal(root: &Path) -> Result<(), LmdbError> {
     Ok(())
 }
 
+fn validate_pre_open_regular_file(
+    path: &Path,
+    label: &str,
+    allow_missing: bool,
+) -> Result<bool, LmdbError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(LmdbError::Validation(format!(
+                    "{label} {} must be a regular file",
+                    path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(LmdbError::Io {
+            context: format!("failed to stat {label} {}", path.display()),
+            source,
+        }),
+    }
+}
+
+fn verify_opened_regular_file(file: &File, path: &Path, label: &str) -> Result<u64, LmdbError> {
+    let meta = file.metadata().map_err(|source| LmdbError::Io {
+        context: format!("failed to stat {label} {}", path.display()),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LmdbError::Validation(format!(
+            "{label} {} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(meta.len())
+}
+
+/// Opens an existing regular file for reading without following symlinks or
+/// blocking on FIFOs/special device nodes.
+pub(crate) fn open_regular_file_nofollow(
+    path: &Path,
+    label: &str,
+    allow_missing: bool,
+) -> Result<Option<(File, u64)>, LmdbError> {
+    if !validate_pre_open_regular_file(path, label, allow_missing)? {
+        return Ok(None);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(LmdbError::Validation(format!(
+                "{label} {} must be a regular file",
+                path.display()
+            )));
+        }
+        Err(source) => {
+            return Err(LmdbError::Io {
+                context: format!("failed to open {label} {}", path.display()),
+                source,
+            });
+        }
+    };
+    let len = verify_opened_regular_file(&file, path, label)?;
+    Ok(Some((file, len)))
+}
+
+/// Opens or creates a regular file for read/write access (e.g. a lockfile)
+/// without following symlinks or blocking on FIFOs/special nodes, restricting
+/// newly created files to mode `0o600` on Unix.
+#[allow(dead_code)] // Used by `migrations` lockfile acquisition and unit tests.
+pub(crate) fn open_regular_file_rw_create_nofollow(
+    path: &Path,
+    label: &str,
+) -> Result<File, LmdbError> {
+    let _ = validate_pre_open_regular_file(path, label, true)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(LmdbError::Validation(format!(
+                "{label} {} must be a regular file",
+                path.display()
+            )));
+        }
+        Err(source) => {
+            return Err(LmdbError::Io {
+                context: format!("failed to open {label} {}", path.display()),
+                source,
+            });
+        }
+    };
+    let _ = verify_opened_regular_file(&file, path, label)?;
+    Ok(file)
+}
+
 /// Acquires a non-blocking shared lock on `.<dir_name>.migration.lock` when the
 /// lock file already exists so store opens cannot race with an active migration
 /// cutover. Never creates stray lock files in read-only or missing directories.
@@ -435,15 +609,8 @@ fn acquire_optional_migration_shared_lock(root: &Path) -> Result<Option<File>, L
     let Some(lock_path) = migration_lock_path(root) else {
         return Ok(None);
     };
-    let file = match OpenOptions::new().read(true).open(&lock_path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(LmdbError::Io {
-                context: format!("failed to open migration lock {}", lock_path.display()),
-                source,
-            });
-        }
+    let Some((file, _)) = open_regular_file_nofollow(&lock_path, "migration lock", true)? else {
+        return Ok(None);
     };
     file.try_lock_shared().map_err(|err| match err {
         std::fs::TryLockError::WouldBlock => LmdbError::Validation(format!(
@@ -751,27 +918,14 @@ pub fn verify_and_extract_snapshot_envelope(
 ) -> Result<SnapshotEnvelopeHeader, LmdbError> {
     reject_invalid_snapshot_target(output_data_mdb_path, None)?;
 
-    let mut reader = File::open(envelope_path).map_err(|source| LmdbError::Io {
-        context: format!(
-            "failed to open snapshot envelope {}",
-            envelope_path.display()
-        ),
-        source,
-    })?;
-    let reader_meta = reader.metadata().map_err(|source| LmdbError::Io {
-        context: format!(
-            "failed to stat snapshot envelope {}",
-            envelope_path.display()
-        ),
-        source,
-    })?;
-    if !reader_meta.is_file() {
+    let Some((mut reader, file_len)) =
+        open_regular_file_nofollow(envelope_path, "snapshot envelope", false)?
+    else {
         return Err(LmdbError::Validation(format!(
             "snapshot envelope {} must be a regular file",
             envelope_path.display()
         )));
-    }
-    let file_len = reader_meta.len();
+    };
     if file_len < SNAPSHOT_ENVELOPE_HEADER_LEN as u64 {
         return Err(LmdbError::Validation(format!(
             "snapshot envelope {} is truncated ({file_len} bytes < {SNAPSHOT_ENVELOPE_HEADER_LEN})",
@@ -1074,63 +1228,10 @@ pub(crate) struct OpenEnvGuard {
     closing_event: heed::EnvClosingEvent,
 }
 
-#[cfg(unix)]
 impl Drop for OpenEnvGuard {
     fn drop(&mut self) {
         let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        let data_removed = OpenEnvRegistry::remove_ref(&mut registry.data_inodes, self.data_key);
-        if let Some(lock_key) = self.lock_key {
-            let _ = OpenEnvRegistry::remove_ref(&mut registry.lock_inodes, lock_key);
-        }
-        registry.reap_retired();
-        if data_removed
-            && !self.closing_event.wait_timeout(std::time::Duration::ZERO)
-            && !registry.retired.iter().any(|entry| {
-                entry.data_key == self.data_key
-                    && entry.lock_key == self.lock_key
-                    && entry.canon_root == self.canon_root
-            })
-        {
-            registry.retired.push(RetiredEnvEntry {
-                data_key: self.data_key,
-                lock_key: self.lock_key,
-                canon_root: std::mem::take(&mut self.canon_root),
-                closing_event: self.closing_event.clone(),
-            });
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for OpenEnvGuard {
-    fn drop(&mut self) {
-        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut removed_last = false;
-        if let Some(pos) = registry
-            .active_roots
-            .iter()
-            .position(|(p, _)| paths_equal_target(p, &self.canon_root))
-        {
-            if registry.active_roots[pos].1 <= 1 {
-                registry.active_roots.swap_remove(pos);
-                removed_last = true;
-            } else {
-                registry.active_roots[pos].1 -= 1;
-            }
-        }
-        registry.reap_retired();
-        if removed_last
-            && !self.closing_event.wait_timeout(std::time::Duration::ZERO)
-            && !registry
-                .retired
-                .iter()
-                .any(|entry| paths_equal_target(&entry.canon_root, &self.canon_root))
-        {
-            registry.retired.push(RetiredNonUnixEnv {
-                canon_root: std::mem::take(&mut self.canon_root),
-                closing_event: self.closing_event.clone(),
-            });
-        }
+        registry.unregister_guard(self);
     }
 }
 
@@ -1159,83 +1260,43 @@ fn matches_env_path(resolved: &Path, env_root: &Path) -> bool {
 
 #[cfg(any(feature = "migrations", test))]
 pub(crate) fn ensure_dir_not_open_in_process(dir: &Path, label: &str) -> Result<(), LmdbError> {
-    #[cfg(unix)]
+    let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    registry.reap_retired();
+    if let Some(ref resolved_path) = resolve_path_for_sibling_meta(dir)
+        && let Some((env_root, is_retired)) =
+            registry.find_path_conflict(|env_root| paths_overlap_target(resolved_path, env_root))
     {
-        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        registry.reap_retired();
-        if let Some(ref resolved_path) = resolve_path_for_sibling_meta(dir) {
-            if let Some((env_root, _)) = registry
-                .data_inodes
-                .values()
-                .find(|(env_root, _)| paths_overlap_target(resolved_path, env_root))
-            {
-                return Err(LmdbError::Validation(format!(
-                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment open at {}",
-                    dir.display(),
-                    env_root.display()
-                )));
-            }
-            if let Some(entry) = registry
-                .retired
-                .iter()
-                .find(|entry| paths_overlap_target(resolved_path, &entry.canon_root))
-            {
-                return Err(LmdbError::Validation(format!(
-                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment (retired handle at {})",
-                    dir.display(),
-                    entry.canon_root.display()
-                )));
-            }
-        }
-        for candidate in [
-            inode_key_for_path(&dir.join("data.mdb")),
-            inode_key_for_path(&dir.join("lock.mdb")),
-            inode_key_for_path(&no_subdir_lock_path(dir)),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some((existing, is_retired)) = registry.find_any_inode(candidate) {
-                let state = if is_retired {
-                    "retired handle at"
-                } else {
-                    "open at"
-                };
-                return Err(LmdbError::Validation(format!(
-                    "refusing to mutate {label} directory {}: shares inode with live in-process LMDB environment ({state} {})",
-                    dir.display(),
-                    existing.display()
-                )));
-            }
-        }
+        let (state, suffix) = if is_retired {
+            (" (retired handle at ", ")")
+        } else {
+            (" open at ", "")
+        };
+        return Err(LmdbError::Validation(format!(
+            "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment{state}{}{suffix}",
+            dir.display(),
+            env_root.display()
+        )));
     }
-    #[cfg(not(unix))]
+    #[cfg(unix)]
+    for candidate in [
+        inode_key_for_path(&dir.join("data.mdb")),
+        inode_key_for_path(&dir.join("lock.mdb")),
+        inode_key_for_path(&no_subdir_lock_path(dir)),
+    ]
+    .into_iter()
+    .flatten()
     {
-        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        registry.reap_retired();
-        if let Some(ref resolved_path) = resolve_path_for_sibling_meta(dir) {
-            if let Some((env_root, _)) = registry
-                .active_roots
-                .iter()
-                .find(|(env_root, _)| paths_overlap_target(resolved_path, env_root))
-            {
-                return Err(LmdbError::Validation(format!(
-                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment open at {}",
-                    dir.display(),
-                    env_root.display()
-                )));
-            }
-            if let Some(entry) = registry
-                .retired
-                .iter()
-                .find(|entry| paths_overlap_target(resolved_path, &entry.canon_root))
-            {
-                return Err(LmdbError::Validation(format!(
-                    "refusing to mutate {label} directory {}: overlaps live in-process LMDB environment (retired handle at {})",
-                    dir.display(),
-                    entry.canon_root.display()
-                )));
-            }
+        if let Some((existing, is_retired)) = registry.find_any_inode(candidate) {
+            let state = if is_retired {
+                "retired handle at"
+            } else {
+                "open at"
+            };
+            return Err(LmdbError::Validation(format!(
+                "refusing to mutate {label} directory {}: shares inode with live in-process LMDB environment ({state} {})",
+                dir.display(),
+                existing.display()
+            )));
         }
     }
     Ok(())
@@ -1259,71 +1320,45 @@ fn reject_invalid_snapshot_target(
                 target.display()
             )));
         }
-        if let Some(ref resolved_path) = resolved {
-            let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-            registry.reap_retired();
-            for (env_root, _) in &registry.active_roots {
-                if matches_env_path(resolved_path, env_root) {
-                    return Err(LmdbError::Validation(format!(
-                        "refusing to write snapshot over live LMDB environment path (open at {}): {}",
-                        env_root.display(),
-                        target.display()
-                    )));
-                }
-            }
-            for entry in &registry.retired {
-                if matches_env_path(resolved_path, &entry.canon_root) {
-                    return Err(LmdbError::Validation(format!(
-                        "refusing to write snapshot over live LMDB environment path (retired handle at {}): {}",
-                        entry.canon_root.display(),
-                        target.display()
-                    )));
-                }
-            }
+    }
+    #[cfg(unix)]
+    let _ = self_env;
+
+    let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    registry.reap_retired();
+
+    #[cfg(unix)]
+    if let Some(ref meta) = target_meta {
+        use std::os::unix::fs::MetadataExt;
+        let key = (meta.dev(), meta.ino());
+        if let Some((existing, is_retired)) = registry.find_any_inode(key) {
+            let state = if is_retired {
+                "retired handle at"
+            } else {
+                "open at"
+            };
+            return Err(LmdbError::Validation(format!(
+                "refusing to write snapshot over live LMDB environment file ({state} {}): {}",
+                existing.display(),
+                target.display()
+            )));
         }
     }
 
-    #[cfg(unix)]
+    if let Some(ref resolved_path) = resolved
+        && let Some((env_root, is_retired)) =
+            registry.find_path_conflict(|env_root| matches_env_path(resolved_path, env_root))
     {
-        use std::os::unix::fs::MetadataExt;
-        let _ = self_env;
-        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
-        registry.reap_retired();
-        if let Some(ref meta) = target_meta {
-            let key = (meta.dev(), meta.ino());
-            if let Some((existing, is_retired)) = registry.find_any_inode(key) {
-                let state = if is_retired {
-                    "retired handle at"
-                } else {
-                    "open at"
-                };
-                return Err(LmdbError::Validation(format!(
-                    "refusing to write snapshot over live LMDB environment file ({state} {}): {}",
-                    existing.display(),
-                    target.display()
-                )));
-            }
-        }
-        if let Some(ref resolved_path) = resolved {
-            for (env_root, _) in registry.data_inodes.values() {
-                if matches_env_path(resolved_path, env_root) {
-                    return Err(LmdbError::Validation(format!(
-                        "refusing to write snapshot over live LMDB environment path (open at {}): {}",
-                        env_root.display(),
-                        target.display()
-                    )));
-                }
-            }
-            for entry in &registry.retired {
-                if matches_env_path(resolved_path, &entry.canon_root) {
-                    return Err(LmdbError::Validation(format!(
-                        "refusing to write snapshot over live LMDB environment path (retired handle at {}): {}",
-                        entry.canon_root.display(),
-                        target.display()
-                    )));
-                }
-            }
-        }
+        let state = if is_retired {
+            "retired handle at"
+        } else {
+            "open at"
+        };
+        return Err(LmdbError::Validation(format!(
+            "refusing to write snapshot over live LMDB environment path ({state} {}): {}",
+            env_root.display(),
+            target.display()
+        )));
     }
     Ok(())
 }
@@ -1661,6 +1696,147 @@ where
     Ok(())
 }
 
+/// Per-key decision returned by [`delete_range_in_db`] predicates.
+pub(crate) enum RangeDeleteAction {
+    Delete,
+    Skip,
+    Stop,
+}
+
+/// Deletes matching entries from `db` within `range` via a single cursor pass,
+/// returning `(deleted_count, hit_eof)`.
+///
+/// This is the crate's sole `unsafe { iter.del_current() }` site so cursor
+/// lifetime invariants are audited in one place.
+pub(crate) fn delete_range_in_db<F>(
+    db: heed::Database<Bytes, Bytes>,
+    wtxn: &mut heed::RwTxn<'_>,
+    range: &(Bound<&[u8]>, Bound<&[u8]>),
+    max_delete: Option<usize>,
+    context: &str,
+    mut on_key: F,
+) -> Result<(usize, bool), LmdbError>
+where
+    F: FnMut(&[u8]) -> Result<RangeDeleteAction, LmdbError>,
+{
+    if max_delete == Some(0) {
+        return Ok((0, false));
+    }
+    let mut iter = db
+        .remap_data_type::<DecodeIgnore>()
+        .range_mut(wtxn, range)
+        .map_err(|source| LmdbError::Heed {
+            context: format!("failed opening {context} cursor"),
+            source,
+        })?;
+    let mut deleted = 0usize;
+    let mut hit_eof = false;
+    while max_delete.is_none_or(|limit| deleted < limit) {
+        let Some(row) = iter.next() else {
+            hit_eof = true;
+            break;
+        };
+        let (key, ()) = row.map_err(|source| LmdbError::Heed {
+            context: format!("failed reading {context} entry"),
+            source,
+        })?;
+        match on_key(key)? {
+            RangeDeleteAction::Delete => {
+                // SAFETY: `on_key` borrows `key` with a higher-ranked lifetime
+                // scoped strictly to the call above, and `key` is never
+                // referenced again after `del_current`.
+                if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
+                    context: format!("failed deleting {context} entry"),
+                    source,
+                })? {
+                    deleted += 1;
+                }
+            }
+            RangeDeleteAction::Skip => continue,
+            RangeDeleteAction::Stop => break,
+        }
+    }
+    Ok((deleted, hit_eof))
+}
+
+/// Bounds-checked little-endian binary reader shared across framed on-disk
+/// decoders (replication log/staged frames and migration checkpoints).
+pub(crate) struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    label: &'static str,
+}
+
+impl<'a> ByteCursor<'a> {
+    pub(crate) fn new(data: &'a [u8], label: &'static str) -> Self {
+        Self {
+            data,
+            pos: 0,
+            label,
+        }
+    }
+
+    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    pub(crate) fn is_eof(&self) -> bool {
+        self.pos == self.data.len()
+    }
+
+    pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], LmdbError> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            LmdbError::Validation(format!("{} decode length overflow", self.label))
+        })?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| {
+            LmdbError::Validation(format!("{} unexpectedly truncated", self.label))
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    pub(crate) fn read_u8(&mut self) -> Result<u8, LmdbError> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    #[allow(dead_code)] // Used by `migrations` checkpoint decoder.
+    pub(crate) fn read_bool(&mut self) -> Result<bool, LmdbError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(LmdbError::Validation(format!(
+                "invalid boolean byte {other} in {}",
+                self.label
+            ))),
+        }
+    }
+
+    pub(crate) fn read_u16(&mut self) -> Result<u16, LmdbError> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn read_u32(&mut self) -> Result<u32, LmdbError> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn read_u64(&mut self) -> Result<u64, LmdbError> {
+        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+
+    pub(crate) fn read_hash(&mut self) -> Result<[u8; 32], LmdbError> {
+        Ok(self.read_bytes(32)?.try_into().unwrap())
+    }
+
+    pub(crate) fn ensure_eof(&self) -> Result<(), LmdbError> {
+        if self.pos != self.data.len() {
+            return Err(LmdbError::Validation(format!(
+                "unexpected {} trailing bytes in {}",
+                self.data.len() - self.pos,
+                self.label
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn delete_prefix_in_db<F>(
     db: heed::Database<Bytes, Bytes>,
     wtxn: &mut heed::RwTxn<'_>,
@@ -1673,50 +1849,15 @@ fn delete_prefix_in_db<F>(
 where
     F: FnMut(&[u8]) -> Result<(), LmdbError>,
 {
-    if max_delete == Some(0) {
-        return Ok(0);
-    }
     let range = prefix_range(prefix, prefix);
-    let mut iter = db
-        .remap_data_type::<DecodeIgnore>()
-        .range_mut(wtxn, &range)
-        .map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed opening {label} prefix-delete cursor db={}",
-                sanitize_for_log(db_name)
-            ),
-            source,
-        })?;
-    let mut deleted = 0usize;
-    while max_delete.is_none_or(|limit| deleted < limit) {
-        let Some(row) = iter.next() else {
-            break;
-        };
-        let (key, ()) = row.map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed reading {label} prefix-delete row db={}",
-                sanitize_for_log(db_name)
-            ),
-            source,
-        })?;
+    let context = format!("{label} prefix-delete db={}", sanitize_for_log(db_name));
+    let (deleted, _) = delete_range_in_db(db, wtxn, &range, max_delete, &context, |key| {
         if !key.starts_with(prefix) {
-            break;
+            return Ok(RangeDeleteAction::Stop);
         }
         on_delete(key)?;
-        // SAFETY: `on_delete` borrows `key` with a higher-ranked lifetime
-        // scoped strictly to the call above, and `key` is never referenced
-        // again after `del_current`.
-        let removed = unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed deleting {label} prefix row db={}",
-                sanitize_for_log(db_name)
-            ),
-            source,
-        })?;
-        if removed {
-            deleted += 1;
-        }
-    }
+        Ok(RangeDeleteAction::Delete)
+    })?;
     Ok(deleted)
 }
 
@@ -2514,6 +2655,15 @@ impl<'env> LmdbMultiDbWriteTxn<'env> {
     /// Note: `shared-lmdb` does not automatically log mutations made directly
     /// through [`heed::RwTxn`]; callers maintaining a replication log must record
     /// corresponding changelog/tombstone entries within the same closure.
+    ///
+    /// When invoked inside a [`crate::replication_store::ReplicatedLmdbStore`]
+    /// domain callback, mutating internal replication databases
+    /// (`__shared_lmdb_repl_meta` or `__shared_lmdb_repl_log`) is rejected and
+    /// rolled back atomically before commit. For logs exceeding 4,096 entries,
+    /// write-path verification checks `DatabaseStat` plus head/tail digests in
+    /// `O(log N)` (avoiding a full-log scan per write), while any crafted
+    /// same-length interior log corruption is still rejected on read/fetch via
+    /// per-record BLAKE3 frame digests and hash chaining.
     pub fn write_txn_for(
         &mut self,
         env: &heed::Env<heed::WithoutTls>,
@@ -4246,18 +4396,17 @@ pub(crate) fn write_series_count_raw<T>(
 }
 
 #[cfg(feature = "migrations")]
-#[allow(clippy::type_complexity)]
+pub(crate) type SeriesDictionary = (
+    std::collections::BTreeMap<String, u64>,
+    std::collections::BTreeMap<u64, String>,
+);
+
+#[cfg(feature = "migrations")]
 pub(crate) fn load_verified_series_dictionary<T>(
     env: &heed::Env<T>,
     rtxn: &heed::RoTxn<'_>,
     db_id: u32,
-) -> Result<
-    (
-        std::collections::BTreeMap<String, u64>,
-        std::collections::BTreeMap<u64, String>,
-    ),
-    LmdbError,
-> {
+) -> Result<SeriesDictionary, LmdbError> {
     use std::collections::BTreeMap;
 
     if db_id == 0 {
@@ -4907,44 +5056,23 @@ fn delete_series_samples(
         Bound::Included(min_key.as_slice()),
         Bound::Included(max_key.as_slice()),
     );
-    let mut iter = db
-        .remap_data_type::<DecodeIgnore>()
-        .range_mut(wtxn, &range)
-        .map_err(|source| LmdbError::Heed {
-            context: format!(
-                "failed to open {label} {op} cursor for series_key={}",
-                sanitize_for_log(series_key)
-            ),
-            source,
+    let max_delete_usize = max_delete.and_then(|limit| usize::try_from(limit).ok());
+    let context = format!(
+        "{label} {op} for series_key={}",
+        sanitize_for_log(series_key)
+    );
+    let (deleted, hit_eof) =
+        delete_range_in_db(*db, wtxn, &range, max_delete_usize, &context, |key| {
+            let ts = decode_sample_key_for_series(key, series_id)?;
+            if ts > max_ts {
+                return Ok(RangeDeleteAction::Stop);
+            }
+            if ts < min_ts {
+                return Ok(RangeDeleteAction::Skip);
+            }
+            Ok(RangeDeleteAction::Delete)
         })?;
-    let mut deleted = 0_u64;
-    let mut hit_eof = false;
-    while max_delete.is_none_or(|limit| deleted < limit) {
-        let Some(row) = iter.next() else {
-            hit_eof = true;
-            break;
-        };
-        let (key, ()) = row.map_err(|source| LmdbError::Heed {
-            context: format!("failed reading {label} {op} row"),
-            source,
-        })?;
-        let ts = decode_sample_key_for_series(key, series_id)?;
-        if ts > max_ts {
-            break;
-        }
-        if ts < min_ts {
-            continue;
-        }
-        // SAFETY: `key` is no longer referenced once `decode_sample_key_for_series`
-        // returns `ts`, so no borrowed slice crosses `del_current`.
-        if unsafe { iter.del_current() }.map_err(|source| LmdbError::Heed {
-            context: format!("failed deleting {label} {op} row"),
-            source,
-        })? {
-            deleted += 1;
-        }
-    }
-    Ok((deleted, hit_eof))
+    Ok((deleted as u64, hit_eof))
 }
 
 fn latest_series_timestamp(
@@ -6163,6 +6291,187 @@ mod tests {
         assert!(!windows_paths_equal_str(r"\\.\pipe\foo", r"\\pipe\foo"));
         assert!(!windows_paths_equal_str(r"\\.\foo", r"//foo"));
         assert!(!windows_paths_equal_str(r"//?/C:/foo", r"\\?\C:/foo"));
+    }
+
+    #[cfg(unix)]
+    fn create_fifo(path: &Path) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).expect("valid CString path");
+        // SAFETY: `c_path` is a valid NUL-terminated path and `0o600` is a valid mode.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_and_extract_snapshot_envelope_rejects_fifo_and_symlink_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_dir = dir.path().join("db");
+        let store = LmdbMultiDbStore::open(&db_dir, MultiDbStoreConfig::new(["kv"]), "snap-src")
+            .expect("open");
+        store
+            .write_transaction(|txn| txn.put("kv", b"k", b"v"))
+            .expect("write");
+
+        let real_env = dir.path().join("valid.snap");
+        store.export_snapshot_envelope(&real_env).expect("export");
+        drop(store);
+
+        let symlink_env = dir.path().join("link.snap");
+        std::os::unix::fs::symlink(&real_env, &symlink_env).expect("symlink");
+        let out_symlink = dir.path().join("out_symlink.mdb");
+        let err = verify_and_extract_snapshot_envelope(&symlink_env, &out_symlink, None)
+            .expect_err("symlink snapshot envelope must be rejected");
+        assert!(
+            matches!(err, LmdbError::Validation(_)),
+            "expected Validation for symlink envelope, got {err:?}"
+        );
+        assert!(!out_symlink.exists());
+
+        let fifo_env = dir.path().join("fifo.snap");
+        create_fifo(&fifo_env);
+        let out_fifo = dir.path().join("out_fifo.mdb");
+        let err = verify_and_extract_snapshot_envelope(&fifo_env, &out_fifo, None)
+            .expect_err("FIFO snapshot envelope must fail immediately without blocking");
+        assert!(
+            matches!(err, LmdbError::Validation(_)),
+            "expected Validation for FIFO envelope, got {err:?}"
+        );
+        assert!(!out_fifo.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_opens_reject_fifo_and_symlink_migration_lockfile_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let multi_dir = dir.path().join("multi");
+        let ts_dir = dir.path().join("ts");
+
+        // Pre-create valid stores so `open_existing_read_only` can be tested too.
+        {
+            let m = LmdbMultiDbStore::open(&multi_dir, MultiDbStoreConfig::new(["kv"]), "init-m")
+                .expect("init multi");
+            drop(m);
+            let t = LmdbTimeseriesStore::open(
+                &ts_dir,
+                StoreConfig::new("ts", RotationPolicy::Forever),
+                "init-t",
+            )
+            .expect("init ts");
+            drop(t);
+        }
+
+        let multi_lock = migration_lock_path(&multi_dir).expect("multi lock path");
+        let ts_lock = migration_lock_path(&ts_dir).expect("ts lock path");
+
+        // 1. FIFO at `.<dir>.migration.lock` must fail immediately on all 3 store open paths.
+        create_fifo(&multi_lock);
+        create_fifo(&ts_lock);
+
+        let err = LmdbMultiDbStore::open(&multi_dir, MultiDbStoreConfig::new(["kv"]), "fifo-rw")
+            .expect_err("multi open must reject FIFO lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        let err = LmdbMultiDbStore::open_existing_read_only(
+            &multi_dir,
+            MultiDbStoreConfig::new(["kv"]),
+            "fifo-ro",
+        )
+        .expect_err("multi read-only open must reject FIFO lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        let err = LmdbTimeseriesStore::open(
+            &ts_dir,
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "fifo-ts",
+        )
+        .expect_err("timeseries open must reject FIFO lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        fs::remove_file(&multi_lock).unwrap();
+        fs::remove_file(&ts_lock).unwrap();
+
+        // 2. Live symlink and dangling symlink at `.<dir>.migration.lock` must be rejected.
+        let real_target = dir.path().join("real_target.lock");
+        fs::write(&real_target, b"").unwrap();
+        let dangling_target = dir.path().join("dangling_target.lock");
+
+        std::os::unix::fs::symlink(&real_target, &multi_lock).expect("live symlink");
+        std::os::unix::fs::symlink(&dangling_target, &ts_lock).expect("dangling symlink");
+
+        let err = LmdbMultiDbStore::open(&multi_dir, MultiDbStoreConfig::new(["kv"]), "sym-rw")
+            .expect_err("multi open must reject symlink lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        let err = LmdbMultiDbStore::open_existing_read_only(
+            &multi_dir,
+            MultiDbStoreConfig::new(["kv"]),
+            "sym-ro",
+        )
+        .expect_err("multi read-only open must reject symlink lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        let err = LmdbTimeseriesStore::open(
+            &ts_dir,
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "sym-ts",
+        )
+        .expect_err("timeseries open must reject dangling symlink lockfile");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must never be created"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_rw_create_nofollow_enforces_mode_and_rejects_special_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular creation uses mode 0o600 (no group/other bits).
+        let lock_path = dir.path().join(".db.migration.lock");
+        let file = open_regular_file_rw_create_nofollow(&lock_path, "migration lock")
+            .expect("create regular lockfile");
+        let mode = file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "expected 0o600 permissions, got {mode:o}");
+        assert_eq!(mode, 0o600);
+        drop(file);
+
+        // FIFO is rejected immediately without blocking.
+        let fifo_path = dir.path().join("fifo.lock");
+        create_fifo(&fifo_path);
+        let err = open_regular_file_rw_create_nofollow(&fifo_path, "migration lock")
+            .expect_err("FIFO must be rejected");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        // Live symlink is rejected.
+        let live_link = dir.path().join("live.lock");
+        std::os::unix::fs::symlink(&lock_path, &live_link).expect("live symlink");
+        let err = open_regular_file_rw_create_nofollow(&live_link, "migration lock")
+            .expect_err("live symlink must be rejected");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+
+        // Dangling symlink is rejected without creating target.
+        let dangling_target = dir.path().join("never_created.lock");
+        let dangling_link = dir.path().join("dangling.lock");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).expect("dangling symlink");
+        let err = open_regular_file_rw_create_nofollow(&dangling_link, "migration lock")
+            .expect_err("dangling symlink must be rejected");
+        assert!(matches!(err, LmdbError::Validation(_)), "got {err:?}");
+        assert!(
+            !dangling_target.exists(),
+            "open_regular_file_rw_create_nofollow must not create dangling symlink target"
+        );
     }
 }
 
