@@ -684,8 +684,10 @@ pub fn recover_interrupted_migration(
 ) -> Result<CutoverRecoveryOutcome, MigrationError> {
     reject_leaf_symlink(shadow_dir, "shadow dir")?;
     reject_leaf_symlink(backup_dir, "backup dir")?;
-    let (source_norm, shadow_norm, backup_norm) =
-        validate_distinct_non_overlapping_paths(source_dir, shadow_dir, backup_dir)?;
+    let source_norm = normalize_path_inner(source_dir, true)?;
+    let shadow_norm = normalize_path(shadow_dir)?;
+    let backup_norm = normalize_path(backup_dir)?;
+    validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     ensure_dir_not_open_in_process(&shadow_norm, "shadow").map_err(lmdb_err_to_migration_err)?;
     ensure_dir_not_open_in_process(&backup_norm, "backup").map_err(lmdb_err_to_migration_err)?;
     let _lock = acquire_migration_lock_normalized(&source_norm)?;
@@ -696,8 +698,10 @@ pub fn recover_interrupted_migration(
 
     let journal_text = read_bounded_utf8_file(&journal_path, "cutover journal")?;
     let journal = parse_cutover_journal(&journal_text)?;
-    if !paths_equal_target(&normalize_path(&journal.source_dir)?, &source_norm)
-        || !paths_equal_target(&normalize_path(&journal.shadow_dir)?, &shadow_norm)
+    if !paths_equal_target(
+        &normalize_path_inner(&journal.source_dir, true)?,
+        &source_norm,
+    ) || !paths_equal_target(&normalize_path(&journal.shadow_dir)?, &shadow_norm)
         || !paths_equal_target(&normalize_path(&journal.backup_dir)?, &backup_norm)
     {
         return Err(MigrationError::Validation(format!(
@@ -2600,6 +2604,12 @@ fn prepare_shadow(
     expected_sentinel: &str,
 ) -> Result<bool, MigrationError> {
     reject_leaf_symlink(shadow_dir, "shadow dir")?;
+    if expected_sentinel.len() as u64 > MAX_CONTROL_FILE_BYTES {
+        return Err(MigrationError::Validation(format!(
+            "migration sentinel exceeds maximum size ({} > {MAX_CONTROL_FILE_BYTES} bytes)",
+            expected_sentinel.len()
+        )));
+    }
     let sentinel = shadow_dir.join(SENTINEL_FILE);
     if path_exists(shadow_dir, "shadow dir")? {
         if resume_mode == ResumeMode::Resumable && sentinel_matches(shadow_dir, expected_sentinel)?
@@ -2617,7 +2627,74 @@ fn prepare_shadow(
     Ok(false)
 }
 
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim_trailing_dot_and_sep(path: &Path) -> PathBuf {
+    let normalized = path.components().as_path();
+    let Some(raw) = normalized.to_str() else {
+        return normalized.to_path_buf();
+    };
+    let min_len = if let Some(rest) = raw
+        .as_bytes()
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case(br"\\?\"))
+        .and_then(|_| raw.get(4..))
+    {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
+        {
+            8
+        } else if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && matches!(rest.as_bytes()[2], b'\\' | b'/')
+        {
+            7
+        } else {
+            4
+        }
+    } else {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            3
+        } else if raw.starts_with(['\\', '/']) {
+            1
+        } else {
+            0
+        }
+    };
+    let mut s = raw;
+    loop {
+        if let Some(trimmed) = s.strip_suffix(r"\.").or_else(|| s.strip_suffix("/.")) {
+            if trimmed.len() >= min_len {
+                s = trimmed;
+            } else if s.len() > min_len {
+                s = &s[..s.len() - 1];
+            } else {
+                break;
+            }
+        } else if s.len() > min_len
+            && let Some(trimmed) = s.strip_suffix('\\').or_else(|| s.strip_suffix('/'))
+        {
+            s = trimmed;
+        } else {
+            break;
+        }
+    }
+    PathBuf::from(s)
+}
+
 fn reject_leaf_symlink(path: &Path, label: &str) -> Result<(), MigrationError> {
+    #[cfg(windows)]
+    let target_owned = strip_windows_verbatim_trailing_dot_and_sep(path);
+    #[cfg(windows)]
+    let target = target_owned.as_path();
+    #[cfg(not(windows))]
     let target = path.components().as_path();
     match fs::symlink_metadata(target) {
         Ok(meta) if meta.file_type().is_symlink() => Err(MigrationError::Validation(format!(
@@ -2652,6 +2729,17 @@ fn reject_overlap(
     Ok(())
 }
 
+fn validate_distinct_non_overlapping_normalized(
+    source_norm: &Path,
+    shadow_norm: &Path,
+    backup_norm: &Path,
+) -> Result<(), MigrationError> {
+    reject_overlap("source_dir", source_norm, "shadow_dir", shadow_norm)?;
+    reject_overlap("source_dir", source_norm, "backup_dir", backup_norm)?;
+    reject_overlap("shadow_dir", shadow_norm, "backup_dir", backup_norm)?;
+    Ok(())
+}
+
 fn validate_distinct_non_overlapping_paths(
     source_dir: &Path,
     shadow_dir: &Path,
@@ -2660,27 +2748,53 @@ fn validate_distinct_non_overlapping_paths(
     let source_norm = normalize_path(source_dir)?;
     let shadow_norm = normalize_path(shadow_dir)?;
     let backup_norm = normalize_path(backup_dir)?;
-
-    reject_overlap("source_dir", &source_norm, "shadow_dir", &shadow_norm)?;
-    reject_overlap("source_dir", &source_norm, "backup_dir", &backup_norm)?;
-    reject_overlap("shadow_dir", &shadow_norm, "backup_dir", &backup_norm)?;
+    validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     Ok((source_norm, shadow_norm, backup_norm))
 }
 
-fn canonicalize_symlink_target(path: &Path) -> Result<PathBuf, MigrationError> {
-    fs::canonicalize(path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            MigrationError::Validation(format!("path {} is a dangling symlink", path.display()))
-        } else {
-            MigrationError::Io {
-                context: format!("failed to canonicalize symlink {}", path.display()),
-                source,
-            }
-        }
-    })
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn is_symlink_loop_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+enum OwnedPathComponent {
+    Prefix(std::ffi::OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+impl OwnedPathComponent {
+    fn from_path(path: &Path) -> Vec<Self> {
+        path.components()
+            .map(|c| match c {
+                Component::Prefix(prefix) => Self::Prefix(prefix.as_os_str().to_os_string()),
+                Component::RootDir => Self::RootDir,
+                Component::CurDir => Self::CurDir,
+                Component::ParentDir => Self::ParentDir,
+                Component::Normal(s) => Self::Normal(s.to_os_string()),
+            })
+            .collect()
+    }
 }
 
 fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
+    normalize_path_inner(path, false)
+}
+
+fn normalize_path_inner(path: &Path, allow_dangling_leaf: bool) -> Result<PathBuf, MigrationError> {
+    use std::collections::VecDeque;
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -2691,54 +2805,110 @@ fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
             })?
             .join(path)
     };
+    let mut queue: VecDeque<OwnedPathComponent> = OwnedPathComponent::from_path(&abs).into();
     let mut resolved = PathBuf::new();
-    for component in abs.components() {
+    let mut hops = 0usize;
+
+    while let Some(component) = queue.pop_front() {
         match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
+            OwnedPathComponent::CurDir => continue,
+            OwnedPathComponent::Prefix(prefix) => {
+                resolved.push(prefix);
+                continue;
+            }
+            OwnedPathComponent::ParentDir => {
                 // Resolve symlinks on the accumulated prefix before popping `..`
                 // so `/link/../x` resolves relative to the symlink target.
-                if let Ok(meta) = fs::symlink_metadata(&resolved) {
-                    resolved = if meta.file_type().is_symlink() {
-                        canonicalize_symlink_target(&resolved)?
-                    } else {
-                        fs::canonicalize(&resolved).map_err(|source| MigrationError::Io {
-                            context: format!("failed to canonicalize path {}", resolved.display()),
-                            source,
-                        })?
-                    };
-                }
+                resolve_prefix_if_exists(&mut resolved, &mut queue, &mut hops, false)?;
                 resolved.pop();
+                continue;
             }
-            Component::Prefix(prefix) => {
-                resolved.push(prefix.as_os_str());
+            OwnedPathComponent::RootDir => {
+                resolved.push(std::path::MAIN_SEPARATOR_STR);
             }
-            other => {
-                resolved.push(other.as_os_str());
-                if let Ok(meta) = fs::symlink_metadata(&resolved) {
-                    resolved = if meta.file_type().is_symlink() {
-                        canonicalize_symlink_target(&resolved)?
-                    } else {
-                        fs::canonicalize(&resolved).map_err(|source| MigrationError::Io {
-                            context: format!("failed to canonicalize path {}", resolved.display()),
-                            source,
-                        })?
-                    };
-                }
+            OwnedPathComponent::Normal(part) => {
+                resolved.push(part);
             }
         }
-    }
-    if let Ok(meta) = fs::symlink_metadata(&resolved) {
-        resolved = if meta.file_type().is_symlink() {
-            canonicalize_symlink_target(&resolved)?
-        } else {
-            fs::canonicalize(&resolved).map_err(|source| MigrationError::Io {
-                context: format!("failed to canonicalize path {}", resolved.display()),
-                source,
-            })?
-        };
+        let is_leaf = queue
+            .iter()
+            .all(|c| matches!(c, OwnedPathComponent::CurDir));
+        resolve_prefix_if_exists(
+            &mut resolved,
+            &mut queue,
+            &mut hops,
+            allow_dangling_leaf && is_leaf,
+        )?;
     }
     Ok(resolved)
+}
+
+fn resolve_prefix_if_exists(
+    resolved: &mut PathBuf,
+    queue: &mut std::collections::VecDeque<OwnedPathComponent>,
+    hops: &mut usize,
+    allow_dangling_leaf: bool,
+) -> Result<(), MigrationError> {
+    let meta = match fs::symlink_metadata(resolved.as_path()) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => {
+            return Err(MigrationError::Io {
+                context: format!("failed to stat path {}", resolved.display()),
+                source,
+            });
+        }
+    };
+    if !meta.file_type().is_symlink() {
+        *resolved = fs::canonicalize(resolved.as_path()).map_err(|source| MigrationError::Io {
+            context: format!("failed to canonicalize path {}", resolved.display()),
+            source,
+        })?;
+        return Ok(());
+    }
+    match fs::canonicalize(resolved.as_path()) {
+        Ok(canon) => {
+            *resolved = canon;
+            Ok(())
+        }
+        Err(source) if is_symlink_loop_error(&source) => Err(MigrationError::Validation(format!(
+            "symlink cycle detected while resolving path {}",
+            resolved.display()
+        ))),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            if !allow_dangling_leaf {
+                return Err(MigrationError::Validation(format!(
+                    "path {} is a dangling symlink",
+                    resolved.display()
+                )));
+            }
+            *hops += 1;
+            if *hops > MAX_SYMLINK_HOPS {
+                return Err(MigrationError::Validation(format!(
+                    "exceeded maximum symlink hops ({MAX_SYMLINK_HOPS}) while resolving path {}",
+                    resolved.display()
+                )));
+            }
+            let target =
+                fs::read_link(resolved.as_path()).map_err(|link_err| MigrationError::Io {
+                    context: format!("failed to read symlink target {}", resolved.display()),
+                    source: link_err,
+                })?;
+            if target.is_absolute() {
+                resolved.clear();
+            } else {
+                resolved.pop();
+            }
+            for comp in OwnedPathComponent::from_path(&target).into_iter().rev() {
+                queue.push_front(comp);
+            }
+            Ok(())
+        }
+        Err(source) => Err(MigrationError::Io {
+            context: format!("failed to canonicalize symlink {}", resolved.display()),
+            source,
+        }),
+    }
 }
 
 fn required_journal_path_normalized(canonical_source: &Path) -> Result<PathBuf, MigrationError> {
@@ -3353,21 +3523,39 @@ fn write_manifest_files_to_shadow(
     manifest: &MigrationManifest,
 ) -> Result<(), MigrationError> {
     let body = manifest_text(manifest)?;
-    write_atomic(&shadow_dir.join(MANIFEST_FILE), body.as_bytes())?;
+    write_manifest_bytes_to_shadow(
+        source_dir,
+        shadow_dir,
+        body.as_bytes(),
+        MAX_CONTROL_FILE_BYTES as usize,
+    )
+}
+
+fn write_manifest_bytes_to_shadow(
+    source_dir: &Path,
+    shadow_dir: &Path,
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<(), MigrationError> {
+    const SEP: &[u8] = b"\n---\n";
+    if body.len() > max_bytes || body.len().saturating_add(SEP.len()) > max_bytes {
+        return Err(MigrationError::Validation(format!(
+            "migration manifest exceeds maximum control file size ({} + {} > {max_bytes} bytes)",
+            body.len(),
+            SEP.len()
+        )));
+    }
+    write_atomic(&shadow_dir.join(MANIFEST_FILE), body)?;
 
     let source_history_path = source_dir.join(MANIFEST_HISTORY_FILE);
-    let mut history_bytes = read_bounded_manifest_history(&source_history_path)?;
-    while !history_bytes.is_empty()
-        && history_bytes
-            .len()
-            .saturating_add(body.len())
-            .saturating_add(5)
-            > MAX_CONTROL_FILE_BYTES as usize
-    {
-        history_bytes = trim_history_tail(&history_bytes);
-    }
-    history_bytes.extend_from_slice(body.as_bytes());
-    history_bytes.extend_from_slice(b"\n---\n");
+    let existing_history = read_bounded_manifest_history(&source_history_path)?;
+    let max_kept = max_bytes - body.len() - SEP.len();
+    let start = trim_history_tail_offset(&existing_history, max_kept);
+    let kept = &existing_history[start..];
+    let mut history_bytes = Vec::with_capacity(kept.len() + body.len() + SEP.len());
+    history_bytes.extend_from_slice(kept);
+    history_bytes.extend_from_slice(body);
+    history_bytes.extend_from_slice(SEP);
     write_atomic(&shadow_dir.join(MANIFEST_HISTORY_FILE), &history_bytes)
 }
 
@@ -3470,6 +3658,19 @@ fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError>
             format!("failed to read tail of manifest history {}", path.display())
         }))?;
     Ok(trim_history_tail(&buf))
+}
+
+fn trim_history_tail_offset(buf: &[u8], max_kept: usize) -> usize {
+    const SEP: &[u8] = b"\n---\n";
+    let mut start = 0usize;
+    while buf.len() - start > max_kept {
+        if let Some(rel) = buf[start..].windows(SEP.len()).position(|w| w == SEP) {
+            start += rel + SEP.len();
+        } else {
+            return buf.len();
+        }
+    }
+    start
 }
 
 fn trim_history_tail(buf: &[u8]) -> Vec<u8> {
@@ -4244,6 +4445,128 @@ mod tests {
         let err = prepare_shadow(&shadow_link, ResumeMode::Resumable, "sentinel-ok")
             .expect_err("resumable prepare_shadow must reject symlink shadow_dir");
         assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn write_manifest_files_to_shadow_rejects_oversized_manifest_before_writing() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-oversized-manifest-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        let source_dir = root.join("live");
+        let shadow_dir = root.join("shadow");
+        fs::create_dir_all(&source_dir).expect("create source");
+        fs::create_dir_all(&shadow_dir).expect("create shadow");
+
+        let huge_series = "k".repeat((MAX_CONTROL_FILE_BYTES as usize) + 64);
+        let mut manifest = MigrationManifest {
+            source_epoch: 1,
+            target_epoch: 2,
+            source_path: source_dir.clone(),
+            database_name: "ts".to_string(),
+            series_keys: vec![huge_series.clone()],
+            output_series_keys: vec![huge_series],
+            records_in: 1,
+            records_out: 1,
+            lossy: false,
+            source_fingerprint: [1; 32],
+            codec_in_fingerprint: [2; 32],
+            codec_out_fingerprint: [3; 32],
+            manifest_hash: [0; 32],
+            auth_tag: ManifestAuthTag(vec![0xAA; 8]),
+        };
+        manifest.manifest_hash = manifest_hash(&manifest).expect("hash");
+
+        let err = write_manifest_files_to_shadow(&source_dir, &shadow_dir, &manifest)
+            .expect_err("oversized manifest must be rejected before writing");
+        assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+        assert!(
+            !shadow_dir.join(MANIFEST_FILE).exists(),
+            "oversized manifest must not be written to shadow dir"
+        );
+        assert!(
+            !shadow_dir.join(MANIFEST_HISTORY_FILE).exists(),
+            "oversized manifest history must not be written to shadow dir"
+        );
+    }
+
+    #[test]
+    fn prepare_shadow_rejects_oversized_sentinel_before_writing() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-oversized-sentinel-write-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        let shadow_dir = root.join("shadow");
+        let huge_sentinel = "s".repeat((MAX_CONTROL_FILE_BYTES as usize) + 1);
+
+        let err = prepare_shadow(&shadow_dir, ResumeMode::Fresh, &huge_sentinel)
+            .expect_err("oversized sentinel must be rejected before writing");
+        assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+        assert!(
+            !shadow_dir.join(SENTINEL_FILE).exists(),
+            "oversized sentinel must not be written to shadow dir"
+        );
+    }
+
+    #[test]
+    fn write_manifest_bytes_to_shadow_rejects_body_plus_sep_exceeding_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-manifest-sep-bound-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        let source_dir = root.join("live");
+        let shadow_dir = root.join("shadow");
+        fs::create_dir_all(&source_dir).expect("create source");
+        fs::create_dir_all(&shadow_dir).expect("create shadow");
+
+        // body fits in 32 bytes alone, but body + "\n---\n" (35 bytes) exceeds limit.
+        let body = vec![b'm'; 30];
+        let err = write_manifest_bytes_to_shadow(&source_dir, &shadow_dir, &body, 32)
+            .expect_err("body + separator exceeding limit must fail before writing");
+        assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+        assert!(!shadow_dir.join(MANIFEST_FILE).exists());
+        assert!(!shadow_dir.join(MANIFEST_HISTORY_FILE).exists());
+
+        // Single-pass offset trim keeps the newest complete entries within budget.
+        let hist = b"e1\n---\ne2222\n---\ne3\n---\n";
+        assert_eq!(trim_history_tail_offset(hist, 24), 0);
+        assert_eq!(trim_history_tail_offset(hist, 17), 7);
+        assert_eq!(trim_history_tail_offset(hist, 7), 17);
+        assert_eq!(trim_history_tail_offset(hist, 6), hist.len());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_trailing_dot_and_sep_handles_roots_and_utf8() {
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\C:\dir\link\.")),
+            Path::new(r"\\?\C:\dir\link")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\C:\dir\link\.\")),
+            Path::new(r"\\?\C:\dir\link")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\C:\.")),
+            Path::new(r"\\?\C:\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\C:\dir\日本語\.")),
+            Path::new(r"\\?\C:\dir\日本語")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\link\.")),
+            Path::new(r"\\?\UNC\srv\share\link")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\.")),
+            Path::new(r"\\?\UNC\srv\share")
+        );
     }
 
     #[cfg(unix)]
