@@ -1745,3 +1745,211 @@ fn from_env_registers_open_env_identity_guard() {
     .expect("reopen succeeds after close");
     assert_eq!(reopened.read("db1", b"k").unwrap(), Some(b"v".to_vec()));
 }
+
+#[cfg(unix)]
+#[test]
+fn open_env_guard_reaps_retired_handle_only_after_last_env_clone_drops() {
+    let dir = temp_dir("shared-lmdb-retired-guard");
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    let store = LmdbMultiDbStore::open(&dir_a, MultiDbStoreConfig::new(["db1"]), "retired-a")
+        .expect("open dir_a");
+    store
+        .write_transaction(|txn| txn.put("db1", b"k", b"persisted"))
+        .expect("write");
+
+    let raw = store.env().clone();
+    drop(store);
+    std::fs::rename(&dir_a, &dir_b).expect("rename dir_a -> dir_b");
+
+    // While the cloned raw heed::Env is still alive, the retired entry keeps
+    // different-path reopens and snapshot overwrites blocked.
+    let err = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["db1"]), "reopen-b")
+        .expect_err("retired-but-still-open env must reject different-path reopen");
+    assert!(matches!(err, LmdbError::Validation(_)));
+
+    let other_dir = dir.path().join("other");
+    let other = LmdbMultiDbStore::open(&other_dir, MultiDbStoreConfig::new(["db1"]), "other")
+        .expect("open other");
+    assert!(matches!(
+        other.copy_env_image_fast(&dir_b.join("data.mdb")),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        other.export_snapshot_envelope(&dir_b.join("lock.mdb")),
+        Err(LmdbError::Validation(_))
+    ));
+    drop(other);
+
+    raw.prepare_for_closing().wait();
+
+    // Once the last raw Env reference finishes closing, reopen succeeds cleanly.
+    let reopened = LmdbMultiDbStore::open(
+        &dir_b,
+        MultiDbStoreConfig::new(["db1"]),
+        "reopen-after-retired-close",
+    )
+    .expect("reopen succeeds once retired env closes");
+    assert_eq!(
+        reopened.read("db1", b"k").unwrap(),
+        Some(b"persisted".to_vec())
+    );
+}
+
+#[test]
+fn snapshot_copy_and_export_reject_other_open_store_files() {
+    let dir = temp_dir("shared-lmdb-cross-store-snapshot");
+    let dir_a = dir.path().join("a");
+    let dir_b = dir.path().join("b");
+    let store_a = LmdbMultiDbStore::open(&dir_a, MultiDbStoreConfig::new(["db1"]), "snap-a")
+        .expect("open store_a");
+    let store_b = LmdbMultiDbStore::open(&dir_b, MultiDbStoreConfig::new(["db1"]), "snap-b")
+        .expect("open store_b");
+    store_a
+        .write_transaction(|txn| txn.put("db1", b"a", b"1"))
+        .expect("seed a");
+    store_b
+        .write_transaction(|txn| txn.put("db1", b"b", b"2"))
+        .expect("seed b");
+
+    let b_data = store_b.env_path().join("data.mdb");
+    let b_lock = store_b.env_path().join("lock.mdb");
+    for target in [&b_data, &b_lock] {
+        assert!(
+            matches!(
+                store_a.copy_env_image_fast(target),
+                Err(LmdbError::Validation(_))
+            ),
+            "copy_env_image_fast must reject other open store file {}",
+            target.display()
+        );
+        assert!(
+            matches!(
+                store_a.export_snapshot_envelope(target),
+                Err(LmdbError::Validation(_))
+            ),
+            "export_snapshot_envelope must reject other open store file {}",
+            target.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let data_link = dir.path().join("b-data-hardlink.mdb");
+        let lock_link = dir.path().join("b-lock-hardlink.mdb");
+        std::fs::hard_link(&b_data, &data_link).expect("hardlink b data.mdb");
+        std::fs::hard_link(&b_lock, &lock_link).expect("hardlink b lock.mdb");
+        for target in [&data_link, &lock_link] {
+            assert!(matches!(
+                store_a.copy_env_image_fast(target),
+                Err(LmdbError::Validation(_))
+            ));
+            assert!(matches!(
+                store_a.export_snapshot_envelope(target),
+                Err(LmdbError::Validation(_))
+            ));
+        }
+    }
+
+    assert_eq!(store_b.read("db1", b"b").unwrap(), Some(b"2".to_vec()));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_unix_dir_enforces_migration_journal_and_lock_guard() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = temp_dir("shared-lmdb-non-utf8-mig-guard");
+    // Always verify `sub/../` dot-dot normalization on every Unix filesystem (including APFS).
+    let utf8_leaf = "db-dotdot";
+    let utf8_journal = parent
+        .path()
+        .join(format!(".{utf8_leaf}.migration.journal"));
+    std::fs::write(&utf8_journal, b"cutover-in-progress").expect("write dotdot journal");
+    let dotted_utf8 = parent.path().join("sub").join("..").join(utf8_leaf);
+    assert!(matches!(
+        LmdbMultiDbStore::open(
+            &dotted_utf8,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "dotdot-guard"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+    std::fs::remove_file(&utf8_journal).expect("cleanup dotdot journal");
+
+    let raw_name = OsStr::from_bytes(b"db-\xff\xfe");
+    let target = parent.path().join(raw_name);
+    if let Err(err) = std::fs::create_dir(&target) {
+        // macOS APFS rejects non-UTF-8 filenames at the kernel VFS layer with EILSEQ (92);
+        // Linux ext4/tmpfs permits raw non-UTF-8 bytes and executes the full on-disk check.
+        if err.raw_os_error() == Some(libc::EILSEQ) {
+            return;
+        }
+        panic!("unexpected create_dir failure for non-UTF-8 path: {err}");
+    }
+    let seed = open_store(&target);
+    seed.write_transaction(|txn| txn.put("raft_log", b"k", b"v"))
+        .expect("seed");
+    seed.force_sync().expect("sync");
+    seed.prepare_for_closing().wait();
+
+    let mut journal_name = OsString::from(".");
+    journal_name.push(raw_name);
+    journal_name.push(".migration.journal");
+    let journal = parent.path().join(journal_name);
+    std::fs::write(&journal, b"cutover-in-progress").expect("write non-utf8 journal");
+
+    assert!(matches!(
+        LmdbMultiDbStore::open(&target, MultiDbStoreConfig::new(["raft_log"]), "nonutf8-rw"),
+        Err(LmdbError::Validation(_))
+    ));
+    assert!(matches!(
+        LmdbMultiDbStore::open_existing_read_only(
+            &target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "nonutf8-ro"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+
+    // Also verify normalized `..` traversal still detects the sibling journal.
+    let dotted_target = parent.path().join("sub").join("..").join(raw_name);
+    assert!(matches!(
+        LmdbMultiDbStore::open(
+            &dotted_target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "nonutf8-dotted"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+    std::fs::remove_file(&journal).expect("remove journal");
+
+    let mut lock_name = OsString::from(".");
+    lock_name.push(raw_name);
+    lock_name.push(".migration.lock");
+    let lock_path = parent.path().join(lock_name);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("create non-utf8 lock");
+    lock_file.try_lock().expect("lock exclusive");
+    assert!(matches!(
+        LmdbMultiDbStore::open(
+            &target,
+            MultiDbStoreConfig::new(["raft_log"]),
+            "nonutf8-lock"
+        ),
+        Err(LmdbError::Validation(_))
+    ));
+    drop(lock_file);
+
+    let reopened = open_store(&target);
+    assert_eq!(
+        reopened.read("raft_log", b"k").unwrap(),
+        Some(b"v".to_vec())
+    );
+}

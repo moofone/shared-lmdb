@@ -2623,3 +2623,269 @@ fn timeseries_open_rejects_db_names_above_507_bytes() {
         assert!(!dir.exists());
     }
 }
+
+#[test]
+fn missing_next_db_id_with_existing_sm2_fails_closed() {
+    let dir = temp_dir("shared-lmdb-missing-next-db-id");
+    let store = LmdbTimeseriesStore::open(
+        dir.path(),
+        StoreConfig::new("ts1", RotationPolicy::Forever),
+        "ts1-seed",
+    )
+    .expect("open ts1");
+    store
+        .upsert_sample("S", 1, &payload(11), |_| Ok(()))
+        .expect("seed ts1");
+    {
+        let mut wtxn = store.env().write_txn().unwrap();
+        let meta_db = store
+            .env()
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(META_DB_NAME))
+            .unwrap()
+            .unwrap();
+        assert!(meta_db.delete(&mut wtxn, b"next_db_id").unwrap());
+        wtxn.commit().unwrap();
+    }
+    store.prepare_for_closing().wait();
+
+    let err = LmdbTimeseriesStore::open(
+        dir.path(),
+        StoreConfig::new("ts1", RotationPolicy::Forever),
+        "ts1-reopen-missing-next",
+    )
+    .expect_err("existing sm2 without next_db_id must fail closed");
+    assert!(matches!(err, LmdbError::Validation(_)));
+}
+
+#[test]
+fn concurrent_mixed_rotation_policy_handles_preserve_sc3_and_data() {
+    const STEP_ENV: &str = "SHARED_LMDB_MIXED_POLICY_STEP";
+    const DIR_ENV: &str = "SHARED_LMDB_MIXED_POLICY_DIR";
+
+    if let Ok(step) = std::env::var(STEP_ENV) {
+        let root = std::env::var_os(DIR_ENV).expect("DIR_ENV");
+        let forever = LmdbTimeseriesStore::open(
+            Path::new(&root),
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "mixed-forever-child",
+        )
+        .expect("open forever in child process");
+        let db_id = read_db_id(forever.env(), "ts");
+        assert_eq!(count_sc3_in_env(forever.env(), db_id), 0);
+        match step.as_str() {
+            "delete_1_3" => {
+                forever.delete_range("S", 1..=3).expect("forever delete");
+                assert_eq!(count_sc3_in_env(forever.env(), db_id), 0);
+            }
+            "upsert_7" => {
+                forever
+                    .upsert_sample("S", 7, &payload(7), |_| Ok(()))
+                    .expect("forever upsert 7");
+                assert_eq!(count_sc3_in_env(forever.env(), db_id), 0);
+            }
+            "conc_200_220" => {
+                for t in 200..220_u64 {
+                    forever
+                        .upsert_sample("CONC", t, &payload(t), |_| Ok(()))
+                        .expect("forever child upsert");
+                }
+            }
+            other => panic!("unknown mixed-policy child step: {other}"),
+        }
+        return;
+    }
+
+    let run_forever_child = |dir: &Path, step: &str| {
+        let status = Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--exact")
+            .arg("concurrent_mixed_rotation_policy_handles_preserve_sc3_and_data")
+            .arg("--nocapture")
+            .env(STEP_ENV, step)
+            .env(DIR_ENV, dir.as_os_str())
+            .status()
+            .expect("spawn mixed-policy child");
+        assert!(status.success(), "child step {step} failed: {status}");
+    };
+
+    let dir = temp_dir("shared-lmdb-mixed-policy");
+    let circ = LmdbTimeseriesStore::open(
+        dir.path(),
+        StoreConfig::new("ts", RotationPolicy::Circular { max_count: 5 }),
+        "mixed-circ",
+    )
+    .expect("open circular");
+    let initial: Vec<(u64, Vec<u8>)> = (1..=5).map(|t| (t, payload(t))).collect();
+    circ.upsert_batch("S", &initial, |_, _, _| Ok(()))
+        .expect("seed circular");
+    let db_id = read_db_id(circ.env(), "ts");
+    assert_eq!(count_sc3_in_env(circ.env(), db_id), 1);
+
+    // Child process opens as Forever (clearing sc3 + setting rp2=[0]) and deletes 1..=3
+    // while parent process still holds `circ` open in memory!
+    run_forever_child(dir.path(), "delete_1_3");
+    assert_eq!(count_sc3_in_env(circ.env(), db_id), 0);
+
+    // Circular handle sees rp2=[0], recounts remaining {4, 5}, adds 6 => 3 (no premature trim).
+    circ.upsert_sample("S", 6, &payload(6), |_| Ok(()))
+        .expect("circ upsert 6");
+    let ts: Vec<u64> = circ
+        .load_from("S", 0)
+        .unwrap()
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(ts, vec![4, 5, 6]);
+
+    // Child Forever process opens/writes 7, clearing sc3 and setting rp2=[0].
+    run_forever_child(dir.path(), "upsert_7");
+    assert_eq!(count_sc3_in_env(circ.env(), db_id), 0);
+
+    // Circular handle recounts {4, 5, 6, 7}, writes 8 => 5, then 9 => trims 4.
+    circ.upsert_sample("S", 8, &payload(8), |_| Ok(()))
+        .expect("circ upsert 8");
+    circ.upsert_sample("S", 9, &payload(9), |_| Ok(()))
+        .expect("circ upsert 9");
+    let ts: Vec<u64> = circ
+        .load_from("S", 0)
+        .unwrap()
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(ts, vec![5, 6, 7, 8, 9]);
+
+    // Concurrent multi-process writers mixing Circular (parent) and Forever (child).
+    let mut child = Command::new(std::env::current_exe().expect("current_exe"))
+        .arg("--exact")
+        .arg("concurrent_mixed_rotation_policy_handles_preserve_sc3_and_data")
+        .arg("--nocapture")
+        .env(STEP_ENV, "conc_200_220")
+        .env(DIR_ENV, dir.path().as_os_str())
+        .spawn()
+        .expect("spawn concurrent forever child");
+    for t in 100..140_u64 {
+        circ.upsert_sample("CONC", t, &payload(t), |_| Ok(()))
+            .expect("circ parent upsert");
+    }
+    let status = child.wait().expect("wait concurrent child");
+    assert!(status.success(), "concurrent child failed: {status}");
+
+    // Final circular write brings CONC cleanly back to max_count=5 with exact sc3.
+    circ.upsert_sample("CONC", 300, &payload(300), |_| Ok(()))
+        .expect("final circular write");
+    let rows = circ.load_from("CONC", 0).expect("load CONC");
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.last().map(|(t, _)| *t), Some(300));
+    let rtxn = circ.env().read_txn().unwrap();
+    let meta_db = circ
+        .env()
+        .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
+        .unwrap()
+        .unwrap();
+    let s2i = encode_s2i_key(db_id, "CONC");
+    let series_id = u64::from_be_bytes(
+        meta_db
+            .get(&rtxn, &s2i)
+            .unwrap()
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let sc3_val = u64::from_le_bytes(
+        meta_db
+            .get(&rtxn, &encode_sc3_key(db_id, series_id))
+            .unwrap()
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(sc3_val, 5);
+}
+
+#[test]
+fn lazy_delete_sc3_recount_and_fifo_series_cache_read_miss_populate() {
+    let dir = temp_dir("shared-lmdb-lazy-sc3-and-cache");
+    let store = LmdbTimeseriesStore::open(
+        dir.path(),
+        StoreConfig::new("ts", RotationPolicy::Circular { max_count: 10 })
+            .with_series_cache_capacity(2),
+        "lazy-sc3-cache",
+    )
+    .expect("open store");
+    let batch: Vec<(u64, Vec<u8>)> = (1..=5).map(|t| (t, payload(t))).collect();
+    store
+        .upsert_batch("L", &batch, |_, _, _| Ok(()))
+        .expect("seed L");
+    let db_id = read_db_id(store.env(), "ts");
+    let read_sc3 = |series: &str| -> Option<u64> {
+        let rtxn = store.env().read_txn().unwrap();
+        let meta_db = store
+            .env()
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
+            .unwrap()
+            .unwrap();
+        let series_id = u64::from_be_bytes(
+            meta_db
+                .get(&rtxn, &encode_s2i_key(db_id, series))
+                .unwrap()?
+                .try_into()
+                .unwrap(),
+        );
+        meta_db
+            .get(&rtxn, &encode_sc3_key(db_id, series_id))
+            .unwrap()
+            .map(|raw| u64::from_le_bytes(raw.try_into().unwrap()))
+    };
+
+    // Delete sc3 manually to verify lazy recount behavior.
+    {
+        let mut wtxn = store.env().write_txn().unwrap();
+        let meta_db = store
+            .env()
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(META_DB_NAME))
+            .unwrap()
+            .unwrap();
+        let series_id = u64::from_be_bytes(
+            meta_db
+                .get(&wtxn, &encode_s2i_key(db_id, "L"))
+                .unwrap()
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        meta_db
+            .delete(&mut wtxn, &encode_sc3_key(db_id, series_id))
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+    assert_eq!(read_sc3("L"), None);
+
+    // No-op delete_range must NOT materialize sc3.
+    store.delete_range("L", 100..=200).expect("noop delete");
+    assert_eq!(read_sc3("L"), None);
+
+    // Partial delete with >0 removed computes exact remaining count after delete.
+    store.delete_range("L", 1..=2).expect("partial delete");
+    assert_eq!(read_sc3("L"), Some(3));
+
+    // Full-range delete clears sc3 completely.
+    store.delete_range("L", ..).expect("full delete");
+    assert_eq!(read_sc3("L"), None);
+
+    // FIFO cache + read-miss caching: insert A, B; read A on fresh store; evict cleanly.
+    store
+        .upsert_sample("A", 1, &payload(1), |_| Ok(()))
+        .unwrap();
+    store
+        .upsert_sample("B", 1, &payload(2), |_| Ok(()))
+        .unwrap();
+    store.clear_series_cache();
+    assert_eq!(store.load_from("A", 0).unwrap(), vec![(1, payload(1))]);
+    assert_eq!(store.load_from("B", 0).unwrap(), vec![(1, payload(2))]);
+    // Insert C evicts oldest (A), keeping B and C.
+    store
+        .upsert_sample("C", 1, &payload(3), |_| Ok(()))
+        .unwrap();
+    assert_eq!(store.load_from("A", 0).unwrap(), vec![(1, payload(1))]);
+    assert_eq!(store.load_from("B", 0).unwrap(), vec![(1, payload(2))]);
+    assert_eq!(store.load_from("C", 0).unwrap(), vec![(1, payload(3))]);
+}

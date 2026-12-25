@@ -20,10 +20,11 @@ migrations-test = ["migrations"]
 heed = { version = "0.22.1", default-features = false }
 thiserror = "2"
 blake3 = { version = "1" }
-# Optional dependencies must stay in this plain table, not below a [target.*]
-# header: TOML keeps every following entry inside that platform table, which
-# silently drops them from Linux builds while `migrations`/`postgres-sync`/
-# `migrations-test` still compile their modules everywhere. See
+# Optional `postgres-sync` dependencies (`tokio-postgres`, `tokio`,
+# `futures-core`) must stay in this plain `[dependencies]` table, not below a
+# `[target.*]` header: TOML keeps every following entry inside that platform
+# table, which would restrict them to a subset of targets while
+# `postgres-sync` compiles on all platforms. See
 # tests/manifest_dependency_layout.rs.
 tokio-postgres = { version = "0.7", optional = true }
 tokio = { version = "1", features = ["rt", "sync"], optional = true }

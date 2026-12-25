@@ -13,9 +13,10 @@ use thiserror::Error;
 
 use crate::{
     DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, INTERNAL_RESERVED_DBS, LmdbError, LmdbTimeseriesStore,
-    META_DB_NAME, alloc_or_get_db_id_in_wtxn, create_unique_temp_file, decode_sample_key,
-    decode_sample_key_for_series, encode_sample_key, fsync_dir_io, get_or_create_series_id_raw,
-    host_page_size, load_verified_series_dictionary, migration_cutover_journal_path,
+    META_DB_NAME, OpenEnvHandle, alloc_or_get_db_id_in_wtxn, create_unique_temp_file,
+    decode_sample_key, decode_sample_key_for_series, encode_sample_key, fsync_dir_io,
+    get_or_create_series_id_raw, hex_lower, host_page_size, load_verified_series_dictionary,
+    migration_cutover_journal_path, migration_lock_path, open_recovery_env_guarded,
     read_env_schema_meta_for_db, series_id_bounds, validate_series_key,
     write_env_schema_meta_for_db, write_series_count_raw,
 };
@@ -41,6 +42,30 @@ const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PINNED_SNAPSHOT_RETRIES: usize = 64;
 const MAX_INITIAL_KEY_LIST_CAPACITY: usize = 1024;
 const MAX_CONTROL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const KNOWN_JOURNAL_FIELDS: &[&str] = &[
+    "version",
+    "source_dir",
+    "shadow_dir",
+    "backup_dir",
+    "prev_dir",
+    "manifest_hash",
+];
+const KNOWN_MANIFEST_FIELDS: &[&str] = &[
+    "source_epoch",
+    "target_epoch",
+    "source_path",
+    "database_name",
+    "series_keys",
+    "output_series_keys",
+    "records_in",
+    "records_out",
+    "lossy",
+    "source_fingerprint",
+    "codec_in_fingerprint",
+    "codec_out_fingerprint",
+    "manifest_hash",
+    "auth_tag",
+];
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -399,10 +424,9 @@ impl Default for RunnerPolicies {
 /// in ascending lexicographic `(series_key, timestamp)` order so administrators
 /// can sign a lossy consent digest without running an unauthenticated dry run.
 pub fn compute_source_fingerprint(env: &Env<WithoutTls>) -> Result<[u8; 32], MigrationError> {
-    let rtxn = env.read_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open read transaction for source fingerprint".to_string(),
-        source,
-    })?;
+    let rtxn = env.read_txn().map_err(heed_err(
+        || "failed to open read transaction for source fingerprint",
+    ))?;
     let snapshot = inspect_source_snapshot(env, &rtxn, None)?;
     Ok(snapshot.source_fingerprint)
 }
@@ -475,7 +499,7 @@ impl MigrationManifest {
         codec_out_fingerprint: [u8; 32],
         manifest_auth: &dyn ManifestAuthenticator,
     ) -> Result<(), MigrationError> {
-        let expected_hash = manifest_hash(self);
+        let expected_hash = manifest_hash(self)?;
         if self.manifest_hash != expected_hash {
             return Err(MigrationError::Validation(
                 "migration manifest hash mismatch".to_string(),
@@ -560,16 +584,44 @@ fn verify_migration_artifacts_inner(
         ));
     }
 
-    let rtxn = env.read_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open read transaction for artifact verification".to_string(),
-        source,
-    })?;
+    let rtxn = env.read_txn().map_err(heed_err(
+        || "failed to open read transaction for artifact verification",
+    ))?;
     let integrity =
         verify_env_integrity_in_txn(env, &rtxn, &manifest, true, None, "manifest", "env")?;
     Ok(VerifiedMigrationArtifacts {
         manifest,
         records_out: integrity.records_out,
     })
+}
+
+enum SourceManifestProbe {
+    Absent,
+    MatchesJournal,
+    DifferentHash,
+}
+
+fn probe_source_manifest(
+    source_dir: &Path,
+    expected_hash: [u8; 32],
+) -> Result<SourceManifestProbe, MigrationError> {
+    let manifest_path = source_dir.join(MANIFEST_FILE);
+    match fs::symlink_metadata(&manifest_path) {
+        Ok(_) => {
+            let text = read_bounded_utf8_file(&manifest_path, "manifest")?;
+            let manifest = parse_manifest(&text)?;
+            if manifest.manifest_hash == expected_hash {
+                Ok(SourceManifestProbe::MatchesJournal)
+            } else {
+                Ok(SourceManifestProbe::DifferentHash)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SourceManifestProbe::Absent),
+        Err(source) => Err(MigrationError::Io {
+            context: format!("failed to stat manifest {}", manifest_path.display()),
+            source,
+        }),
+    }
 }
 
 /// Resolves an interrupted migration cutover recorded in the sibling
@@ -624,15 +676,32 @@ pub fn recover_interrupted_migration(
     let backup_parent = parent_dir_or_dot(backup_dir)?;
 
     if source_dir.exists() {
-        if env_matches_journal(source_dir, journal.manifest_hash, codec_out, manifest_auth)? {
-            cleanup_prev_and_journal(
-                journal.prev_dir.as_deref(),
-                backup_parent,
-                &journal_path,
-                source_parent,
-                &distinct_parents,
-            )?;
-            return Ok(CutoverRecoveryOutcome::RolledForward);
+        // Distinguish a promoted target environment carrying `journal.manifest_hash`
+        // (whose verification errors MUST fail closed and preserve the journal)
+        // from an untouched pre-cutover directory (absent manifest or earlier generation).
+        match probe_source_manifest(source_dir, journal.manifest_hash)? {
+            SourceManifestProbe::MatchesJournal => {
+                let (env, guard) = open_recovery_env(source_dir)?;
+                let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
+                env.prepare_for_closing().wait();
+                drop(guard);
+                let verified = verified?;
+                if verified.manifest.manifest_hash != journal.manifest_hash {
+                    return Err(MigrationError::Validation(
+                        "promoted source manifest hash changed during recovery verification"
+                            .to_string(),
+                    ));
+                }
+                cleanup_prev_and_journal(
+                    journal.prev_dir.as_deref(),
+                    backup_parent,
+                    &journal_path,
+                    source_parent,
+                    &distinct_parents,
+                )?;
+                return Ok(CutoverRecoveryOutcome::RolledForward);
+            }
+            SourceManifestProbe::Absent | SourceManifestProbe::DifferentHash => {}
         }
 
         // Crash after journal write & rename(backup_dir, prev_dir), before rename(source_dir, backup_dir).
@@ -640,28 +709,36 @@ pub fn recover_interrupted_migration(
             && let Some(prev_dir) = journal.prev_dir.as_deref()
             && prev_dir.exists()
         {
-            fs::rename(prev_dir, backup_dir).map_err(|source| MigrationError::Io {
-                context: format!(
+            fs::rename(prev_dir, backup_dir).map_err(io_err(|| {
+                format!(
                     "failed to restore staged backup {} to {}",
                     prev_dir.display(),
                     backup_dir.display()
-                ),
-                source,
-            })?;
+                )
+            }))?;
             fsync_all_dirs(&distinct_parents)?;
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
             return Ok(CutoverRecoveryOutcome::RolledBack);
         }
 
-        // Crash after journal write, before rename(backup_dir, prev_dir) — both source & backup intact.
-        if backup_dir.exists() && journal.prev_dir.as_deref().is_none_or(|p| !p.exists()) {
+        // Crash after journal write, before rename(backup_dir, prev_dir) on a subsequent migration.
+        // Because `shadow_dir` is only moved away during promotion, requiring `shadow_dir.exists()`
+        // prevents misclassifying a post-promotion, post-`prev_dir`-cleanup state with a missing
+        // or replaced manifest as a pre-cutover rollback.
+        if journal.prev_dir.is_some()
+            && backup_dir.exists()
+            && journal.prev_dir.as_deref().is_some_and(|p| !p.exists())
+            && shadow_dir.exists()
+        {
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
             return Ok(CutoverRecoveryOutcome::RolledBack);
         }
 
         // Crash after journal write with no prior backup — source is intact in pre-cutover position.
+        // If `backup_dir` already exists while `prev_dir` is `None`, promotion MUST already have
+        // occurred, so we fail closed instead of deleting the journal.
         if journal.prev_dir.is_none() && !backup_dir.exists() {
             remove_file_if_exists(&journal_path, "cutover journal")?;
             fsync_dir(source_parent)?;
@@ -681,14 +758,13 @@ pub fn recover_interrupted_migration(
         && !shadow_dir.join(SENTINEL_FILE).exists()
         && env_matches_journal(shadow_dir, journal.manifest_hash, codec_out, manifest_auth)?
     {
-        fs::rename(shadow_dir, source_dir).map_err(|source| MigrationError::Io {
-            context: format!(
+        fs::rename(shadow_dir, source_dir).map_err(io_err(|| {
+            format!(
                 "failed to roll forward shadow {} to source {}",
                 shadow_dir.display(),
                 source_dir.display()
-            ),
-            source,
-        })?;
+            )
+        }))?;
         cleanup_prev_and_journal(
             journal.prev_dir.as_deref(),
             backup_parent,
@@ -700,25 +776,23 @@ pub fn recover_interrupted_migration(
     }
 
     if backup_dir.exists() {
-        fs::rename(backup_dir, source_dir).map_err(|source| MigrationError::Io {
-            context: format!(
+        fs::rename(backup_dir, source_dir).map_err(io_err(|| {
+            format!(
                 "failed to roll back backup {} to source {}",
                 backup_dir.display(),
                 source_dir.display()
-            ),
-            source,
-        })?;
+            )
+        }))?;
         if let Some(prev_dir) = journal.prev_dir.as_deref()
             && prev_dir.exists()
         {
-            fs::rename(prev_dir, backup_dir).map_err(|source| MigrationError::Io {
-                context: format!(
+            fs::rename(prev_dir, backup_dir).map_err(io_err(|| {
+                format!(
                     "failed to restore previous backup {} to {}",
                     prev_dir.display(),
                     backup_dir.display()
-                ),
-                source,
-            })?;
+                )
+            }))?;
         }
         fsync_all_dirs(&distinct_parents)?;
         remove_file_if_exists(&journal_path, "cutover journal")?;
@@ -744,13 +818,14 @@ fn env_matches_journal(
     codec_out: &dyn Codec,
     manifest_auth: &dyn ManifestAuthenticator,
 ) -> Result<bool, MigrationError> {
-    let env = match open_recovery_env(dir) {
-        Ok(env) => env,
+    let (env, guard) = match open_recovery_env(dir) {
+        Ok(pair) => pair,
         Err(err) if is_invalid_env_error(&err) => return Ok(false),
         Err(err) => return Err(err),
     };
     let verified = verify_migration_artifacts(&env, codec_out, manifest_auth);
     env.prepare_for_closing().wait();
+    drop(guard);
     match verified {
         Ok(v) => Ok(v.manifest.manifest_hash == expected_hash),
         Err(err) if is_artifact_mismatch_error(&err) => Ok(false),
@@ -1035,9 +1110,10 @@ impl<'a> MigrationRunner<'a> {
             )));
         }
         // Re-verify after all cloned handles have closed to eliminate the TOCTOU write window.
-        let verify_env = open_recovery_env(&source_path)?;
+        let (verify_env, verify_guard) = open_recovery_env(&source_path)?;
         let post_close_check = ensure_source_unmodified(&verify_env, snapshot_txn_id);
         verify_env.prepare_for_closing().wait();
+        drop(verify_guard);
         post_close_check?;
 
         atomic_promote(
@@ -1084,19 +1160,10 @@ impl<'a> MigrationRunner<'a> {
         policies: RunnerPolicies,
     ) -> Self {
         Self {
-            registry: self.registry,
-            source_env: self.source_env,
             shadow_dir,
-            backup_dir: self.backup_dir,
-            series_keys: self.series_keys,
-            source_epoch: self.source_epoch,
-            target_epoch: self.target_epoch,
-            codec_in: self.codec_in,
-            codec_out: self.codec_out,
-            manifest_auth: self.manifest_auth,
-            lossy_consent_verifier: self.lossy_consent_verifier,
             progress,
             policies,
+            ..*self
         }
     }
 
@@ -1112,6 +1179,15 @@ impl<'a> MigrationRunner<'a> {
         }
         validate_target_map_size(self.policies.target_map_size)?;
         let lock_file = acquire_migration_lock(&source_path)?;
+        if mode == RunMode::Commit {
+            let journal_path = required_journal_path(&source_path)?;
+            if fs::symlink_metadata(&journal_path).is_ok() {
+                return Err(MigrationError::Validation(format!(
+                    "unfinished migration cutover journal exists at {}; run recover_interrupted_migration before starting a new commit migration",
+                    journal_path.display()
+                )));
+            }
+        }
 
         let plan = self.registry.plan(
             self.source_epoch,
@@ -1356,22 +1432,15 @@ impl<'a> MigrationRunner<'a> {
 
             let mut wtxn = shadow_env
                 .write_txn()
-                .map_err(|source| MigrationError::Heed {
-                    context: "failed to open shadow write transaction".to_string(),
-                    source,
-                })?;
+                .map_err(heed_err(|| "failed to open shadow write transaction"))?;
             let shadow_db: Database<Bytes, Bytes> = shadow_env
                 .create_database(&mut wtxn, Some(snapshot.db_name.as_str()))
-                .map_err(|source| MigrationError::Heed {
-                    context: format!("failed to create shadow database {}", snapshot.db_name),
-                    source,
-                })?;
+                .map_err(heed_err(|| {
+                    format!("failed to create shadow database {}", snapshot.db_name)
+                }))?;
             let audit_db: Database<Bytes, Bytes> = shadow_env
                 .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-                .map_err(|source| MigrationError::Heed {
-                    context: "failed to create migration audit database".to_string(),
-                    source,
-                })?;
+                .map_err(heed_err(|| "failed to create migration audit database"))?;
             let shadow_db_id =
                 alloc_or_get_db_id_in_wtxn(&shadow_env, &mut wtxn, snapshot.db_name.as_str())
                     .map_err(lmdb_err_to_migration_err)?;
@@ -1432,19 +1501,14 @@ impl<'a> MigrationRunner<'a> {
                     Bound::Included(min_key.as_slice())
                 };
                 let range = (start_bound, Bound::Included(max_key.as_slice()));
-                let iter =
-                    source_db
-                        .range(rtxn, &range)
-                        .map_err(|source| MigrationError::Heed {
-                            context: format!("failed to iterate source series {series_key}"),
-                            source,
-                        })?;
+                let iter = source_db.range(rtxn, &range).map_err(heed_err(|| {
+                    format!("failed to iterate source series {series_key}")
+                }))?;
 
                 for row in iter {
-                    let (key, raw) = row.map_err(|source| MigrationError::Heed {
-                        context: format!("failed reading source row for series {series_key}"),
-                        source,
-                    })?;
+                    let (key, raw) = row.map_err(heed_err(|| {
+                        format!("failed reading source row for series {series_key}")
+                    }))?;
                     let timestamp = decode_sample_key_for_series(key, source_series_id)
                         .map_err(lmdb_err_to_migration_err)?;
                     let source_aad = CodecAad {
@@ -1577,19 +1641,14 @@ impl<'a> MigrationRunner<'a> {
                             };
                             write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
                         }
-                        wtxn.commit().map_err(|source| MigrationError::Heed {
-                            context: "failed to commit shadow batch".to_string(),
-                            source,
-                        })?;
+                        wtxn.commit()
+                            .map_err(heed_err(|| "failed to commit shadow batch"))?;
                         // Only trust cached series_key -> series_id mappings for the lifetime of a write txn.
                         batch_series_ids.clear();
                         if self.policies.fsync_every_batch {
                             shadow_env
                                 .force_sync()
-                                .map_err(|source| MigrationError::Heed {
-                                    context: "failed to fsync shadow batch".to_string(),
-                                    source,
-                                })?;
+                                .map_err(heed_err(|| "failed to fsync shadow batch"))?;
                         }
                         if let Some(progress) = self.progress {
                             progress.on_event(ProgressEvent::BatchCommitted {
@@ -1601,10 +1660,7 @@ impl<'a> MigrationRunner<'a> {
                         batch_index = next_batch_index;
                         wtxn = shadow_env
                             .write_txn()
-                            .map_err(|source| MigrationError::Heed {
-                                context: "failed to open next shadow write transaction".to_string(),
-                                source,
-                            })?;
+                            .map_err(heed_err(|| "failed to open next shadow write transaction"))?;
                     }
                 }
             }
@@ -1624,10 +1680,8 @@ impl<'a> MigrationRunner<'a> {
                 };
                 write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
             }
-            wtxn.commit().map_err(|source| MigrationError::Heed {
-                context: "failed to commit final shadow batch".to_string(),
-                source,
-            })?;
+            wtxn.commit()
+                .map_err(heed_err(|| "failed to commit final shadow batch"))?;
         }
 
         if records_in != expected_records {
@@ -1655,7 +1709,7 @@ impl<'a> MigrationRunner<'a> {
             manifest_hash: [0; 32],
             auth_tag: ManifestAuthTag(Vec::new()),
         };
-        manifest.manifest_hash = manifest_hash(&manifest);
+        manifest.manifest_hash = manifest_hash(&manifest)?;
         manifest.auth_tag = self
             .manifest_auth
             .sign_manifest(manifest.manifest_hash)
@@ -1668,36 +1722,25 @@ impl<'a> MigrationRunner<'a> {
         let (shadow_db_id, series_counts) =
             validate_shadow_payloads(&shadow_env, &manifest, self.codec_out, self.manifest_auth)?;
         if !series_counts.is_empty() {
-            let mut wtxn = shadow_env
-                .write_txn()
-                .map_err(|source| MigrationError::Heed {
-                    context: "failed to open write txn for shadow series counts".to_string(),
-                    source,
-                })?;
+            let mut wtxn = shadow_env.write_txn().map_err(heed_err(
+                || "failed to open write txn for shadow series counts",
+            ))?;
             for (series_id, count) in series_counts {
                 write_series_count_raw(&shadow_env, &mut wtxn, shadow_db_id, series_id, count)
                     .map_err(lmdb_err_to_migration_err)?;
             }
-            wtxn.commit().map_err(|source| MigrationError::Heed {
-                context: "failed to commit shadow series counts".to_string(),
-                source,
-            })?;
+            wtxn.commit()
+                .map_err(heed_err(|| "failed to commit shadow series counts"))?;
         }
         shadow_env
             .force_sync()
-            .map_err(|source| MigrationError::Heed {
-                context: "failed to fsync complete shadow env".to_string(),
-                source,
-            })?;
+            .map_err(heed_err(|| "failed to fsync complete shadow env"))?;
 
         write_manifest_files_to_shadow(self.source_env.path(), self.shadow_dir, &manifest)?;
         clear_checkpoint(&shadow_env)?;
-        shadow_env
-            .force_sync()
-            .map_err(|source| MigrationError::Heed {
-                context: "failed to fsync shadow env after clearing checkpoint".to_string(),
-                source,
-            })?;
+        shadow_env.force_sync().map_err(heed_err(
+            || "failed to fsync shadow env after clearing checkpoint",
+        ))?;
 
         remove_file_if_exists(&self.shadow_dir.join(SENTINEL_FILE), "sentinel")?;
         fsync_dir(self.shadow_dir)?;
@@ -1841,63 +1884,33 @@ impl MigrationCheckpoint {
     }
 
     fn decode(raw: &[u8]) -> Result<Self, MigrationError> {
-        let mut cursor = 0_usize;
-        let read_bytes = |cursor: &mut usize, len: usize| -> Result<&[u8], MigrationError> {
-            let end = cursor
-                .checked_add(len)
-                .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
-            let slice = raw
-                .get(*cursor..end)
-                .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
-            *cursor = end;
-            Ok(slice)
-        };
-        let read_u8 =
-            |cursor: &mut usize| -> Result<u8, MigrationError> { Ok(read_bytes(cursor, 1)?[0]) };
-        let read_bool = |cursor: &mut usize| match read_u8(cursor)? {
-            0 => Ok(false),
-            1 => Ok(true),
-            other => Err(MigrationError::Validation(format!(
-                "invalid boolean byte {other} in migration checkpoint"
-            ))),
-        };
-        let read_u64 = |cursor: &mut usize| -> Result<u64, MigrationError> {
-            Ok(u64::from_le_bytes(
-                read_bytes(cursor, 8)?.try_into().unwrap(),
-            ))
-        };
-        let read_u32 = |cursor: &mut usize| -> Result<u32, MigrationError> {
-            Ok(u32::from_le_bytes(
-                read_bytes(cursor, 4)?.try_into().unwrap(),
-            ))
-        };
-
-        let version = read_u8(&mut cursor)?;
+        let mut cursor = ByteCursor::new(raw);
+        let version = cursor.read_u8()?;
         if version != CHECKPOINT_FORMAT_VERSION {
             return Err(MigrationError::Validation(format!(
                 "unsupported migration checkpoint format version {version}"
             )));
         }
-        let phase = CheckpointPhase::decode(read_u8(&mut cursor)?)?;
-        let lossy_consent_verified = read_bool(&mut cursor)?;
-        let dropped_any = read_bool(&mut cursor)?;
-        let records_in = read_u64(&mut cursor)?;
-        let records_out = read_u64(&mut cursor)?;
-        let batch_index = read_u64(&mut cursor)?;
-        let series_idx = read_u64(&mut cursor)?;
-        let last_key_len = read_u32(&mut cursor)? as usize;
-        let last_key = read_bytes(&mut cursor, last_key_len)?.to_vec();
-        let out_count = read_u32(&mut cursor)? as usize;
+        let phase = CheckpointPhase::decode(cursor.read_u8()?)?;
+        let lossy_consent_verified = cursor.read_bool()?;
+        let dropped_any = cursor.read_bool()?;
+        let records_in = cursor.read_u64()?;
+        let records_out = cursor.read_u64()?;
+        let batch_index = cursor.read_u64()?;
+        let series_idx = cursor.read_u64()?;
+        let last_key_len = cursor.read_u32()? as usize;
+        let last_key = cursor.read_bytes(last_key_len)?.to_vec();
+        let out_count = cursor.read_u32()? as usize;
         let mut output_series_keys = BTreeSet::new();
         for _ in 0..out_count {
-            let key_len = read_u32(&mut cursor)? as usize;
-            let key_bytes = read_bytes(&mut cursor, key_len)?;
+            let key_len = cursor.read_u32()? as usize;
+            let key_bytes = cursor.read_bytes(key_len)?;
             let key = std::str::from_utf8(key_bytes).map_err(|err| {
                 MigrationError::Validation(format!("checkpoint series_key is not utf8: {err}"))
             })?;
             output_series_keys.insert(key.to_string());
         }
-        if cursor != raw.len() {
+        if !cursor.is_eof() {
             return Err(MigrationError::Validation(
                 "checkpoint contains trailing bytes".to_string(),
             ));
@@ -1916,26 +1929,71 @@ impl MigrationCheckpoint {
     }
 }
 
+struct ByteCursor<'a> {
+    raw: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(raw: &'a [u8]) -> Self {
+        Self { raw, pos: 0 }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos == self.raw.len()
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], MigrationError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
+        let slice = self
+            .raw
+            .get(self.pos..end)
+            .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, MigrationError> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, MigrationError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(MigrationError::Validation(format!(
+                "invalid boolean byte {other} in migration checkpoint"
+            ))),
+        }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, MigrationError> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, MigrationError> {
+        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+}
+
 fn read_checkpoint(env: &Env<WithoutTls>) -> Result<Option<MigrationCheckpoint>, MigrationError> {
-    let rtxn = env.read_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open read transaction for migration checkpoint".to_string(),
-        source,
-    })?;
+    let rtxn = env.read_txn().map_err(heed_err(
+        || "failed to open read transaction for migration checkpoint",
+    ))?;
     let Some(audit_db): Option<Database<Bytes, Bytes>> = env
         .open_database(&rtxn, Some(AUDIT_DB_NAME))
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to open migration audit database for checkpoint".to_string(),
-            source,
-        })?
+        .map_err(heed_err(
+            || "failed to open migration audit database for checkpoint",
+        ))?
     else {
         return Ok(None);
     };
     let Some(raw) = audit_db
         .get(&rtxn, CHECKPOINT_KEY)
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to read migration checkpoint".to_string(),
-            source,
-        })?
+        .map_err(heed_err(|| "failed to read migration checkpoint"))?
     else {
         return Ok(None);
     };
@@ -1950,10 +2008,7 @@ fn write_checkpoint_in_txn(
     let encoded = checkpoint.encode()?;
     audit_db
         .put(wtxn, CHECKPOINT_KEY, encoded.as_slice())
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to write migration checkpoint".to_string(),
-            source,
-        })
+        .map_err(heed_err(|| "failed to write migration checkpoint"))
 }
 
 fn verify_lossy_consent(
@@ -2050,10 +2105,9 @@ fn open_pinned_read_txn(
 ) -> Result<(RoTxn<'_, WithoutTls>, usize), MigrationError> {
     for _ in 0..MAX_PINNED_SNAPSHOT_RETRIES {
         let pre_txn_id = env.info().last_txn_id;
-        let rtxn = env.read_txn().map_err(|source| MigrationError::Heed {
-            context: "failed to open source read transaction".to_string(),
-            source,
-        })?;
+        let rtxn = env
+            .read_txn()
+            .map_err(heed_err(|| "failed to open source read transaction"))?;
         let post_txn_id = env.info().last_txn_id;
         if pre_txn_id == post_txn_id {
             return Ok((rtxn, pre_txn_id));
@@ -2121,10 +2175,9 @@ fn validate_same_filesystem(
         let ancestor = nearest_existing_ancestor(path);
         fs::metadata(ancestor)
             .map(|meta| meta.dev())
-            .map_err(|source| MigrationError::Io {
-                context: format!("failed to stat {label} ancestor {}", ancestor.display()),
-                source,
-            })
+            .map_err(io_err(|| {
+                format!("failed to stat {label} ancestor {}", ancestor.display())
+            }))
     };
 
     let source_dev = dev_of("source_dir", source_dir)?;
@@ -2209,10 +2262,7 @@ fn open_payload_db(
     db_name: &str,
 ) -> Result<Database<Bytes, Bytes>, MigrationError> {
     env.open_database(rtxn, Some(db_name))
-        .map_err(|source| MigrationError::Heed {
-            context: format!("failed to open database {db_name}"),
-            source,
-        })?
+        .map_err(heed_err(|| format!("failed to open database {db_name}")))?
         .ok_or_else(|| MigrationError::Validation(format!("database {db_name} not found")))
 }
 
@@ -2223,10 +2273,7 @@ fn db_entry_count(
     db: Database<Bytes, Bytes>,
     context: &str,
 ) -> Result<u64, MigrationError> {
-    let stat = db.stat(rtxn).map_err(|source| MigrationError::Heed {
-        context: context.to_string(),
-        source,
-    })?;
+    let stat = db.stat(rtxn).map_err(heed_err(|| context))?;
     Ok(stat.entries as u64)
 }
 
@@ -2300,18 +2347,14 @@ fn inspect_source_snapshot(
             Bound::Included(min_key.as_slice()),
             Bound::Included(max_key.as_slice()),
         );
-        let iter = source_db
-            .range(rtxn, &range)
-            .map_err(|source| MigrationError::Heed {
-                context: format!("failed to iterate source fingerprint for series {series_key}"),
-                source,
-            })?;
+        let iter = source_db.range(rtxn, &range).map_err(heed_err(|| {
+            format!("failed to iterate source fingerprint for series {series_key}")
+        }))?;
         let mut series_count = 0_u64;
         for row in iter {
-            let (key, value) = row.map_err(|source| MigrationError::Heed {
-                context: format!("failed reading source fingerprint row for series {series_key}"),
-                source,
-            })?;
+            let (key, value) = row.map_err(heed_err(|| {
+                format!("failed reading source fingerprint row for series {series_key}")
+            }))?;
             let timestamp =
                 decode_sample_key_for_series(key, series_id).map_err(lmdb_err_to_migration_err)?;
             update_len_prefixed(&mut hasher, series_key.as_bytes());
@@ -2390,23 +2433,18 @@ fn discover_single_payload_db_with_count(
 ) -> Result<(String, u32), MigrationError> {
     let names_db: Database<Str, DecodeIgnore> = env
         .open_database(rtxn, None)
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to open unnamed database for database discovery".to_string(),
-            source,
-        })?
+        .map_err(heed_err(
+            || "failed to open unnamed database for database discovery",
+        ))?
         .ok_or_else(|| MigrationError::Validation("unnamed database not found".to_string()))?;
 
     let mut names = Vec::new();
     let mut named_db_count = 0_u32;
-    let iter = names_db.iter(rtxn).map_err(|source| MigrationError::Heed {
-        context: "failed to iterate database names".to_string(),
-        source,
-    })?;
+    let iter = names_db
+        .iter(rtxn)
+        .map_err(heed_err(|| "failed to iterate database names"))?;
     for row in iter {
-        let (name, ()) = row.map_err(|source| MigrationError::Heed {
-            context: "failed reading database name".to_string(),
-            source,
-        })?;
+        let (name, ()) = row.map_err(heed_err(|| "failed reading database name"))?;
         named_db_count = named_db_count.saturating_add(1);
         if name.starts_with(INTERNAL_DB_PREFIX) {
             if name != META_DB_NAME && name != AUDIT_DB_NAME {
@@ -2418,10 +2456,7 @@ fn discover_single_payload_db_with_count(
         }
         if env
             .open_database::<Bytes, Bytes>(rtxn, Some(name))
-            .map_err(|source| MigrationError::Heed {
-                context: format!("failed to probe database {name}"),
-                source,
-            })?
+            .map_err(heed_err(|| format!("failed to probe database {name}")))?
             .is_some()
         {
             names.push(name.to_string());
@@ -2449,15 +2484,10 @@ fn verify_all_keys_in_txn(
     let iter = db
         .remap_data_type::<DecodeIgnore>()
         .iter(rtxn)
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to verify all keys in database".to_string(),
-            source,
-        })?;
+        .map_err(heed_err(|| "failed to verify all keys in database"))?;
     for row in iter {
-        let (key, ()) = row.map_err(|source| MigrationError::Heed {
-            context: "failed reading row during full integrity scan".to_string(),
-            source,
-        })?;
+        let (key, ()) =
+            row.map_err(heed_err(|| "failed reading row during full integrity scan"))?;
         let (series_id, _timestamp) = decode_sample_key(key).map_err(lmdb_err_to_migration_err)?;
         if !i2s.contains_key(&series_id) {
             return Err(MigrationError::Validation(format!(
@@ -2479,15 +2509,13 @@ fn prepare_shadow(
         {
             return Ok(true);
         }
-        fs::remove_dir_all(shadow_dir).map_err(|source| MigrationError::Io {
-            context: format!("failed to remove existing shadow {}", shadow_dir.display()),
-            source,
-        })?;
+        fs::remove_dir_all(shadow_dir).map_err(io_err(|| {
+            format!("failed to remove existing shadow {}", shadow_dir.display())
+        }))?;
     }
-    fs::create_dir_all(shadow_dir).map_err(|source| MigrationError::Io {
-        context: format!("failed to create shadow {}", shadow_dir.display()),
-        source,
-    })?;
+    fs::create_dir_all(shadow_dir).map_err(io_err(|| {
+        format!("failed to create shadow {}", shadow_dir.display())
+    }))?;
     write_atomic(&sentinel, expected_sentinel.as_bytes())?;
     Ok(false)
 }
@@ -2588,7 +2616,7 @@ fn required_journal_path(source_dir: &Path) -> Result<PathBuf, MigrationError> {
     let canonical = normalize_path(source_dir)?;
     migration_cutover_journal_path(&canonical).ok_or_else(|| {
         MigrationError::Validation(format!(
-            "source dir {} must have a valid utf8 final path component",
+            "source dir {} must have a final path component",
             canonical.display()
         ))
     })
@@ -2596,27 +2624,21 @@ fn required_journal_path(source_dir: &Path) -> Result<PathBuf, MigrationError> {
 
 fn acquire_migration_lock(source_dir: &Path) -> Result<File, MigrationError> {
     let canonical = normalize_path(source_dir)?;
-    let dir_name = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            MigrationError::Validation(format!(
-                "source dir {} must have a valid utf8 final path component",
-                canonical.display()
-            ))
-        })?;
-    let parent = parent_dir_or_dot(&canonical)?;
-    let lock_path = parent.join(format!(".{dir_name}.migration.lock"));
+    let lock_path = migration_lock_path(&canonical).ok_or_else(|| {
+        MigrationError::Validation(format!(
+            "source dir {} must have a final path component",
+            canonical.display()
+        ))
+    })?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|source| MigrationError::Io {
-            context: format!("failed to open migration lock {}", lock_path.display()),
-            source,
-        })?;
+        .map_err(io_err(|| {
+            format!("failed to open migration lock {}", lock_path.display())
+        }))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(MigrationError::Locked(lock_path)),
@@ -2660,71 +2682,42 @@ fn open_shadow_env(
     })
 }
 
-fn open_recovery_env(dir: &Path) -> Result<Env<WithoutTls>, MigrationError> {
-    let max_dbs = DEFAULT_LMDB_MAX_DBS.saturating_add(INTERNAL_RESERVED_DBS);
-    // SAFETY: Recovery holds the exclusive advisory migration lock and opens the
-    // directory read-only without TLS reader slot binding solely to verify artifacts.
-    unsafe {
-        EnvOpenOptions::new()
-            .read_txn_without_tls()
-            .max_dbs(max_dbs)
-            .flags(EnvFlags::READ_ONLY)
-            .open(dir)
-    }
-    .map_err(|source| MigrationError::Heed {
-        context: format!("failed to open recovery env {}", dir.display()),
-        source,
-    })
+fn open_recovery_env(dir: &Path) -> Result<(Env<WithoutTls>, OpenEnvHandle), MigrationError> {
+    open_recovery_env_guarded(dir, DEFAULT_LMDB_MAX_DBS).map_err(lmdb_err_to_migration_err)
 }
 
 fn write_audit_record(
     env: &Env<WithoutTls>,
     manifest: &MigrationManifest,
 ) -> Result<(), MigrationError> {
-    let mut wtxn = env.write_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open audit write transaction".to_string(),
-        source,
-    })?;
+    let mut wtxn = env
+        .write_txn()
+        .map_err(heed_err(|| "failed to open audit write transaction"))?;
     let audit_db: Database<Bytes, Bytes> = env
         .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to create migration audit database".to_string(),
-            source,
-        })?;
+        .map_err(heed_err(|| "failed to create migration audit database"))?;
     let hash_hex = manifest.manifest_hash_hex();
     audit_db
         .put(&mut wtxn, AUDIT_KEY, hash_hex.as_bytes())
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to write migration audit record".to_string(),
-            source,
-        })?;
-    wtxn.commit().map_err(|source| MigrationError::Heed {
-        context: "failed to commit migration audit record".to_string(),
-        source,
-    })
+        .map_err(heed_err(|| "failed to write migration audit record"))?;
+    wtxn.commit()
+        .map_err(heed_err(|| "failed to commit migration audit record"))
 }
 
 fn clear_checkpoint(env: &Env<WithoutTls>) -> Result<(), MigrationError> {
-    let mut wtxn = env.write_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open write transaction to clear checkpoint".to_string(),
-        source,
-    })?;
+    let mut wtxn = env.write_txn().map_err(heed_err(
+        || "failed to open write transaction to clear checkpoint",
+    ))?;
     let audit_db: Database<Bytes, Bytes> = env
         .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to open migration audit database to clear checkpoint".to_string(),
-            source,
-        })?;
+        .map_err(heed_err(
+            || "failed to open migration audit database to clear checkpoint",
+        ))?;
     audit_db
         .delete(&mut wtxn, CHECKPOINT_KEY)
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to clear migration checkpoint".to_string(),
-            source,
-        })?;
-    wtxn.commit().map_err(|source| MigrationError::Heed {
-        context: "failed to commit checkpoint removal".to_string(),
-        source,
-    })
+        .map_err(heed_err(|| "failed to clear migration checkpoint"))?;
+    wtxn.commit()
+        .map_err(heed_err(|| "failed to commit checkpoint removal"))
 }
 
 fn verify_audit_record_in_txn(
@@ -2735,19 +2728,13 @@ fn verify_audit_record_in_txn(
 ) -> Result<(), MigrationError> {
     let audit_db: Database<Bytes, Bytes> = env
         .open_database(rtxn, Some(AUDIT_DB_NAME))
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to open migration audit database".to_string(),
-            source,
-        })?
+        .map_err(heed_err(|| "failed to open migration audit database"))?
         .ok_or_else(|| {
             MigrationError::Validation("migration audit database is missing".to_string())
         })?;
     let raw = audit_db
         .get(rtxn, AUDIT_KEY)
-        .map_err(|source| MigrationError::Heed {
-            context: "failed to read migration audit record".to_string(),
-            source,
-        })?
+        .map_err(heed_err(|| "failed to read migration audit record"))?
         .ok_or_else(|| {
             MigrationError::Validation("migration audit record is missing".to_string())
         })?;
@@ -2761,10 +2748,7 @@ fn verify_audit_record_in_txn(
     if require_no_checkpoint
         && audit_db
             .get(rtxn, CHECKPOINT_KEY)
-            .map_err(|source| MigrationError::Heed {
-                context: "failed to check migration checkpoint absence".to_string(),
-                source,
-            })?
+            .map_err(heed_err(|| "failed to check migration checkpoint absence"))?
             .is_some()
     {
         return Err(MigrationError::Validation(
@@ -2812,20 +2796,24 @@ fn verify_env_integrity_in_txn(
             Bound::Included(max_key.as_slice()),
         );
         let mut count = 0_u64;
-        if let Some(codec) = decode_codec {
-            let iter = db
-                .range(rtxn, &range)
-                .map_err(|source| MigrationError::Heed {
-                    context: format!("failed to validate {actual_label} series {series_key}"),
-                    source,
-                })?;
-            for row in iter {
-                let (key, raw) = row.map_err(|source| MigrationError::Heed {
-                    context: format!("failed reading {actual_label} row for series {series_key}"),
-                    source,
-                })?;
-                let timestamp = decode_sample_key_for_series(key, series_id)
-                    .map_err(lmdb_err_to_migration_err)?;
+        let iter = db.range(rtxn, &range).map_err(heed_err(|| {
+            if decode_codec.is_some() {
+                format!("failed to validate {actual_label} series {series_key}")
+            } else {
+                format!("failed to count series {series_key}")
+            }
+        }))?;
+        for row in iter {
+            let (key, raw) = row.map_err(heed_err(|| {
+                if decode_codec.is_some() {
+                    format!("failed reading {actual_label} row for series {series_key}")
+                } else {
+                    format!("failed reading count row for series {series_key}")
+                }
+            }))?;
+            let timestamp =
+                decode_sample_key_for_series(key, series_id).map_err(lmdb_err_to_migration_err)?;
+            if let Some(codec) = decode_codec {
                 codec
                     .decode(
                         raw,
@@ -2842,28 +2830,10 @@ fn verify_env_integrity_in_txn(
                         ),
                         source,
                     })?;
-                count = count.checked_add(1).ok_or_else(|| {
-                    MigrationError::Validation(format!("{actual_label} series count overflow"))
-                })?;
             }
-        } else {
-            let iter = db
-                .remap_data_type::<DecodeIgnore>()
-                .range(rtxn, &range)
-                .map_err(|source| MigrationError::Heed {
-                    context: format!("failed to count series {series_key}"),
-                    source,
-                })?;
-            for row in iter {
-                let (key, ()) = row.map_err(|source| MigrationError::Heed {
-                    context: format!("failed reading count row for series {series_key}"),
-                    source,
-                })?;
-                decode_sample_key_for_series(key, series_id).map_err(lmdb_err_to_migration_err)?;
-                count = count.checked_add(1).ok_or_else(|| {
-                    MigrationError::Validation("record count overflow".to_string())
-                })?;
-            }
+            count = count.checked_add(1).ok_or_else(|| {
+                MigrationError::Validation(format!("{actual_label} series count overflow"))
+            })?;
         }
         if count > 0 {
             series_counts.push((series_id, count));
@@ -2906,10 +2876,9 @@ fn validate_shadow_payloads(
     manifest_auth: &dyn ManifestAuthenticator,
 ) -> Result<(u32, Vec<(u64, u64)>), MigrationError> {
     manifest.verify(codec_out.key_fingerprint(), manifest_auth)?;
-    let rtxn = env.read_txn().map_err(|source| MigrationError::Heed {
-        context: "failed to open shadow validation read transaction".to_string(),
-        source,
-    })?;
+    let rtxn = env.read_txn().map_err(heed_err(
+        || "failed to open shadow validation read transaction",
+    ))?;
     let integrity = verify_env_integrity_in_txn(
         env,
         &rtxn,
@@ -2931,61 +2900,40 @@ struct CutoverJournal {
     manifest_hash: [u8; 32],
 }
 
-fn format_cutover_journal(journal: &CutoverJournal) -> String {
-    let prev = journal
-        .prev_dir
-        .as_ref()
-        .map(|p| escape_manifest_value(&p.to_string_lossy()))
-        .unwrap_or_default();
-    format!(
+fn format_cutover_journal(journal: &CutoverJournal) -> Result<String, MigrationError> {
+    let prev = match journal.prev_dir.as_ref() {
+        Some(p) => escape_path_value(p)?,
+        None => String::new(),
+    };
+    Ok(format!(
         "version={CUTOVER_JOURNAL_VERSION}\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir={prev}\nmanifest_hash={}\n",
-        escape_manifest_value(&journal.source_dir.to_string_lossy()),
-        escape_manifest_value(&journal.shadow_dir.to_string_lossy()),
-        escape_manifest_value(&journal.backup_dir.to_string_lossy()),
+        escape_path_value(&journal.source_dir)?,
+        escape_path_value(&journal.shadow_dir)?,
+        escape_path_value(&journal.backup_dir)?,
         hex_lower(&journal.manifest_hash),
-    )
+    ))
 }
 
 fn parse_cutover_journal(input: &str) -> Result<CutoverJournal, MigrationError> {
-    let fields = parse_kv_lines(input, "cutover journal")?;
-    for key in fields.keys() {
-        if !matches!(
-            *key,
-            "version" | "source_dir" | "shadow_dir" | "backup_dir" | "prev_dir" | "manifest_hash"
-        ) {
-            return Err(MigrationError::Validation(format!(
-                "unknown cutover journal field {key}"
-            )));
-        }
-    }
-    let version = parse_field::<u32>(&fields, "version", "cutover journal")?;
+    let label = "cutover journal";
+    let fields = parse_kv_lines(input, label)?;
+    reject_unknown_fields(&fields, KNOWN_JOURNAL_FIELDS, label)?;
+    let version = parse_field::<u32>(&fields, "version", label)?;
     if version != CUTOVER_JOURNAL_VERSION {
         return Err(MigrationError::Validation(format!(
             "unsupported cutover journal version {version}"
         )));
     }
-    let source_dir = PathBuf::from(unescape_manifest_value(required_field(
-        &fields,
-        "source_dir",
-        "cutover journal",
-    )?)?);
-    let shadow_dir = PathBuf::from(unescape_manifest_value(required_field(
-        &fields,
-        "shadow_dir",
-        "cutover journal",
-    )?)?);
-    let backup_dir = PathBuf::from(unescape_manifest_value(required_field(
-        &fields,
-        "backup_dir",
-        "cutover journal",
-    )?)?);
-    let prev_raw = required_field(&fields, "prev_dir", "cutover journal")?;
+    let source_dir = unescape_path_value(required_field(&fields, "source_dir", label)?)?;
+    let shadow_dir = unescape_path_value(required_field(&fields, "shadow_dir", label)?)?;
+    let backup_dir = unescape_path_value(required_field(&fields, "backup_dir", label)?)?;
+    let prev_raw = required_field(&fields, "prev_dir", label)?;
     let prev_dir = if prev_raw.is_empty() {
         None
     } else {
-        Some(PathBuf::from(unescape_manifest_value(prev_raw)?))
+        Some(unescape_path_value(prev_raw)?)
     };
-    let manifest_hash = parse_hex_32(required_field(&fields, "manifest_hash", "cutover journal")?)?;
+    let manifest_hash = parse_hex_32(required_field(&fields, "manifest_hash", label)?)?;
     Ok(CutoverJournal {
         source_dir,
         shadow_dir,
@@ -3025,10 +2973,9 @@ fn cleanup_prev_and_journal(
     if let Some(prev) = prev_dir
         && prev.exists()
     {
-        fs::remove_dir_all(prev).map_err(|source| MigrationError::Io {
-            context: format!("failed to remove previous backup {}", prev.display()),
-            source,
-        })?;
+        fs::remove_dir_all(prev).map_err(io_err(|| {
+            format!("failed to remove previous backup {}", prev.display())
+        }))?;
         fsync_dir(backup_parent)?;
     }
     remove_file_if_exists(journal_path, "cutover journal")?;
@@ -3036,62 +2983,67 @@ fn cleanup_prev_and_journal(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromoteStage {
+    /// `backup_dir` was moved to `prev_dir` (when `prev_dir` is `Some`); `source_dir` is untouched.
+    BackupStaged,
+    /// `source_dir` was moved to `backup_dir` after staging; `shadow_dir` is untouched.
+    SourceMovedToBackup,
+}
+
+struct PromoteContext<'a> {
+    source_dir: &'a Path,
+    backup_dir: &'a Path,
+    prev_dir: Option<&'a Path>,
+    journal_path: &'a Path,
+    source_parent: &'a Path,
+    distinct_parents: &'a [PathBuf],
+}
+
 fn rollback_promote(
+    ctx: &PromoteContext<'_>,
+    stage: PromoteStage,
     primary_err: MigrationError,
-    primary_context: String,
-    primary_io: Option<std::io::Error>,
-    source_dir: &Path,
-    backup_dir: &Path,
-    prev_path: Option<&Path>,
-    restore_source: bool,
-    fsync_parents: bool,
-    journal_path: &Path,
-    source_parent: &Path,
-    distinct_parents: &[PathBuf],
 ) -> MigrationError {
     let mut notes = Vec::new();
-    let mut source_restored = !restore_source;
-    if restore_source {
-        if let Err(rb_err) = fs::rename(backup_dir, source_dir) {
+    let mut source_restored = stage != PromoteStage::SourceMovedToBackup;
+    if stage == PromoteStage::SourceMovedToBackup {
+        if let Err(rb_err) = fs::rename(ctx.backup_dir, ctx.source_dir) {
             notes.push(format!(
                 "rollback {} -> {} failed: {rb_err}",
-                backup_dir.display(),
-                source_dir.display()
+                ctx.backup_dir.display(),
+                ctx.source_dir.display()
             ));
         } else {
             source_restored = true;
         }
     }
     if source_restored
-        && let Some(prev) = prev_path
-        && let Err(rb_err) = fs::rename(prev, backup_dir)
+        && let Some(prev) = ctx.prev_dir
+        && let Err(rb_err) = fs::rename(prev, ctx.backup_dir)
     {
         notes.push(format!(
             "rollback {} -> {} failed: {rb_err}",
             prev.display(),
-            backup_dir.display()
+            ctx.backup_dir.display()
         ));
     }
-    if fsync_parents && let Err(f_err) = fsync_all_dirs(distinct_parents) {
+    // Always fsync all distinct parent dirs whenever a rollback rename ran
+    // before removing the cutover journal.
+    if (stage == PromoteStage::SourceMovedToBackup || ctx.prev_dir.is_some())
+        && let Err(f_err) = fsync_all_dirs(ctx.distinct_parents)
+    {
         notes.push(format!("directory fsync during rollback failed: {f_err}"));
     }
     if notes.is_empty() {
-        if let Err(j_err) = remove_file_if_exists(journal_path, "cutover journal") {
+        if let Err(j_err) = remove_file_if_exists(ctx.journal_path, "cutover journal") {
             notes.push(format!("journal cleanup failed: {j_err}"));
-        } else if let Err(f_err) = fsync_dir(source_parent) {
+        } else if let Err(f_err) = fsync_dir(ctx.source_parent) {
             notes.push(format!("source parent fsync failed: {f_err}"));
         }
     }
     if notes.is_empty() {
-        if let Some(source) = primary_io {
-            MigrationError::Io {
-                context: primary_context,
-                source,
-            }
-        } else {
-            primary_err
-        }
+        primary_err
     } else {
         MigrationError::Validation(format!("{primary_err}; {}", notes.join("; ")))
     }
@@ -3123,83 +3075,61 @@ fn atomic_promote(
         prev_dir: backup_prev.clone(),
         manifest_hash,
     };
-    if let Err(err) = write_atomic(&journal_path, format_cutover_journal(&journal).as_bytes()) {
+    let journal_text = format_cutover_journal(&journal)?;
+    if let Err(err) = write_atomic(&journal_path, journal_text.as_bytes()) {
         let _ = remove_file_if_exists(&journal_path, "cutover journal");
         let _ = fsync_dir(source_parent);
         return Err(err);
     }
 
+    let ctx = PromoteContext {
+        source_dir,
+        backup_dir,
+        prev_dir: backup_prev.as_deref(),
+        journal_path: &journal_path,
+        source_parent,
+        distinct_parents: &distinct_parents,
+    };
+
     if let Some(prev_path) = &backup_prev {
         if let Err(source) = fs::rename(backup_dir, prev_path) {
-            let ctx = format!(
+            let context = format!(
                 "failed to stage existing backup {} to {}",
                 backup_dir.display(),
                 prev_path.display()
             );
             let _ = remove_file_if_exists(&journal_path, "cutover journal");
             let _ = fsync_dir(source_parent);
-            return Err(MigrationError::Io {
-                context: ctx,
-                source,
-            });
+            return Err(MigrationError::Io { context, source });
         }
         if let Err(err) = fsync_dir(backup_parent) {
-            let ctx = err.to_string();
-            return Err(rollback_promote(
-                err,
-                ctx,
-                None,
-                source_dir,
-                backup_dir,
-                Some(prev_path.as_path()),
-                false,
-                true,
-                &journal_path,
-                source_parent,
-                &distinct_parents,
-            ));
+            return Err(rollback_promote(&ctx, PromoteStage::BackupStaged, err));
         }
     }
 
     if let Err(source) = fs::rename(source_dir, backup_dir) {
-        let ctx = format!(
+        let context = format!(
             "failed to rename source {} to backup {}",
             source_dir.display(),
             backup_dir.display()
         );
         return Err(rollback_promote(
-            MigrationError::Validation(format!("{ctx}: {source}")),
-            ctx,
-            Some(source),
-            source_dir,
-            backup_dir,
-            backup_prev.as_deref(),
-            false,
-            false,
-            &journal_path,
-            source_parent,
-            &distinct_parents,
+            &ctx,
+            PromoteStage::BackupStaged,
+            MigrationError::Io { context, source },
         ));
     }
 
     if let Err(source) = fs::rename(shadow_dir, source_dir) {
-        let ctx = format!(
+        let context = format!(
             "failed to rename shadow {} to source {}",
             shadow_dir.display(),
             source_dir.display()
         );
         return Err(rollback_promote(
-            MigrationError::Validation(format!("{ctx}: {source}")),
-            ctx,
-            Some(source),
-            source_dir,
-            backup_dir,
-            backup_prev.as_deref(),
-            true,
-            true,
-            &journal_path,
-            source_parent,
-            &distinct_parents,
+            &ctx,
+            PromoteStage::SourceMovedToBackup,
+            MigrationError::Io { context, source },
         ));
     }
 
@@ -3213,19 +3143,19 @@ fn atomic_promote(
 }
 
 fn sibling_staging_path(target: &Path, label: &str) -> Result<PathBuf, MigrationError> {
-    let file_name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            MigrationError::Validation(format!(
-                "path {} must have a valid utf8 final path component",
-                target.display()
-            ))
-        })?;
+    let file_name = target.file_name().ok_or_else(|| {
+        MigrationError::Validation(format!(
+            "path {} has no final path component",
+            target.display()
+        ))
+    })?;
     let pid = std::process::id();
     for _ in 0..16 {
         let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = target.with_file_name(format!(".{file_name}.{label}.{pid}.{nonce}"));
+        let mut candidate_name = std::ffi::OsString::from(".");
+        candidate_name.push(file_name);
+        candidate_name.push(format!(".{label}.{pid}.{nonce}"));
+        let candidate = target.with_file_name(candidate_name);
         if fs::symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
@@ -3237,6 +3167,10 @@ fn sibling_staging_path(target: &Path, label: &str) -> Result<PathBuf, Migration
 }
 
 fn create_unique_staging_dir(target: &Path, label: &str) -> Result<PathBuf, MigrationError> {
+    let parent = parent_dir_or_dot(target)?;
+    fs::create_dir_all(parent).map_err(io_err(|| {
+        format!("failed to create staging parent dir {}", parent.display())
+    }))?;
     for _ in 0..16 {
         let candidate = sibling_staging_path(target, label)?;
         match fs::create_dir(&candidate) {
@@ -3261,41 +3195,116 @@ fn write_manifest_files_to_shadow(
     shadow_dir: &Path,
     manifest: &MigrationManifest,
 ) -> Result<(), MigrationError> {
-    let body = manifest_text(manifest);
+    let body = manifest_text(manifest)?;
     write_atomic(&shadow_dir.join(MANIFEST_FILE), body.as_bytes())?;
 
     let source_history_path = source_dir.join(MANIFEST_HISTORY_FILE);
-    let mut history_bytes = match fs::read(&source_history_path) {
-        Ok(existing) => existing,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(source) => {
-            return Err(MigrationError::Io {
-                context: format!(
-                    "failed to read existing manifest history {}",
-                    source_history_path.display()
-                ),
-                source,
-            });
-        }
-    };
+    let mut history_bytes = read_bounded_manifest_history(&source_history_path)?;
+    if history_bytes
+        .len()
+        .saturating_add(body.len())
+        .saturating_add(5)
+        > MAX_CONTROL_FILE_BYTES as usize
+    {
+        history_bytes = trim_history_tail(&history_bytes);
+    }
     history_bytes.extend_from_slice(body.as_bytes());
     history_bytes.extend_from_slice(b"\n---\n");
     write_atomic(&shadow_dir.join(MANIFEST_HISTORY_FILE), &history_bytes)
 }
 
-fn manifest_hash(manifest: &MigrationManifest) -> [u8; 32] {
+fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError> {
+    use std::io::{Seek, SeekFrom};
+
+    let sym_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(MigrationError::Io {
+                context: format!(
+                    "failed to stat existing manifest history {}",
+                    path.display()
+                ),
+                source,
+            });
+        }
+    };
+    if !sym_meta.file_type().is_file() {
+        return Err(MigrationError::Validation(format!(
+            "manifest history {} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut file = File::open(path).map_err(io_err(|| {
+        format!(
+            "failed to read existing manifest history {}",
+            path.display()
+        )
+    }))?;
+    let len = file
+        .metadata()
+        .map_err(io_err(|| {
+            format!(
+                "failed to stat existing manifest history {}",
+                path.display()
+            )
+        }))?
+        .len();
+    if len <= MAX_CONTROL_FILE_BYTES {
+        let mut buf = Vec::with_capacity(len as usize);
+        file.take(MAX_CONTROL_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(io_err(|| {
+                format!(
+                    "failed to read existing manifest history {}",
+                    path.display()
+                )
+            }))?;
+        return if buf.len() as u64 <= MAX_CONTROL_FILE_BYTES {
+            Ok(buf)
+        } else {
+            Ok(trim_history_tail(&buf))
+        };
+    }
+    let retain = (MAX_CONTROL_FILE_BYTES / 2) as usize;
+    let start = len.saturating_sub(retain as u64);
+    file.seek(SeekFrom::Start(start)).map_err(io_err(|| {
+        format!(
+            "failed to seek existing manifest history {}",
+            path.display()
+        )
+    }))?;
+    let mut buf = Vec::with_capacity(retain);
+    file.take(retain as u64)
+        .read_to_end(&mut buf)
+        .map_err(io_err(|| {
+            format!("failed to read tail of manifest history {}", path.display())
+        }))?;
+    Ok(trim_history_tail(&buf))
+}
+
+fn trim_history_tail(buf: &[u8]) -> Vec<u8> {
+    const SEP: &[u8] = b"\n---\n";
+    if let Some(pos) = buf.windows(SEP.len()).position(|w| w == SEP) {
+        buf[pos + SEP.len()..].to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+fn manifest_hash(manifest: &MigrationManifest) -> Result<[u8; 32], MigrationError> {
     let mut clone = manifest.clone();
     clone.manifest_hash = [0; 32];
     clone.auth_tag = ManifestAuthTag(Vec::new());
-    *blake3::hash(manifest_text(&clone).as_bytes()).as_bytes()
+    Ok(*blake3::hash(manifest_text(&clone)?.as_bytes()).as_bytes())
 }
 
-fn manifest_text(manifest: &MigrationManifest) -> String {
-    format!(
+fn manifest_text(manifest: &MigrationManifest) -> Result<String, MigrationError> {
+    Ok(format!(
         "source_epoch={}\ntarget_epoch={}\nsource_path={}\ndatabase_name={}\nseries_keys={}\noutput_series_keys={}\nrecords_in={}\nrecords_out={}\nlossy={}\nsource_fingerprint={}\ncodec_in_fingerprint={}\ncodec_out_fingerprint={}\nmanifest_hash={}\nauth_tag={}\n",
         manifest.source_epoch,
         manifest.target_epoch,
-        escape_manifest_value(&manifest.source_path.to_string_lossy()),
+        escape_path_value(&manifest.source_path)?,
         escape_manifest_value(&manifest.database_name),
         encode_key_list(&manifest.series_keys),
         encode_key_list(&manifest.output_series_keys),
@@ -3307,7 +3316,22 @@ fn manifest_text(manifest: &MigrationManifest) -> String {
         hex_lower(&manifest.codec_out_fingerprint),
         hex_lower(&manifest.manifest_hash),
         hex_lower(&manifest.auth_tag.0),
-    )
+    ))
+}
+
+fn reject_unknown_fields(
+    fields: &BTreeMap<&str, &str>,
+    allowed: &[&str],
+    label: &str,
+) -> Result<(), MigrationError> {
+    for key in fields.keys() {
+        if !allowed.contains(key) {
+            return Err(MigrationError::Validation(format!(
+                "unknown {label} field {key}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_kv_lines<'a>(
@@ -3334,17 +3358,14 @@ fn parse_kv_lines<'a>(
 fn parse_manifest(input: &str) -> Result<MigrationManifest, MigrationError> {
     let label = "migration manifest";
     let fields = parse_kv_lines(input, label)?;
+    reject_unknown_fields(&fields, KNOWN_MANIFEST_FIELDS, label)?;
     let series_keys = decode_key_list(required_field(&fields, "series_keys", label)?)?;
     let output_series_keys =
         decode_key_list(required_field(&fields, "output_series_keys", label)?)?;
     Ok(MigrationManifest {
         source_epoch: parse_field::<u32>(&fields, "source_epoch", label)?,
         target_epoch: parse_field::<u32>(&fields, "target_epoch", label)?,
-        source_path: PathBuf::from(unescape_manifest_value(required_field(
-            &fields,
-            "source_path",
-            label,
-        )?)?),
+        source_path: unescape_path_value(required_field(&fields, "source_path", label)?)?,
         database_name: unescape_manifest_value(required_field(&fields, "database_name", label)?)?,
         series_keys,
         output_series_keys,
@@ -3380,7 +3401,64 @@ fn escape_manifest_value(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| unreachable!("escaped manifest value is valid utf8"))
 }
 
-fn unescape_manifest_value(input: &str) -> Result<String, MigrationError> {
+#[cfg(unix)]
+fn escape_path_value(path: &Path) -> Result<String, MigrationError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match b {
+            b'%' | b',' | b'=' | b'\n' | b'\r' | b'\0' => {
+                let _ = write!(&mut out, "%{b:02X}");
+                idx += 1;
+            }
+            b if b.is_ascii() => {
+                out.push(b);
+                idx += 1;
+            }
+            _ => {
+                // Emit valid UTF-8 characters verbatim so existing UTF-8 paths serialize
+                // bit-for-bit identically to `escape_manifest_value` (preserving manifest_hash).
+                let tail = &bytes[idx..];
+                let valid_prefix = match std::str::from_utf8(tail) {
+                    Ok(s) => s,
+                    Err(err) if err.valid_up_to() > 0 => {
+                        std::str::from_utf8(&tail[..err.valid_up_to()])
+                            .unwrap_or_else(|_| unreachable!("valid_up_to is valid utf8"))
+                    }
+                    Err(_) => {
+                        let _ = write!(&mut out, "%{b:02X}");
+                        idx += 1;
+                        continue;
+                    }
+                };
+                let ch_len = valid_prefix
+                    .chars()
+                    .next()
+                    .expect("non-empty valid prefix")
+                    .len_utf8();
+                out.extend_from_slice(&tail[..ch_len]);
+                idx += ch_len;
+            }
+        }
+    }
+    Ok(String::from_utf8(out).unwrap_or_else(|_| unreachable!("escaped path value is valid utf8")))
+}
+
+#[cfg(not(unix))]
+fn escape_path_value(path: &Path) -> Result<String, MigrationError> {
+    let s = path.to_str().ok_or_else(|| {
+        MigrationError::Validation(format!(
+            "path {} is not valid utf8 on this platform",
+            path.display()
+        ))
+    })?;
+    Ok(escape_manifest_value(s))
+}
+
+fn unescape_bytes_raw(input: &str) -> Result<Vec<u8>, MigrationError> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -3408,11 +3486,27 @@ fn unescape_manifest_value(input: &str) -> Result<String, MigrationError> {
             idx += 1;
         }
     }
-    String::from_utf8(out).map_err(|err| {
+    Ok(out)
+}
+
+fn unescape_manifest_value(input: &str) -> Result<String, MigrationError> {
+    String::from_utf8(unescape_bytes_raw(input)?).map_err(|err| {
         MigrationError::Validation(format!(
             "unescaped migration manifest value is not valid utf8: {err}"
         ))
     })
+}
+
+#[cfg(unix)]
+fn unescape_path_value(raw: &str) -> Result<PathBuf, MigrationError> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    Ok(PathBuf::from(OsString::from_vec(unescape_bytes_raw(raw)?)))
+}
+
+#[cfg(not(unix))]
+fn unescape_path_value(raw: &str) -> Result<PathBuf, MigrationError> {
+    Ok(PathBuf::from(unescape_manifest_value(raw)?))
 }
 
 fn encode_key_list<S: AsRef<str>>(keys: &[S]) -> String {
@@ -3586,16 +3680,14 @@ fn parent_dir_or_dot(path: &Path) -> Result<&Path, MigrationError> {
 }
 
 fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, MigrationError> {
-    let file = File::open(path).map_err(|source| MigrationError::Io {
-        context: format!("failed to read {label} {}", path.display()),
-        source,
-    })?;
+    let file = File::open(path).map_err(io_err(|| {
+        format!("failed to read {label} {}", path.display())
+    }))?;
     let len = file
         .metadata()
-        .map_err(|source| MigrationError::Io {
-            context: format!("failed to stat {label} {}", path.display()),
-            source,
-        })?
+        .map_err(io_err(|| {
+            format!("failed to stat {label} {}", path.display())
+        }))?
         .len();
     if len > MAX_CONTROL_FILE_BYTES {
         return Err(MigrationError::Validation(format!(
@@ -3606,10 +3698,9 @@ fn read_bounded_utf8_file(path: &Path, label: &str) -> Result<String, MigrationE
     let mut out = String::new();
     file.take(MAX_CONTROL_FILE_BYTES.saturating_add(1))
         .read_to_string(&mut out)
-        .map_err(|source| MigrationError::Io {
-            context: format!("failed to read {label} {}", path.display()),
-            source,
-        })?;
+        .map_err(io_err(|| {
+            format!("failed to read {label} {}", path.display())
+        }))?;
     if out.len() as u64 > MAX_CONTROL_FILE_BYTES {
         return Err(MigrationError::Validation(format!(
             "{label} {} exceeds maximum size (>{MAX_CONTROL_FILE_BYTES} bytes)",
@@ -3636,19 +3727,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
     let result = (|| -> Result<(), MigrationError> {
         file.write_all(bytes)
             .and_then(|_| file.sync_all())
-            .map_err(|source| MigrationError::Io {
-                context: format!("failed to write temp file {}", tmp_path.display()),
-                source,
-            })?;
+            .map_err(io_err(|| {
+                format!("failed to write temp file {}", tmp_path.display())
+            }))?;
         drop(file);
-        fs::rename(&tmp_path, path).map_err(|source| MigrationError::Io {
-            context: format!(
+        fs::rename(&tmp_path, path).map_err(io_err(|| {
+            format!(
                 "failed to rename {} to {}",
                 tmp_path.display(),
                 path.display()
-            ),
-            source,
-        })?;
+            )
+        }))?;
         fsync_dir(parent)?;
         Ok(())
     })();
@@ -3659,10 +3748,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MigrationError> {
 }
 
 fn fsync_dir(path: &Path) -> Result<(), MigrationError> {
-    fsync_dir_io(path).map_err(|source| MigrationError::Io {
-        context: format!("failed to fsync dir {}", path.display()),
-        source,
-    })
+    fsync_dir_io(path).map_err(io_err(|| format!("failed to fsync dir {}", path.display())))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3688,6 +3774,28 @@ fn sentinel_contents(
     )
 }
 
+fn heed_err<F, S>(context: F) -> impl FnOnce(heed::Error) -> MigrationError
+where
+    F: FnOnce() -> S,
+    S: Into<String>,
+{
+    move |source| MigrationError::Heed {
+        context: context().into(),
+        source,
+    }
+}
+
+fn io_err<F, S>(context: F) -> impl FnOnce(std::io::Error) -> MigrationError
+where
+    F: FnOnce() -> S,
+    S: Into<String>,
+{
+    move |source| MigrationError::Io {
+        context: context().into(),
+        source,
+    }
+}
+
 fn lmdb_err_to_migration_err(err: LmdbError) -> MigrationError {
     match err {
         LmdbError::Io { context, source } => MigrationError::Io { context, source },
@@ -3701,11 +3809,141 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_unix_paths_roundtrip_losslessly_in_journal_and_manifest() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let source_dir = PathBuf::from(OsStr::from_bytes(b"/mnt/d\xffta/live-\xfe%1,a=b"));
+        let shadow_dir = PathBuf::from(OsStr::from_bytes(b"/mnt/d\xffta/sh\xc0dow"));
+        let backup_dir = PathBuf::from(OsStr::from_bytes(b"/mnt/d\xffta/b\x80ckup"));
+        let prev_dir = PathBuf::from(OsStr::from_bytes(b"/mnt/d\xffta/.b\x80ckup.prev.1.1"));
+
+        let journal = CutoverJournal {
+            source_dir: source_dir.clone(),
+            shadow_dir: shadow_dir.clone(),
+            backup_dir: backup_dir.clone(),
+            prev_dir: Some(prev_dir.clone()),
+            manifest_hash: [0xAB; 32],
+        };
+        let encoded_journal = format_cutover_journal(&journal).expect("format journal");
+        let decoded_journal = parse_cutover_journal(&encoded_journal).expect("parse journal");
+        assert_eq!(decoded_journal, journal);
+
+        let mut manifest = MigrationManifest {
+            source_epoch: 1,
+            target_epoch: 2,
+            source_path: source_dir.clone(),
+            database_name: "ts".to_string(),
+            series_keys: vec!["s1".to_string()],
+            output_series_keys: vec!["s1".to_string()],
+            records_in: 1,
+            records_out: 1,
+            lossy: false,
+            source_fingerprint: [1; 32],
+            codec_in_fingerprint: [2; 32],
+            codec_out_fingerprint: [3; 32],
+            manifest_hash: [0; 32],
+            auth_tag: ManifestAuthTag(vec![9, 8, 7]),
+        };
+        manifest.manifest_hash = manifest_hash(&manifest).expect("hash manifest");
+        let encoded_manifest = manifest_text(&manifest).expect("format manifest");
+        let decoded_manifest = parse_manifest(&encoded_manifest).expect("parse manifest");
+        assert_eq!(decoded_manifest, manifest);
+        assert_eq!(decoded_manifest.source_path, source_dir);
+
+        // UTF-8 paths serialize bit-for-bit identically to `escape_manifest_value`.
+        let utf8_path = Path::new("/mnt/café/live%1,2=3");
+        assert_eq!(
+            escape_path_value(utf8_path).expect("escape utf8"),
+            escape_manifest_value("/mnt/café/live%1,2=3")
+        );
+
+        // Mixed UTF-8 non-ASCII char followed by delimiter and invalid byte.
+        let mixed = Path::new(OsStr::from_bytes(b"/mnt/caf\xc3\xa9%foo\xff"));
+        let escaped = escape_path_value(mixed).expect("escape mixed");
+        assert_eq!(escaped, "/mnt/café%25foo%FF");
+        assert_eq!(
+            unescape_path_value(&escaped).expect("unescape mixed"),
+            mixed
+        );
+
+        // Non-UTF-8 sibling staging path works via OsString concatenation.
+        let staged = sibling_staging_path(&source_dir, "prev").expect("staging path");
+        assert!(staged.parent() == source_dir.parent());
     }
-    out
+
+    #[test]
+    fn atomic_promote_rolls_back_cross_parent_prev_backup_when_source_rename_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-promote-rb-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        let src_parent = root.join("src_parent");
+        let bak_parent = root.join("bak_parent");
+        let shd_parent = root.join("shd_parent");
+        fs::create_dir_all(&src_parent).expect("create src_parent");
+        fs::create_dir_all(&bak_parent).expect("create bak_parent");
+        fs::create_dir_all(&shd_parent).expect("create shd_parent");
+
+        // Missing source_dir guarantees `fs::rename(source_dir, backup_dir)` fails
+        // AFTER `backup_dir -> prev_dir` has already succeeded in `bak_parent`.
+        let source_dir = src_parent.join("missing_live");
+        let shadow_dir = shd_parent.join("shadow");
+        let backup_dir = bak_parent.join("backup");
+        fs::create_dir_all(&shadow_dir).expect("create shadow");
+        fs::create_dir_all(&backup_dir).expect("create existing backup");
+        fs::write(backup_dir.join("marker"), b"keep-me").expect("write marker");
+
+        let err = atomic_promote(&source_dir, &shadow_dir, &backup_dir, [0x42; 32])
+            .expect_err("missing source must fail rename and roll back");
+        assert!(matches!(err, MigrationError::Io { .. }), "{err:?}");
+        assert_eq!(
+            fs::read(backup_dir.join("marker")).expect("previous backup restored"),
+            b"keep-me"
+        );
+        let journal = required_journal_path(&source_dir).expect("journal path");
+        assert!(
+            fs::symlink_metadata(&journal).is_err(),
+            "cutover journal must be removed after clean rollback"
+        );
+    }
+
+    #[test]
+    fn bounded_manifest_history_trims_oversized_file_and_rejects_non_file() {
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-history-bound-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        fs::create_dir_all(&root).expect("create root");
+
+        // Directory is rejected as non-regular file.
+        let dir_path = root.join("dir_history");
+        fs::create_dir(&dir_path).expect("create dir");
+        assert!(read_bounded_manifest_history(&dir_path).is_err());
+
+        // Oversized history is trimmed to a `\n---\n` boundary.
+        let huge_path = root.join(MANIFEST_HISTORY_FILE);
+        let mut f = File::create(&huge_path).expect("create huge history");
+        let filler = vec![b'x'; 1024 * 1024];
+        for _ in 0..17 {
+            f.write_all(&filler).expect("write filler");
+        }
+        f.write_all(b"\n---\nfinal-entry\n---\n")
+            .expect("write tail");
+        f.sync_all().expect("sync huge history");
+        drop(f);
+
+        let trimmed = read_bounded_manifest_history(&huge_path).expect("read trimmed");
+        assert_eq!(trimmed, b"final-entry\n---\n");
+    }
 }

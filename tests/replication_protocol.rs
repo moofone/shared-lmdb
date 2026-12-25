@@ -917,6 +917,7 @@ impl TrafficDrain for BrokenTrafficDrain {
 fn passive_applies_batch_downgrades_on_errors_and_honors_operator_recovery() {
     let r1 = record(1, [0; 32]);
     let r2 = record(2, r1.record_hash);
+    let r2_hash = r2.record_hash;
     let batch1 = CommittedBatch { records: vec![r1] };
     let batch2 = CommittedBatch { records: vec![r2] };
 
@@ -942,7 +943,8 @@ fn passive_applies_batch_downgrades_on_errors_and_honors_operator_recovery() {
     ));
     assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
 
-    // FreshReadReplica downgrades to Stale on sync_durable error without advancing watermark.
+    // FreshReadReplica advances watermark (since domain apply succeeded) and downgrades to Stale
+    // on sync_durable error, matching ReplicatedLmdbStore post-commit reconciliation (P1-6).
     let mut sync_passive = PassiveReplicaState::new(2, SyncWatermark::default());
     let mut sync_domain = TestDomain::default();
     sync_passive
@@ -954,7 +956,9 @@ fn passive_applies_batch_downgrades_on_errors_and_honors_operator_recovery() {
         Err(ReplicationError::DomainSync(_))
     ));
     assert_eq!(sync_passive.readiness(), ReplicaReadiness::Stale);
-    assert_eq!(sync_passive.watermark().committed_index, 1);
+    assert_eq!(sync_passive.watermark().committed_index, 2);
+    assert_eq!(sync_passive.watermark().applied_index, 2);
+    assert_eq!(sync_passive.watermark().last_applied_hash, r2_hash);
 
     // Applied watermark mismatch moves replica to OperatorRecoveryRequired.
     domain.fail_apply = false;
@@ -1364,4 +1368,174 @@ fn divergence_classification_cases() {
             records_to_apply: 2
         }
     );
+}
+
+#[test]
+fn passive_install_snapshot_rejects_invalid_genesis_and_epoch_zero_watermarks() {
+    let mut passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    let invalid_cases = [
+        (
+            SyncWatermark {
+                leader_epoch: 2,
+                committed_index: 0,
+                applied_index: 0,
+                last_applied_hash: [0; 32],
+            },
+            "InvalidLeaderEpoch",
+        ),
+        (
+            SyncWatermark {
+                leader_epoch: 0,
+                committed_index: 0,
+                applied_index: 0,
+                last_applied_hash: [1; 32],
+            },
+            "DomainValidation",
+        ),
+        (
+            SyncWatermark {
+                leader_epoch: 0,
+                committed_index: 1,
+                applied_index: 1,
+                last_applied_hash: [1; 32],
+            },
+            "InvalidLeaderEpoch",
+        ),
+    ];
+    for (bad_wm, label) in invalid_cases {
+        let err = passive
+            .install_snapshot(bad_wm)
+            .expect_err("invalid snapshot watermark must fail closed");
+        let matched = match label {
+            "InvalidLeaderEpoch" => matches!(err, ReplicationError::InvalidLeaderEpoch { .. }),
+            "DomainValidation" => matches!(err, ReplicationError::DomainValidation(_)),
+            _ => unreachable!(),
+        };
+        assert!(matched, "expected {label} for {bad_wm:?}, got {err:?}");
+        assert_eq!(passive.watermark(), SyncWatermark::default());
+        assert_eq!(passive.readiness(), ReplicaReadiness::NotReady);
+    }
+}
+
+#[test]
+fn passive_apply_prepared_reconciles_watermark_and_downgrades_on_sync_error() {
+    let r1 = record(1, [0; 32]);
+    let mut domain = TestDomain::default();
+    let mut passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    passive
+        .apply_batch(
+            &mut domain,
+            &CommittedBatch { records: vec![r1] },
+            DurabilityPolicy::LocalOnly,
+        )
+        .expect("promote passive to FreshReadReplica");
+    assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
+
+    let active =
+        ActiveReplicatorState::fenced(1, 2, passive.watermark(), DurabilityPolicy::LocalOnly)
+            .expect("fence active");
+    let prepared2 = active.prepare_payload(vec![2]).expect("prepare 2");
+    domain.fail_sync = true;
+    assert!(matches!(
+        passive.apply_prepared(&mut domain, &prepared2),
+        Err(ReplicationError::DomainSync(_))
+    ));
+    assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+    assert_eq!(passive.watermark().committed_index, 2);
+    assert_eq!(passive.watermark().applied_index, 2);
+    assert_eq!(passive.watermark().last_applied_hash, prepared2.record_hash);
+}
+
+#[test]
+fn active_writer_clone_isolates_in_flight_commit_counter() {
+    let mut active =
+        ActiveReplicatorState::fenced(1, 1, SyncWatermark::default(), DurabilityPolicy::LocalOnly)
+            .expect("fence");
+    let guard = active.begin_commit().expect("begin commit");
+    assert_eq!(active.in_flight_commits(), 1);
+
+    let mut cloned = active.clone();
+    assert_eq!(cloned.in_flight_commits(), 0);
+    assert_ne!(active, cloned);
+    cloned.start_draining().expect("drain clone");
+    assert!(cloned.can_shutdown_cleanly());
+    cloned.complete_clean_shutdown().expect("shutdown clone");
+
+    // Live writer still tracks its pre-admitted commit guard.
+    assert_eq!(active.in_flight_commits(), 1);
+    active.start_draining().expect("drain live writer");
+    assert!(!active.can_shutdown_cleanly());
+    drop(guard);
+    assert!(active.can_shutdown_cleanly());
+    active.complete_clean_shutdown().expect("shutdown live");
+}
+
+#[test]
+fn fenced_with_membership_rejects_unsatisfiable_min_acks() {
+    let membership = ClusterMembership::new([1, 2]).expect("two-member cluster");
+    assert!(matches!(
+        ActiveReplicatorState::fenced_with_membership(
+            1,
+            1,
+            SyncWatermark::default(),
+            DurabilityPolicy::RequirePassiveAcks { min_acks: 2 },
+            membership,
+        ),
+        Err(ReplicationError::InvalidDurabilityPolicy { .. })
+    ));
+}
+
+#[test]
+fn from_verified_acks_deduplicates_identical_acks_and_rejects_forged_duplicates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAuthenticator {
+        calls: AtomicUsize,
+        valid_tag: Vec<u8>,
+    }
+
+    impl AckAuthenticator for CountingAuthenticator {
+        type Error = String;
+
+        fn verify_ack(&self, ack: &ReplicaAck) -> Result<(), Self::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if ack.auth_tag.as_deref() == Some(self.valid_tag.as_slice()) {
+                Ok(())
+            } else {
+                Err("invalid tag".to_string())
+            }
+        }
+    }
+
+    let active = ActiveReplicatorState::fenced(
+        1,
+        1,
+        SyncWatermark::default(),
+        DurabilityPolicy::RequirePassiveAcks { min_acks: 1 },
+    )
+    .expect("fence");
+    let prepared = active.prepare_payload(b"dup-test".to_vec()).expect("prep");
+    let valid_ack = ReplicaAck::for_prepared(2, &prepared).with_auth_tag(b"good".to_vec());
+    let forged_ack = ReplicaAck::for_prepared(2, &prepared).with_auth_tag(b"forged".to_vec());
+
+    let auth = CountingAuthenticator {
+        calls: AtomicUsize::new(0),
+        valid_tag: b"good".to_vec(),
+    };
+    let proof =
+        CommitProof::from_verified_acks(&prepared, &[valid_ack.clone(), valid_ack.clone()], &auth)
+            .expect("identical duplicates should succeed");
+    assert_eq!(proof.ack_replicas, BTreeSet::from([2]));
+    assert_eq!(auth.calls.load(Ordering::SeqCst), 1);
+
+    let err = CommitProof::from_verified_acks(&prepared, &[valid_ack, forged_ack], &auth)
+        .expect_err("forged duplicate for same replica must still fail");
+    assert!(matches!(
+        err,
+        ReplicationError::AckAuthenticationFailed {
+            replica_id: 2,
+            index: 1,
+            ..
+        }
+    ));
 }
