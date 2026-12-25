@@ -405,14 +405,26 @@ fn resolve_path_for_sibling_meta(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = path.canonicalize() {
         return Some(canon);
     }
+    use std::collections::VecDeque;
     use std::path::Component;
+    const MAX_SYMLINK_HOPS: usize = 40;
+
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(path)
     };
+    let mut queue: VecDeque<PathBuf> = abs
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
     let mut resolved = PathBuf::new();
-    for comp in abs.components() {
+    let mut hops = 0usize;
+
+    while let Some(seg) = queue.pop_front() {
+        let Some(comp) = seg.components().next() else {
+            continue;
+        };
         match comp {
             Component::Prefix(_) | Component::RootDir => resolved.push(comp.as_os_str()),
             Component::CurDir => {}
@@ -426,8 +438,27 @@ fn resolve_path_for_sibling_meta(path: &Path) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                if let Ok(canon) = resolved.canonicalize() {
-                    resolved = canon;
+                match resolved.canonicalize() {
+                    Ok(canon) => resolved = canon,
+                    Err(_) => {
+                        if let Ok(meta) = fs::symlink_metadata(&resolved)
+                            && meta.file_type().is_symlink()
+                        {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                return None;
+                            }
+                            let target = fs::read_link(&resolved).ok()?;
+                            if target.is_absolute() {
+                                resolved.clear();
+                            } else {
+                                resolved.pop();
+                            }
+                            for tcomp in target.components().rev() {
+                                queue.push_front(PathBuf::from(tcomp.as_os_str()));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1419,6 +1450,8 @@ fn open_env_with_identity_guard(
         source,
     })?;
     let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    validate_pre_open_regular_file(&canon_root.join("data.mdb"), "LMDB data.mdb", true)?;
+    validate_pre_open_regular_file(&canon_root.join("lock.mdb"), "LMDB lock.mdb", true)?;
     let pre_data_key = inode_key_for_path(&canon_root.join("data.mdb"));
     let pre_lock_key = lock_inode_key(&canon_root);
     registry.check_all_conflicts(pre_data_key, pre_lock_key, &canon_root)?;
@@ -1557,6 +1590,8 @@ fn open_env_guarded(
             context: format!("failed to canonicalize LMDB directory {}", root.display()),
             source,
         })?;
+        validate_pre_open_regular_file(&canon_root.join("data.mdb"), "LMDB data.mdb", true)?;
+        validate_pre_open_regular_file(&canon_root.join("lock.mdb"), "LMDB lock.mdb", true)?;
         let env = open_env(&canon_root)?;
         let env_id = EnvIdentity::from_env(&env)?;
         let closing_event = env.clone().prepare_for_closing();
@@ -3346,28 +3381,35 @@ impl LmdbTimeseriesStore {
             state.total_input_rows = state.total_input_rows.saturating_add(1);
         }
 
-        if let (Some((series_id, _)), RotationPolicy::Circular { max_count }) =
-            (state.resolved_series, self.rotation_policy)
-        {
-            let max_count_u64 = max_count as u64;
-            if state.distinct_inserted > max_count_u64 {
-                let excess = state.distinct_inserted - max_count_u64;
-                let (trimmed, hit_eof) = delete_series_samples(
-                    &self.db,
-                    wtxn,
-                    series_id,
-                    series_key,
-                    0,
-                    u64::MAX,
-                    Some(excess),
-                    &self.label,
-                    "trim",
-                )?;
-                state.distinct_inserted = if hit_eof {
-                    0
-                } else {
-                    state.distinct_inserted.saturating_sub(trimmed)
-                };
+        if let Some((series_id, _)) = state.resolved_series {
+            match self.rotation_policy {
+                RotationPolicy::Circular { max_count } => {
+                    let max_count_u64 = max_count as u64;
+                    if state.distinct_inserted > max_count_u64 {
+                        let excess = state.distinct_inserted - max_count_u64;
+                        let (trimmed, hit_eof) = delete_series_samples(
+                            &self.db,
+                            wtxn,
+                            series_id,
+                            series_key,
+                            0,
+                            u64::MAX,
+                            Some(excess),
+                            &self.label,
+                            "trim",
+                        )?;
+                        state.distinct_inserted = if hit_eof {
+                            0
+                        } else {
+                            state.distinct_inserted.saturating_sub(trimmed)
+                        };
+                    }
+                }
+                RotationPolicy::MaxAgeMs { max_age_ms } => {
+                    let trim_ctx = self.trim_ctx(series_id, series_key);
+                    trim_to_max_age(&trim_ctx, max_age_ms, wtxn)?;
+                }
+                RotationPolicy::Forever => {}
             }
         }
         Ok(())
@@ -6056,6 +6098,102 @@ mod tests {
         let actual_ts: Vec<u64> = rows.iter().map(|(ts, _)| *ts).collect();
         assert_eq!(actual_ts, expected_ts);
         assert!(rows.iter().all(|(_, v)| v.as_slice() == payload.as_slice()));
+    }
+
+    #[cfg(feature = "postgres-sync")]
+    #[test]
+    fn max_age_restore_series_from_batches_bounds_cow_growth_in_tight_map() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = StoreConfig::new("ts", RotationPolicy::MaxAgeMs { max_age_ms: 10 });
+        cfg.map_size_bytes = 2 * 1024 * 1024;
+        let store =
+            LmdbTimeseriesStore::open(dir.path(), cfg, "tight-map-max-age-restore").expect("open");
+
+        let payload = vec![0xcd_u8; 1024];
+        let batches = 100_u64;
+        let batch_len = 64_u64;
+        let total_expected = (batches * batch_len) as usize;
+
+        let written = store
+            .restore_series_from_batches("BIG", true, |push| {
+                for b in 0..batches {
+                    let start = b * batch_len;
+                    let batch: Vec<(u64, Vec<u8>)> = (start..start + batch_len)
+                        .map(|ts| (ts, payload.clone()))
+                        .collect();
+                    push(&batch)?;
+                }
+                Ok(true)
+            })
+            .expect("tight-map MaxAgeMs restore must succeed without MDB_MAP_FULL");
+        assert_eq!(written, total_expected);
+
+        let rows = store.load_from("BIG", 0).expect("load retained rows");
+        let expected_ts: Vec<u64> = (6389..=6399).collect();
+        let actual_ts: Vec<u64> = rows.iter().map(|(ts, _)| *ts).collect();
+        assert_eq!(actual_ts, expected_ts);
+        assert!(rows.iter().all(|(_, v)| v.as_slice() == payload.as_slice()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_resolves_sibling_migration_meta_and_rejects_cycle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_parent = dir.path().join("real_parent");
+        let link_parent = dir.path().join("link_parent");
+        std::fs::create_dir_all(&real_parent).expect("create real_parent");
+        std::fs::create_dir_all(&link_parent).expect("create link_parent");
+
+        let real_live = real_parent.join("live");
+        std::fs::create_dir_all(&real_live).expect("create real_live");
+        let journal = real_parent.join(".live.migration.journal");
+        std::fs::write(&journal, b"interrupted").expect("write journal");
+
+        let live_link = link_parent.join("live_link");
+        std::os::unix::fs::symlink(&real_live, &live_link).expect("symlink live_link");
+
+        // Remove target so live_link is dangling, simulating interrupted cutover rename.
+        std::fs::remove_dir_all(&real_live).expect("remove real_live");
+
+        let err = LmdbMultiDbStore::open(
+            &live_link,
+            MultiDbStoreConfig::new(["db1"]),
+            "dangling-multi-open",
+        )
+        .expect_err("open must reject dangling symlink with sibling journal");
+        assert!(
+            matches!(err, LmdbError::Validation(ref msg) if msg.contains("unfinished migration")),
+            "expected unfinished migration Validation, got {err:?}"
+        );
+
+        let err = LmdbMultiDbStore::open_existing_read_only(
+            &live_link,
+            MultiDbStoreConfig::new(["db1"]),
+            "dangling-multi-ro",
+        )
+        .expect_err("open_existing_read_only must reject dangling symlink with sibling journal");
+        assert!(
+            matches!(err, LmdbError::Validation(ref msg) if msg.contains("unfinished migration")),
+            "expected unfinished migration Validation, got {err:?}"
+        );
+
+        let err = LmdbTimeseriesStore::open(
+            &live_link,
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "dangling-ts-open",
+        )
+        .expect_err("timeseries open must reject dangling symlink with sibling journal");
+        assert!(
+            matches!(err, LmdbError::Validation(ref msg) if msg.contains("unfinished migration")),
+            "expected unfinished migration Validation, got {err:?}"
+        );
+
+        // Symlink cycle must terminate cleanly and return None.
+        let a = dir.path().join("cycle_a");
+        let b = dir.path().join("cycle_b");
+        std::os::unix::fs::symlink(&b, &a).expect("symlink a -> b");
+        std::os::unix::fs::symlink(&a, &b).expect("symlink b -> a");
+        assert_eq!(resolve_path_for_sibling_meta(&a), None);
     }
 
     #[cfg(unix)]

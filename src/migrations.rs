@@ -1534,6 +1534,48 @@ impl<'a> MigrationRunner<'a> {
             }
         }
 
+        if let Some(cp) = checkpoint.as_ref() {
+            if !(plan_is_lossy || cp.dropped_any) && cp.records_out < cp.records_in {
+                return Err(MigrationError::Validation(format!(
+                    "corrupt migration checkpoint dropped records in non-lossy migration: records_in={}, records_out={}",
+                    cp.records_in, cp.records_out
+                )));
+            }
+            match cp.phase {
+                CheckpointPhase::Streaming => {
+                    if cp.records_in == 0 || cp.batch_index == 0 {
+                        return Err(MigrationError::Validation(format!(
+                            "corrupt streaming migration checkpoint: records_in={}, batch_index={}",
+                            cp.records_in, cp.batch_index
+                        )));
+                    }
+                }
+                CheckpointPhase::RowsComplete => {
+                    if cp.series_idx != selected_series_keys.len() as u64 || !cp.last_key.is_empty()
+                    {
+                        return Err(MigrationError::Validation(format!(
+                            "corrupt RowsComplete migration checkpoint: series_idx={} (expected {}), last_key_len={}",
+                            cp.series_idx,
+                            selected_series_keys.len(),
+                            cp.last_key.len()
+                        )));
+                    }
+                }
+            }
+            let shadow_rtxn = shadow_env
+                .read_txn()
+                .map_err(heed_err(|| "failed to open shadow read transaction"))?;
+            let shadow_db = open_payload_db(&shadow_env, &shadow_rtxn, snapshot.db_name.as_str())?;
+            let shadow_entries =
+                db_entry_count(&shadow_rtxn, shadow_db, "failed to stat shadow database")?;
+            if shadow_entries != cp.records_out {
+                return Err(MigrationError::Validation(format!(
+                    "corrupt migration checkpoint records_out mismatch: checkpoint={}, shadow_entries={shadow_entries}",
+                    cp.records_out
+                )));
+            }
+        }
+
         let rows_already_complete = checkpoint
             .as_ref()
             .is_some_and(|cp| cp.phase == CheckpointPhase::RowsComplete);
@@ -1650,6 +1692,9 @@ impl<'a> MigrationRunner<'a> {
                         )?;
                     }
                 }
+                shadow_env.force_sync().map_err(heed_err(
+                    || "failed to fsync completed shadow env before removing sentinel",
+                ))?;
                 remove_file_if_exists(&self.shadow_dir.join(SENTINEL_FILE), "sentinel")?;
                 fsync_dir(self.shadow_dir)?;
                 close_recovery_env(shadow_env, shadow_guard);

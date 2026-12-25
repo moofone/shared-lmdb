@@ -1671,3 +1671,67 @@ fn start_safe_shutdown_rejects_self_replacement_plan_before_draining() {
     assert_eq!(traffic.inner.serving_replica_id(), 1);
     assert_eq!(traffic.verify_routed_away(1), Ok(None));
 }
+
+#[test]
+fn install_snapshot_rejects_same_epoch_conflicting_committed_watermark() {
+    let mut passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    let rec_1a = make_record(2, 1, [0; 32], 1, vec![1], []);
+    let wm_1a = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: rec_1a.record_hash,
+    };
+    let mut domain = TestDomain::default();
+    passive
+        .apply_batch(
+            &mut domain,
+            &CommittedBatch {
+                records: vec![rec_1a],
+            },
+            DurabilityPolicy::LocalOnly,
+        )
+        .expect("apply record 1a");
+    assert_eq!(passive.watermark(), wm_1a);
+
+    let hash_1b = compute_record_hash(2, 1, [0; 32], 1, &[2]);
+    assert_ne!(hash_1b, wm_1a.last_applied_hash);
+    let snap_1b = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: hash_1b,
+    };
+
+    assert_eq!(
+        passive.install_snapshot(snap_1b),
+        Err(ReplicationError::ConflictingRecord { index: 1 })
+    );
+    assert_eq!(passive.watermark(), wm_1a);
+
+    // Re-installing identical watermark succeeds.
+    assert_eq!(passive.install_snapshot(wm_1a), Ok(()));
+    assert_eq!(passive.watermark(), wm_1a);
+
+    // Higher-epoch snapshot at the same index with a different hash succeeds.
+    let snap_e3 = SyncWatermark {
+        leader_epoch: 3,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: hash_1b,
+    };
+    assert_eq!(passive.install_snapshot(snap_e3), Ok(()));
+    assert_eq!(passive.watermark(), snap_e3);
+
+    // Same-epoch conflicting snapshot succeeds after mark_diverged.
+    let hash_1c = compute_record_hash(3, 1, [0; 32], 1, &[3]);
+    let snap_1c = SyncWatermark {
+        leader_epoch: 3,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: hash_1c,
+    };
+    passive.mark_diverged();
+    assert_eq!(passive.install_snapshot(snap_1c), Ok(()));
+    assert_eq!(passive.watermark(), snap_1c);
+}

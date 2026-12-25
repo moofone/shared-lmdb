@@ -5548,6 +5548,112 @@ fn resumable_rejects_corrupt_checkpoint_bypassing_lossy_check() {
     assert_eq!(store.load_from("auth", 0).expect("load live").len(), 5);
 }
 
+#[test]
+fn resumable_rejects_corrupt_fanout_checkpoint_and_invariants() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<FanOut1To2>();
+    let auth = TestManifestAuth::default();
+    let failing_codec = AadRecordingCodec::with_fail_decode(b"fail-");
+    let ok_codec = AadRecordingCodec::default();
+    let rows = vec![
+        (1_u64, b"ok-1".as_slice()),
+        (2_u64, b"ok-2".as_slice()),
+        (3_u64, b"ok-3".as_slice()),
+        (4_u64, b"fail-4".as_slice()),
+    ];
+    seed_store_at_epoch(&paths.live, &[("auth", rows)], 1);
+    let store = open_store(&paths.live);
+
+    // Interrupt on row 4 so a resumable shadow env exists.
+    assert!(
+        commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &failing_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
+        )
+        .is_err()
+    );
+
+    let last_key_row2 = sample_key_16(1, 2);
+    let cases = [
+        (
+            "fanout Streaming records_in=2 records_out=0 dropped_any=false",
+            encode_raw_checkpoint(1, 2, 0, 1, 0, &last_key_row2),
+        ),
+        (
+            "RowsComplete with non-empty last_key",
+            encode_raw_checkpoint(2, 4, 8, 1, 1, &last_key_row2),
+        ),
+        (
+            "RowsComplete with wrong series_idx",
+            encode_raw_checkpoint(2, 4, 8, 1, 0, &[]),
+        ),
+        (
+            "Streaming with records_in=0",
+            encode_raw_checkpoint(1, 0, 0, 1, 0, &last_key_row2),
+        ),
+        (
+            "Streaming with batch_index=0",
+            encode_raw_checkpoint(1, 2, 4, 0, 0, &last_key_row2),
+        ),
+        (
+            "Streaming with records_out != shadow entries",
+            encode_raw_checkpoint(1, 2, 4, 1, 0, &last_key_row2),
+        ),
+    ];
+
+    for (label, cp) in cases {
+        let shadow_env = open_raw_shadow(&paths.shadow);
+        let mut wtxn = shadow_env.write_txn().expect("wtxn");
+        let ts_db = shadow_env
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some("ts"))
+            .expect("open ts")
+            .expect("ts db");
+        ts_db.clear(&mut wtxn).expect("clear ts");
+        let audit_db = shadow_env
+            .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(AUDIT_DB_NAME))
+            .expect("open audit")
+            .expect("audit db");
+        audit_db
+            .put(&mut wtxn, b"checkpoint_v2", cp.as_slice())
+            .expect("write tampered cp");
+        wtxn.commit().expect("commit tampered cp");
+        shadow_env.prepare_for_closing().wait();
+
+        let err = commit_resumable_runner_for_test(
+            make_runner(
+                &registry,
+                &store,
+                &paths,
+                &["auth"],
+                1,
+                2,
+                &ok_codec,
+                &auth,
+                run_policy(),
+            ),
+            store.clone(),
+        )
+        .expect_err(label);
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "{label}: expected Validation, got {err:?}"
+        );
+    }
+
+    // Live data must remain completely intact.
+    assert_eq!(store.load_from("auth", 0).expect("load live").len(), 4);
+}
+
 #[cfg(feature = "migrations-test")]
 #[test]
 fn fixture_harness_sets_nonzero_source_epoch_metadata() {

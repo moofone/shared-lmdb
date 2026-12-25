@@ -2638,3 +2638,206 @@ fn confirm_staged_checks_watermark_mismatch_on_idempotent_path() {
         "expected WatermarkDiverged(2, 0), got {err:?}"
     );
 }
+
+#[test]
+fn install_snapshot_rejects_same_epoch_conflicting_committed_watermark() {
+    use shared_lmdb::replication::{PassiveReplicaState, SyncWatermark, compute_record_hash};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store_with_snap_db(dir.path());
+    store
+        .store()
+        .write_transaction(|txn| txn.put(SNAP_DB, b"k1", b"snap-v1"))
+        .unwrap();
+
+    let mut active = store
+        .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1a"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let wm_1a = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: rec1.record_hash,
+    };
+
+    let h_1b = compute_record_hash(2, 1, [0; 32], 1, b"conflicting-1b");
+    assert_ne!(h_1b, wm_1a.last_applied_hash);
+    let snap_1b = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: h_1b,
+    };
+
+    let mut passive = store.restore_passive_state(2).unwrap();
+    let err = store
+        .install_snapshot_atomic(&mut passive, snap_1b, |txn| txn.put(KV_DB, b"k1", b"v1b"))
+        .expect_err("install_snapshot_atomic must reject conflicting committed watermark");
+    assert!(
+        matches!(
+            err,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 1 })
+        ),
+        "expected ConflictingRecord {{ index: 1 }}, got {err:?}"
+    );
+    assert_eq!(store.watermark().unwrap(), wm_1a);
+
+    // Cold passive handle must also be rejected against persisted meta.watermark.
+    let mut cold_passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    let err_cold = store
+        .install_snapshot_atomic(&mut cold_passive, snap_1b, |txn| {
+            txn.put(KV_DB, b"k1", b"v1b")
+        })
+        .expect_err("cold passive must still reject conflicting committed watermark");
+    assert!(
+        matches!(
+            err_cold,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 1 })
+        ),
+        "expected ConflictingRecord {{ index: 1 }}, got {err_cold:?}"
+    );
+    assert_eq!(store.watermark().unwrap(), wm_1a);
+
+    let err_from_db = store
+        .install_snapshot_from_db_atomic(&mut passive, snap_1b, SNAP_DB, &[KV_DB], |txn, k, v| {
+            txn.put(KV_DB, k, v)
+        })
+        .expect_err("install_snapshot_from_db_atomic must reject conflicting committed watermark");
+    assert!(
+        matches!(
+            err_from_db,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 1 })
+        ),
+        "expected ConflictingRecord {{ index: 1 }}, got {err_from_db:?}"
+    );
+    assert_eq!(store.watermark().unwrap(), wm_1a);
+
+    // Re-installing identical H_1A succeeds.
+    store
+        .install_snapshot_atomic(&mut passive, wm_1a, |txn| txn.put(KV_DB, b"k1", b"v1a"))
+        .expect("re-installing identical watermark must succeed");
+    assert_eq!(store.watermark().unwrap(), wm_1a);
+
+    // Higher-epoch snapshot at index 1 with H_1B succeeds.
+    let snap_e3 = SyncWatermark {
+        leader_epoch: 3,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: h_1b,
+    };
+    store
+        .install_snapshot_atomic(&mut passive, snap_e3, |txn| {
+            txn.put(KV_DB, b"k1", b"v1b-e3")
+        })
+        .expect("higher-epoch snapshot at index 1 must succeed");
+    assert_eq!(store.watermark().unwrap(), snap_e3);
+
+    // Same-epoch conflicting snapshot succeeds after mark_diverged.
+    let h_1c = compute_record_hash(3, 1, [0; 32], 1, b"conflicting-1c");
+    let snap_1c = SyncWatermark {
+        leader_epoch: 3,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: h_1c,
+    };
+    store.mark_diverged(Some(&mut passive)).unwrap();
+    store
+        .install_snapshot_atomic(&mut passive, snap_1c, |txn| txn.put(KV_DB, b"k1", b"v1c"))
+        .expect("diverged replica must allow same-epoch conflicting snapshot");
+    assert_eq!(store.watermark().unwrap(), snap_1c);
+}
+
+#[test]
+fn read_as_passive_rejects_stale_passive_watermark_after_snapshot_install() {
+    use shared_lmdb::replication::{CommittedBatch, SyncWatermark};
+
+    let dir_src = TempDir::new().unwrap();
+    let src = open_store(dir_src.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = src
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = src
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive_a = store.restore_passive_state(2).unwrap();
+    store
+        .apply_committed_batch_atomic(
+            &mut passive_a,
+            &CommittedBatch {
+                records: vec![rec1.clone()],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, records| {
+                for r in records {
+                    let (k, v) = decode_kv_payload(&r.payload);
+                    txn.put(KV_DB, k, v)?;
+                }
+                Ok(())
+            },
+        )
+        .expect("apply record 1 with passive_a");
+    assert_eq!(passive_a.readiness(), ReplicaReadiness::FreshReadReplica);
+    assert_eq!(
+        store.read_as_passive(&passive_a, KV_DB, b"k1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+
+    let mut passive_b = store.restore_passive_state(3).unwrap();
+    let wm5 = SyncWatermark {
+        leader_epoch: 1,
+        committed_index: 5,
+        applied_index: 5,
+        last_applied_hash: [0x55; 32],
+    };
+    store
+        .install_snapshot_atomic(&mut passive_b, wm5, |txn| {
+            txn.put(KV_DB, b"k1", b"unverified-snap-v5")
+        })
+        .expect("install snapshot wm5 via passive_b");
+    assert_eq!(passive_b.readiness(), ReplicaReadiness::Stale);
+    assert_eq!(
+        store.load_meta().unwrap().readiness,
+        PersistedReadiness::Normal
+    );
+
+    let err_get = store
+        .read_as_passive(&passive_a, KV_DB, b"k1")
+        .expect_err("stale FreshReadReplica passive_a must not read wm5 snapshot");
+    assert!(
+        matches!(
+            err_get,
+            ReplicationStoreError::Replication(ReplicationError::WatermarkDiverged {
+                local_index: 5,
+                remote_index: 1,
+            })
+        ),
+        "expected WatermarkDiverged(5, 1), got {err_get:?}"
+    );
+
+    let err_txn = store
+        .read_transaction_as_passive(&passive_a, |txn| txn.get(KV_DB, b"k1"))
+        .expect_err("stale FreshReadReplica passive_a must not run read txn on wm5 snapshot");
+    assert!(
+        matches!(
+            err_txn,
+            ReplicationStoreError::Replication(ReplicationError::WatermarkDiverged {
+                local_index: 5,
+                remote_index: 1,
+            })
+        ),
+        "expected WatermarkDiverged(5, 1), got {err_txn:?}"
+    );
+}
