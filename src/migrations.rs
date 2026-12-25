@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{Read, Write};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,12 +12,13 @@ use heed::{Database, Env, EnvFlags, EnvOpenOptions, PutFlags, RoTxn, WithoutTls}
 use thiserror::Error;
 
 use crate::{
-    DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, INTERNAL_RESERVED_DBS, LmdbError, LmdbTimeseriesStore,
-    META_DB_NAME, OpenEnvHandle, alloc_or_get_db_id_in_wtxn, bounded_meta_basename,
-    decode_sample_key, decode_sample_key_for_series, encode_sample_key,
+    ByteCursor, DEFAULT_LMDB_MAX_DBS, EnvSchemaMeta, INTERNAL_RESERVED_DBS, LmdbError,
+    LmdbTimeseriesStore, META_DB_NAME, OpenEnvHandle, SeriesDictionary, alloc_or_get_db_id_in_wtxn,
+    bounded_meta_basename, decode_sample_key, decode_sample_key_for_series, encode_sample_key,
     ensure_dir_not_open_in_process, fsync_dir_io, get_or_create_series_id_raw, hex_lower,
     host_page_size, load_verified_series_dictionary, migration_cutover_journal_path,
-    migration_lock_path, open_recovery_env_guarded, path_starts_with_target, paths_equal_target,
+    migration_lock_path, open_recovery_env_guarded, open_regular_file_nofollow,
+    open_regular_file_rw_create_nofollow, path_starts_with_target, paths_equal_target,
     read_env_schema_meta_for_db, series_id_bounds, validate_series_key,
     write_env_schema_meta_for_db, write_file_atomically, write_series_count_raw,
 };
@@ -36,6 +37,7 @@ const SENTINEL_FILE: &str = ".in_progress";
 const SENTINEL_VERSION: &str = "3";
 const MANIFEST_FILE: &str = ".migration.manifest";
 const MANIFEST_HISTORY_FILE: &str = ".migration.manifest.history";
+const MANIFEST_HISTORY_SEP: &[u8] = b"\n---\n";
 const CUTOVER_JOURNAL_VERSION: u32 = 1;
 const LOSSY_CONSENT_DOMAIN: &[u8] = b"shared-lmdb:migration:lossy-consent:v2";
 const PLAN_DIGEST_DOMAIN: &[u8] = b"shared-lmdb:migration:plan:v1";
@@ -690,7 +692,7 @@ pub fn recover_interrupted_migration(
     validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     ensure_dir_not_open_in_process(&shadow_norm, "shadow").map_err(lmdb_err_to_migration_err)?;
     ensure_dir_not_open_in_process(&backup_norm, "backup").map_err(lmdb_err_to_migration_err)?;
-    let _lock = acquire_migration_lock_normalized(&source_norm)?;
+    let _lock = acquire_migration_lock_normalized(&source_norm, true)?;
     let journal_path = required_journal_path_normalized(&source_norm)?;
     if !path_exists(&journal_path, "cutover journal")? {
         return Ok(CutoverRecoveryOutcome::NoJournal);
@@ -1067,6 +1069,12 @@ impl<'a> MigrationRunner<'a> {
     }
 
     /// Builds and validates the shadow environment without promoting it over the live directory.
+    ///
+    /// Acquires a shared advisory lock on `.<dir>.migration.lock` so concurrent
+    /// live store opens are not blocked while still failing with
+    /// [`MigrationError::Locked`] if an exclusive commit migration or recovery
+    /// holds the lock. Concurrent `dry_run` invocations against the same source
+    /// directory should supply distinct `shadow_dir` paths.
     pub fn dry_run(self) -> Result<MigrationReport, MigrationError> {
         self.run_inner(RunMode::DryRun, ResumeMode::Fresh)
     }
@@ -1269,7 +1277,7 @@ impl<'a> MigrationRunner<'a> {
             validate_same_filesystem(&source_norm, &shadow_norm, &backup_norm)?;
         }
         validate_target_map_size(self.policies.target_map_size)?;
-        let lock_file = acquire_migration_lock_normalized(&source_norm)?;
+        let lock_file = acquire_migration_lock_normalized(&source_norm, mode == RunMode::Commit)?;
         let journal_path = required_journal_path_normalized(&source_norm)?;
         if path_exists(&journal_path, "cutover journal")? {
             if mode == RunMode::Commit {
@@ -1306,6 +1314,21 @@ impl<'a> MigrationRunner<'a> {
         // sentinel check, optional dry-run preflight, and main shadow build.
         let (rtxn, snapshot_txn_id) = open_pinned_read_txn(self.source_env)?;
         let snapshot = inspect_source_snapshot(self.source_env, &rtxn, Some(self.source_epoch))?;
+        let expected_records = compute_expected_records(&snapshot, &selected_series_keys);
+        if mode == RunMode::Commit && expected_records != snapshot.total_records {
+            return Err(MigrationError::Validation(format!(
+                "commit migrations must include every source record: selected={expected_records}, total={}",
+                snapshot.total_records
+            )));
+        }
+        let manifest_budget = ManifestSizeBudget::new(
+            self.source_epoch,
+            self.target_epoch,
+            &source_path,
+            snapshot.db_name.as_str(),
+            &selected_series_keys,
+            MAX_CONTROL_FILE_BYTES as usize,
+        )?;
         let expected_sentinel = sentinel_contents(
             self.source_epoch,
             self.target_epoch,
@@ -1349,6 +1372,8 @@ impl<'a> MigrationRunner<'a> {
                 &selected_series_keys,
                 &rtxn,
                 &snapshot,
+                expected_records,
+                manifest_budget.clone(),
                 codec_in_fp,
                 codec_out_fp,
                 &expected_sentinel,
@@ -1362,6 +1387,8 @@ impl<'a> MigrationRunner<'a> {
             &selected_series_keys,
             &rtxn,
             &snapshot,
+            expected_records,
+            manifest_budget,
             codec_in_fp,
             codec_out_fp,
             &expected_sentinel,
@@ -1378,12 +1405,13 @@ impl<'a> MigrationRunner<'a> {
         selected_series_keys: &[&str],
         rtxn: &RoTxn<'_>,
         snapshot: &SourceSnapshot,
+        expected_records: u64,
+        mut manifest_budget: ManifestSizeBudget,
         codec_in_fp: [u8; 32],
         codec_out_fp: [u8; 32],
         expected_sentinel: &str,
     ) -> Result<MigrationReport, MigrationError> {
         let started = Instant::now();
-        let batch_size = self.policies.batch_size.max(1);
         let source_db = open_payload_db(self.source_env, rtxn, snapshot.db_name.as_str())?;
 
         let consent_ctx = LossyConsentContext {
@@ -1402,15 +1430,6 @@ impl<'a> MigrationRunner<'a> {
             lossy_consent_verified = true;
         }
 
-        let expected_records = selected_series_keys.iter().fold(0_u64, |acc, key| {
-            let count = snapshot
-                .s2i
-                .get(*key)
-                .and_then(|id| snapshot.series_counts.get(id))
-                .copied()
-                .unwrap_or(0);
-            acc.saturating_add(count)
-        });
         if mode == RunMode::Commit && expected_records != snapshot.total_records {
             return Err(MigrationError::Validation(format!(
                 "commit migrations must include every source record: selected={expected_records}, total={}",
@@ -1418,18 +1437,136 @@ impl<'a> MigrationRunner<'a> {
             )));
         }
 
+        let (shadow_env, checkpoint) = match self.open_or_resume_shadow_env(
+            resume_mode,
+            expected_sentinel,
+            snapshot,
+            selected_series_keys,
+            codec_in_fp,
+            consent_ctx,
+            lossy_consent_verified,
+        )? {
+            ShadowBuildInit::AlreadyCompleted(manifest) => {
+                return Ok(MigrationReport {
+                    records_in: manifest.records_in,
+                    records_out: manifest.records_out,
+                    elapsed: started.elapsed(),
+                    manifest,
+                });
+            }
+            ShadowBuildInit::Ready {
+                shadow_env,
+                checkpoint,
+            } => (shadow_env, checkpoint),
+        };
+
+        if let Some(progress) = self.progress {
+            progress.on_event(ProgressEvent::Started {
+                source_epoch: self.source_epoch,
+                target_epoch: self.target_epoch,
+                expected_records,
+            });
+        }
+
+        let output_series_keys = checkpoint
+            .as_ref()
+            .map_or_else(BTreeSet::new, |cp| cp.output_series_keys.clone());
+        for key in &output_series_keys {
+            manifest_budget.add_output_series_key(key.as_str())?;
+        }
+        let mut state = BatchBuildState {
+            records_in: checkpoint.as_ref().map_or(0, |cp| cp.records_in),
+            records_out: checkpoint.as_ref().map_or(0, |cp| cp.records_out),
+            batch_index: checkpoint.as_ref().map_or(0, |cp| cp.batch_index),
+            output_series_keys,
+            dropped_any: checkpoint.as_ref().is_some_and(|cp| cp.dropped_any),
+            lossy_consent_verified,
+            manifest_budget,
+        };
+
+        // Enforce consent immediately on resume if an earlier batch dropped records,
+        // even if the migration step now falsely declares `LOSSY = false`.
+        if state.dropped_any {
+            if !self.policies.allow_lossy {
+                return Err(MigrationError::Validation(
+                    "resumed migration previously dropped a record; allow_lossy is required"
+                        .to_string(),
+                ));
+            }
+            if !state.lossy_consent_verified {
+                verify_lossy_consent(consent_ctx, &self.policies, self.lossy_consent_verifier)?;
+                state.lossy_consent_verified = true;
+            }
+        }
+
+        let rows_already_complete = checkpoint
+            .as_ref()
+            .is_some_and(|cp| cp.phase == CheckpointPhase::RowsComplete);
+        if !rows_already_complete {
+            self.stream_migration_batches(
+                &shadow_env,
+                source_db,
+                rtxn,
+                snapshot,
+                plan,
+                selected_series_keys,
+                resume_mode,
+                checkpoint.as_ref(),
+                consent_ctx,
+                &mut state,
+            )?;
+        }
+
+        if state.records_in != expected_records {
+            return Err(MigrationError::Validation(format!(
+                "source record count changed during migration: expected {expected_records}, saw {}",
+                state.records_in
+            )));
+        }
+
+        let records_in = state.records_in;
+        let records_out = state.records_out;
+        let manifest = self.finalize_shadow_manifest(
+            shadow_env,
+            snapshot,
+            selected_series_keys,
+            codec_in_fp,
+            codec_out_fp,
+            plan_is_lossy,
+            state,
+        )?;
+
+        Ok(MigrationReport {
+            records_in,
+            records_out,
+            elapsed: started.elapsed(),
+            manifest,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_or_resume_shadow_env(
+        &self,
+        resume_mode: ResumeMode,
+        expected_sentinel: &str,
+        snapshot: &SourceSnapshot,
+        selected_series_keys: &[&str],
+        codec_in_fp: [u8; 32],
+        consent_ctx: LossyConsentContext<'_>,
+        lossy_consent_verified: bool,
+    ) -> Result<ShadowBuildInit, MigrationError> {
         let is_resuming = prepare_shadow(self.shadow_dir, resume_mode, expected_sentinel)?;
         if !is_resuming {
             check_shadow_disk_headroom(self.shadow_dir, self.source_env)?;
         }
 
-        let mut shadow_env = open_shadow_env(
+        let shadow_env = open_shadow_env(
             self.shadow_dir,
             self.source_env,
             self.policies.target_map_size,
             snapshot.named_db_count,
         )?;
-        let mut checkpoint = if is_resuming {
+        let checkpoint = if is_resuming {
             read_checkpoint(&shadow_env)?
         } else {
             None
@@ -1474,325 +1611,325 @@ impl<'a> MigrationRunner<'a> {
                 remove_file_if_exists(&self.shadow_dir.join(SENTINEL_FILE), "sentinel")?;
                 fsync_dir(self.shadow_dir)?;
                 shadow_env.prepare_for_closing().wait();
-                return Ok(MigrationReport {
-                    records_in: verified.manifest.records_in,
-                    records_out: verified.manifest.records_out,
-                    elapsed: started.elapsed(),
-                    manifest: verified.manifest,
-                });
+                return Ok(ShadowBuildInit::AlreadyCompleted(verified.manifest));
             }
             shadow_env.prepare_for_closing().wait();
-            checkpoint = None;
             prepare_shadow(self.shadow_dir, ResumeMode::Fresh, expected_sentinel)?;
             check_shadow_disk_headroom(self.shadow_dir, self.source_env)?;
-            shadow_env = open_shadow_env(
+            let fresh_shadow_env = open_shadow_env(
                 self.shadow_dir,
                 self.source_env,
                 self.policies.target_map_size,
                 snapshot.named_db_count,
             )?;
-        }
-
-        if let Some(progress) = self.progress {
-            progress.on_event(ProgressEvent::Started {
-                source_epoch: self.source_epoch,
-                target_epoch: self.target_epoch,
-                expected_records,
+            return Ok(ShadowBuildInit::Ready {
+                shadow_env: fresh_shadow_env,
+                checkpoint: None,
             });
         }
 
-        let mut records_in = checkpoint.as_ref().map_or(0, |cp| cp.records_in);
-        let mut records_out = checkpoint.as_ref().map_or(0, |cp| cp.records_out);
-        let mut batch_index = checkpoint.as_ref().map_or(0, |cp| cp.batch_index);
-        let mut output_series_keys = checkpoint
-            .as_ref()
-            .map_or_else(BTreeSet::new, |cp| cp.output_series_keys.clone());
-        let mut dropped_any = checkpoint.as_ref().is_some_and(|cp| cp.dropped_any);
+        Ok(ShadowBuildInit::Ready {
+            shadow_env,
+            checkpoint,
+        })
+    }
 
-        // Enforce consent immediately on resume if an earlier batch dropped records,
-        // even if the migration step now falsely declares `LOSSY = false`.
-        if dropped_any {
-            if !self.policies.allow_lossy {
-                return Err(MigrationError::Validation(
-                    "resumed migration previously dropped a record; allow_lossy is required"
-                        .to_string(),
-                ));
-            }
-            if !lossy_consent_verified {
-                verify_lossy_consent(consent_ctx, &self.policies, self.lossy_consent_verifier)?;
-                lossy_consent_verified = true;
-            }
-        }
-
-        let rows_already_complete = checkpoint
-            .as_ref()
-            .is_some_and(|cp| cp.phase == CheckpointPhase::RowsComplete);
-
-        if !rows_already_complete {
-            let mut step_batches: Vec<Vec<MigrationOutputRecord>> = (0..plan.len())
+    #[allow(clippy::too_many_arguments)]
+    fn stream_migration_batches(
+        &self,
+        shadow_env: &Env<WithoutTls>,
+        source_db: Database<Bytes, Bytes>,
+        rtxn: &RoTxn<'_>,
+        snapshot: &SourceSnapshot,
+        plan: &[MigrationStep],
+        selected_series_keys: &[&str],
+        resume_mode: ResumeMode,
+        checkpoint: Option<&MigrationCheckpoint>,
+        consent_ctx: LossyConsentContext<'_>,
+        state: &mut BatchBuildState,
+    ) -> Result<(), MigrationError> {
+        let batch_size = self.policies.batch_size.max(1);
+        let mut intermediate_batches: Vec<Vec<MigrationOutputRecord>> =
+            (0..plan.len().saturating_sub(1))
                 .map(|_| Vec::with_capacity(batch_size))
                 .collect();
+        let mut final_batch: Vec<MigrationOutputRecord> = Vec::with_capacity(batch_size);
 
-            let mut wtxn = shadow_env
-                .write_txn()
-                .map_err(heed_err(|| "failed to open shadow write transaction"))?;
-            let shadow_db: Database<Bytes, Bytes> = shadow_env
-                .create_database(&mut wtxn, Some(snapshot.db_name.as_str()))
-                .map_err(heed_err(|| {
-                    format!("failed to create shadow database {}", snapshot.db_name)
-                }))?;
-            let audit_db: Database<Bytes, Bytes> = shadow_env
-                .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
-                .map_err(heed_err(|| "failed to create migration audit database"))?;
-            let shadow_db_id =
-                alloc_or_get_db_id_in_wtxn(&shadow_env, &mut wtxn, snapshot.db_name.as_str())
-                    .map_err(lmdb_err_to_migration_err)?;
-            write_env_schema_meta_for_db(
-                &shadow_env,
-                &mut wtxn,
-                snapshot.db_name.as_str(),
-                EnvSchemaMeta {
-                    format_version: 2,
-                    db_id: shadow_db_id,
-                    schema_epoch: self.target_epoch,
-                    min_reader_epoch: self.target_epoch,
-                },
-            )
-            .map_err(lmdb_err_to_migration_err)?;
-            let mut batch_series_ids: HashMap<String, u64> = HashMap::new();
+        let mut wtxn = shadow_env
+            .write_txn()
+            .map_err(heed_err(|| "failed to open shadow write transaction"))?;
+        let shadow_db: Database<Bytes, Bytes> = shadow_env
+            .create_database(&mut wtxn, Some(snapshot.db_name.as_str()))
+            .map_err(heed_err(|| {
+                format!("failed to create shadow database {}", snapshot.db_name)
+            }))?;
+        let audit_db: Database<Bytes, Bytes> = shadow_env
+            .create_database(&mut wtxn, Some(AUDIT_DB_NAME))
+            .map_err(heed_err(|| "failed to create migration audit database"))?;
+        let shadow_db_id =
+            alloc_or_get_db_id_in_wtxn(shadow_env, &mut wtxn, snapshot.db_name.as_str())
+                .map_err(lmdb_err_to_migration_err)?;
+        write_env_schema_meta_for_db(
+            shadow_env,
+            &mut wtxn,
+            snapshot.db_name.as_str(),
+            EnvSchemaMeta {
+                format_version: 2,
+                db_id: shadow_db_id,
+                schema_epoch: self.target_epoch,
+                min_reader_epoch: self.target_epoch,
+            },
+        )
+        .map_err(lmdb_err_to_migration_err)?;
+        let mut batch_series_ids: HashMap<String, u64> = HashMap::new();
 
-            for (series_idx, series_key) in selected_series_keys.iter().enumerate() {
-                let series_idx_u64 = series_idx as u64;
-                validate_series_key(series_key).map_err(lmdb_err_to_migration_err)?;
-                if let Some(cp) = &checkpoint
-                    && series_idx_u64 < cp.series_idx
-                {
-                    continue;
-                }
-                let Some(&source_series_id) = snapshot.s2i.get(*series_key) else {
-                    if let Some(cp) = &checkpoint
-                        && series_idx_u64 == cp.series_idx
-                    {
-                        return Err(MigrationError::Validation(format!(
-                            "corrupt migration checkpoint points to unmapped series {series_key}"
-                        )));
-                    }
-                    continue;
-                };
-                let (min_key, max_key) = series_id_bounds(source_series_id, 0, u64::MAX);
-                let start_bound = if let Some(cp) = &checkpoint
+        for (series_idx, series_key) in selected_series_keys.iter().enumerate() {
+            let series_idx_u64 = series_idx as u64;
+            validate_series_key(series_key).map_err(lmdb_err_to_migration_err)?;
+            if let Some(cp) = checkpoint
+                && series_idx_u64 < cp.series_idx
+            {
+                continue;
+            }
+            let Some(&source_series_id) = snapshot.s2i.get(*series_key) else {
+                if let Some(cp) = checkpoint
                     && series_idx_u64 == cp.series_idx
                 {
-                    if cp.last_key.len() != 16 {
-                        return Err(MigrationError::Validation(format!(
-                            "corrupt migration checkpoint last_key length {} (expected 16)",
-                            cp.last_key.len()
-                        )));
-                    }
-                    if cp.last_key.as_slice() < min_key.as_slice()
-                        || cp.last_key.as_slice() > max_key.as_slice()
-                    {
-                        return Err(MigrationError::Validation(
-                            "corrupt migration checkpoint key outside series bounds".to_string(),
-                        ));
-                    }
-                    if cp.last_key.as_slice() == max_key.as_slice() {
-                        continue;
-                    }
-                    Bound::Excluded(cp.last_key.as_slice())
-                } else {
-                    Bound::Included(min_key.as_slice())
-                };
-                let range = (start_bound, Bound::Included(max_key.as_slice()));
-                let iter = source_db.range(rtxn, &range).map_err(heed_err(|| {
-                    format!("failed to iterate source series {series_key}")
-                }))?;
+                    return Err(MigrationError::Validation(format!(
+                        "corrupt migration checkpoint points to unmapped series {series_key}"
+                    )));
+                }
+                continue;
+            };
+            let (min_key, max_key) = series_id_bounds(source_series_id, 0, u64::MAX);
+            let start_bound = if let Some(cp) = checkpoint
+                && series_idx_u64 == cp.series_idx
+            {
+                if cp.last_key.len() != 16 {
+                    return Err(MigrationError::Validation(format!(
+                        "corrupt migration checkpoint last_key length {} (expected 16)",
+                        cp.last_key.len()
+                    )));
+                }
+                if cp.last_key.as_slice() < min_key.as_slice()
+                    || cp.last_key.as_slice() > max_key.as_slice()
+                {
+                    return Err(MigrationError::Validation(
+                        "corrupt migration checkpoint key outside series bounds".to_string(),
+                    ));
+                }
+                if cp.last_key.as_slice() == max_key.as_slice() {
+                    continue;
+                }
+                Bound::Excluded(cp.last_key.as_slice())
+            } else {
+                Bound::Included(min_key.as_slice())
+            };
+            let range = (start_bound, Bound::Included(max_key.as_slice()));
+            let iter = source_db.range(rtxn, &range).map_err(heed_err(|| {
+                format!("failed to iterate source series {series_key}")
+            }))?;
 
-                for row in iter {
-                    let (key, raw) = row.map_err(heed_err(|| {
-                        format!("failed reading source row for series {series_key}")
-                    }))?;
-                    let timestamp = decode_sample_key_for_series(key, source_series_id)
-                        .map_err(lmdb_err_to_migration_err)?;
-                    let source_aad = CodecAad {
+            for row in iter {
+                let (key, raw) = row.map_err(heed_err(|| {
+                    format!("failed reading source row for series {series_key}")
+                }))?;
+                let timestamp = decode_sample_key_for_series(key, source_series_id)
+                    .map_err(lmdb_err_to_migration_err)?;
+                let source_aad = CodecAad {
+                    series_key,
+                    timestamp,
+                    sub_db_name: Some(snapshot.db_name.as_str()),
+                    schema_epoch: self.source_epoch,
+                };
+                let plain = self.codec_in.decode(raw, source_aad).map_err(|source| {
+                    MigrationError::Codec {
+                        context: format!(
+                            "decode failed for series_key={series_key} ts={timestamp}"
+                        ),
+                        source,
+                    }
+                })?;
+                let (out_range, step_dropped) = apply_plan(
+                    MigrationInput {
                         series_key,
                         timestamp,
-                        sub_db_name: Some(snapshot.db_name.as_str()),
-                        schema_epoch: self.source_epoch,
-                    };
-                    let plain = self.codec_in.decode(raw, source_aad).map_err(|source| {
-                        MigrationError::Codec {
-                            context: format!(
-                                "decode failed for series_key={series_key} ts={timestamp}"
-                            ),
-                            source,
-                        }
-                    })?;
-                    let (migrated, step_dropped) = apply_plan(
-                        MigrationInput {
-                            series_key,
-                            timestamp,
-                            plain: plain.as_slice(),
-                        },
-                        plan,
-                        &mut step_batches,
-                    )?;
+                        plain: plain.as_slice(),
+                    },
+                    plan,
+                    &mut intermediate_batches,
+                    &mut final_batch,
+                )?;
 
-                    records_in = records_in.checked_add(1).ok_or_else(|| {
-                        MigrationError::Validation("records_in overflow".to_string())
-                    })?;
+                state.records_in = state
+                    .records_in
+                    .checked_add(1)
+                    .ok_or_else(|| MigrationError::Validation("records_in overflow".to_string()))?;
 
-                    if step_dropped || migrated.is_empty() {
-                        if !self.policies.allow_lossy {
-                            return Err(MigrationError::Validation(
-                                "migration dropped a record without allow_lossy".to_string(),
-                            ));
-                        }
-                        if !lossy_consent_verified {
-                            verify_lossy_consent(
-                                consent_ctx,
-                                &self.policies,
-                                self.lossy_consent_verifier,
-                            )?;
-                            lossy_consent_verified = true;
-                        }
-                        dropped_any = true;
+                if step_dropped || out_range.is_empty() {
+                    if !self.policies.allow_lossy {
+                        return Err(MigrationError::Validation(
+                            "migration dropped a record without allow_lossy".to_string(),
+                        ));
                     }
+                    if !state.lossy_consent_verified {
+                        verify_lossy_consent(
+                            consent_ctx,
+                            &self.policies,
+                            self.lossy_consent_verifier,
+                        )?;
+                        state.lossy_consent_verified = true;
+                    }
+                    state.dropped_any = true;
+                }
 
-                    for record in migrated {
-                        validate_series_key(record.series_key.as_str())
-                            .map_err(lmdb_err_to_migration_err)?;
-                        let target_series_id =
-                            match batch_series_ids.get(record.series_key.as_str()) {
-                                Some(&id) => id,
-                                None => {
-                                    let id = get_or_create_series_id_raw(
-                                        &shadow_env,
-                                        &mut wtxn,
-                                        shadow_db_id,
-                                        record.series_key.as_str(),
-                                    )
-                                    .map_err(lmdb_err_to_migration_err)?;
-                                    batch_series_ids.insert(record.series_key.clone(), id);
-                                    id
-                                }
-                            };
-                        output_series_keys.insert(record.series_key.clone());
-                        let target_aad = CodecAad {
-                            series_key: record.series_key.as_str(),
-                            timestamp: record.timestamp,
-                            sub_db_name: Some(snapshot.db_name.as_str()),
-                            schema_epoch: self.target_epoch,
-                        };
-                        let encoded =
-                            self.codec_out
-                                .encode(&record.plain, target_aad)
-                                .map_err(|source| MigrationError::Codec {
-                                    context: format!(
-                                        "encode failed for series_key={} ts={}",
-                                        record.series_key, record.timestamp
-                                    ),
-                                    source,
-                                })?;
-                        let output_key = encode_sample_key(target_series_id, record.timestamp);
-                        shadow_db
-                            .put_with_flags(
+                for record in &final_batch[out_range] {
+                    validate_series_key(record.series_key.as_str())
+                        .map_err(lmdb_err_to_migration_err)?;
+                    let target_series_id = match batch_series_ids.get(record.series_key.as_str()) {
+                        Some(&id) => id,
+                        None => {
+                            let id = get_or_create_series_id_raw(
+                                shadow_env,
                                 &mut wtxn,
-                                PutFlags::NO_OVERWRITE,
-                                output_key.as_slice(),
-                                encoded.as_slice(),
+                                shadow_db_id,
+                                record.series_key.as_str(),
                             )
-                            .map_err(|source| match source {
-                                heed::Error::Mdb(heed::MdbError::KeyExist) => {
-                                    MigrationError::Validation(format!(
-                                        "migration produced duplicate destination series_key={} ts={}",
-                                        record.series_key, record.timestamp
-                                    ))
-                                }
-                                other => MigrationError::Heed {
-                                    context: format!(
-                                        "failed writing shadow row for series_key={} ts={}",
-                                        record.series_key, record.timestamp
-                                    ),
-                                    source: other,
-                                },
+                            .map_err(lmdb_err_to_migration_err)?;
+                            batch_series_ids.insert(record.series_key.clone(), id);
+                            id
+                        }
+                    };
+                    if !state
+                        .output_series_keys
+                        .contains(record.series_key.as_str())
+                    {
+                        state
+                            .manifest_budget
+                            .add_output_series_key(record.series_key.as_str())?;
+                        state.output_series_keys.insert(record.series_key.clone());
+                    }
+                    let target_aad = CodecAad {
+                        series_key: record.series_key.as_str(),
+                        timestamp: record.timestamp,
+                        sub_db_name: Some(snapshot.db_name.as_str()),
+                        schema_epoch: self.target_epoch,
+                    };
+                    let encoded =
+                        self.codec_out
+                            .encode(&record.plain, target_aad)
+                            .map_err(|source| MigrationError::Codec {
+                                context: format!(
+                                    "encode failed for series_key={} ts={}",
+                                    record.series_key, record.timestamp
+                                ),
+                                source,
                             })?;
-                        records_out = records_out.checked_add(1).ok_or_else(|| {
-                            MigrationError::Validation("records_out overflow".to_string())
+                    let output_key = encode_sample_key(target_series_id, record.timestamp);
+                    shadow_db
+                        .put_with_flags(
+                            &mut wtxn,
+                            PutFlags::NO_OVERWRITE,
+                            output_key.as_slice(),
+                            encoded.as_slice(),
+                        )
+                        .map_err(|source| match source {
+                            heed::Error::Mdb(heed::MdbError::KeyExist) => {
+                                MigrationError::Validation(format!(
+                                    "migration produced duplicate destination series_key={} ts={}",
+                                    record.series_key, record.timestamp
+                                ))
+                            }
+                            other => MigrationError::Heed {
+                                context: format!(
+                                    "failed writing shadow row for series_key={} ts={}",
+                                    record.series_key, record.timestamp
+                                ),
+                                source: other,
+                            },
                         })?;
-                    }
+                    state.records_out = state.records_out.checked_add(1).ok_or_else(|| {
+                        MigrationError::Validation("records_out overflow".to_string())
+                    })?;
+                }
 
-                    if records_in.is_multiple_of(batch_size as u64) {
-                        validate_steps(plan, &step_batches)?;
-                        for batch in &mut step_batches {
-                            batch.clear();
-                        }
-                        let next_batch_index = batch_index.checked_add(1).ok_or_else(|| {
-                            MigrationError::Validation("batch index overflow".to_string())
-                        })?;
-                        if resume_mode == ResumeMode::Resumable {
-                            let cp = MigrationCheckpoint {
-                                phase: CheckpointPhase::Streaming,
-                                records_in,
-                                records_out,
-                                batch_index: next_batch_index,
-                                series_idx: series_idx_u64,
-                                last_key: key.to_vec(),
-                                output_series_keys: output_series_keys.clone(),
-                                lossy_consent_verified,
-                                dropped_any,
-                            };
-                            write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
-                        }
-                        wtxn.commit()
-                            .map_err(heed_err(|| "failed to commit shadow batch"))?;
-                        // Only trust cached series_key -> series_id mappings for the lifetime of a write txn.
-                        batch_series_ids.clear();
-                        if self.policies.fsync_every_batch {
-                            shadow_env
-                                .force_sync()
-                                .map_err(heed_err(|| "failed to fsync shadow batch"))?;
-                        }
-                        if let Some(progress) = self.progress {
-                            progress.on_event(ProgressEvent::BatchCommitted {
-                                batch_index,
-                                records_in,
-                                records_out,
-                            });
-                        }
-                        batch_index = next_batch_index;
-                        wtxn = shadow_env
-                            .write_txn()
-                            .map_err(heed_err(|| "failed to open next shadow write transaction"))?;
+                if state.records_in.is_multiple_of(batch_size as u64) {
+                    validate_steps(plan, &intermediate_batches, &final_batch)?;
+                    for batch in &mut intermediate_batches {
+                        batch.clear();
                     }
+                    final_batch.clear();
+                    let next_batch_index = state.batch_index.checked_add(1).ok_or_else(|| {
+                        MigrationError::Validation("batch index overflow".to_string())
+                    })?;
+                    if resume_mode == ResumeMode::Resumable {
+                        let cp = MigrationCheckpoint {
+                            phase: CheckpointPhase::Streaming,
+                            records_in: state.records_in,
+                            records_out: state.records_out,
+                            batch_index: next_batch_index,
+                            series_idx: series_idx_u64,
+                            last_key: key.to_vec(),
+                            output_series_keys: state.output_series_keys.clone(),
+                            lossy_consent_verified: state.lossy_consent_verified,
+                            dropped_any: state.dropped_any,
+                        };
+                        write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
+                    }
+                    wtxn.commit()
+                        .map_err(heed_err(|| "failed to commit shadow batch"))?;
+                    // Only trust cached series_key -> series_id mappings for the lifetime of a write txn.
+                    batch_series_ids.clear();
+                    if self.policies.fsync_every_batch {
+                        shadow_env
+                            .force_sync()
+                            .map_err(heed_err(|| "failed to fsync shadow batch"))?;
+                    }
+                    if let Some(progress) = self.progress {
+                        progress.on_event(ProgressEvent::BatchCommitted {
+                            batch_index: state.batch_index,
+                            records_in: state.records_in,
+                            records_out: state.records_out,
+                        });
+                    }
+                    state.batch_index = next_batch_index;
+                    wtxn = shadow_env
+                        .write_txn()
+                        .map_err(heed_err(|| "failed to open next shadow write transaction"))?;
                 }
             }
-
-            validate_steps(plan, &step_batches)?;
-            if resume_mode == ResumeMode::Resumable {
-                let cp = MigrationCheckpoint {
-                    phase: CheckpointPhase::RowsComplete,
-                    records_in,
-                    records_out,
-                    batch_index,
-                    series_idx: selected_series_keys.len() as u64,
-                    last_key: Vec::new(),
-                    output_series_keys: output_series_keys.clone(),
-                    lossy_consent_verified,
-                    dropped_any,
-                };
-                write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
-            }
-            wtxn.commit()
-                .map_err(heed_err(|| "failed to commit final shadow batch"))?;
         }
 
-        if records_in != expected_records {
-            return Err(MigrationError::Validation(format!(
-                "source record count changed during migration: expected {expected_records}, saw {records_in}"
-            )));
+        validate_steps(plan, &intermediate_batches, &final_batch)?;
+        if resume_mode == ResumeMode::Resumable {
+            let cp = MigrationCheckpoint {
+                phase: CheckpointPhase::RowsComplete,
+                records_in: state.records_in,
+                records_out: state.records_out,
+                batch_index: state.batch_index,
+                series_idx: selected_series_keys.len() as u64,
+                last_key: Vec::new(),
+                output_series_keys: state.output_series_keys.clone(),
+                lossy_consent_verified: state.lossy_consent_verified,
+                dropped_any: state.dropped_any,
+            };
+            write_checkpoint_in_txn(audit_db, &mut wtxn, &cp)?;
         }
+        wtxn.commit()
+            .map_err(heed_err(|| "failed to commit final shadow batch"))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_shadow_manifest(
+        &self,
+        shadow_env: Env<WithoutTls>,
+        snapshot: &SourceSnapshot,
+        selected_series_keys: &[&str],
+        codec_in_fp: [u8; 32],
+        codec_out_fp: [u8; 32],
+        plan_is_lossy: bool,
+        state: BatchBuildState,
+    ) -> Result<MigrationManifest, MigrationError> {
         let mut manifest = MigrationManifest {
             source_epoch: self.source_epoch,
             target_epoch: self.target_epoch,
@@ -1802,10 +1939,10 @@ impl<'a> MigrationRunner<'a> {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            output_series_keys: output_series_keys.into_iter().collect(),
-            records_in,
-            records_out,
-            lossy: plan_is_lossy || dropped_any,
+            output_series_keys: state.output_series_keys.into_iter().collect(),
+            records_in: state.records_in,
+            records_out: state.records_out,
+            lossy: plan_is_lossy || state.dropped_any,
             source_fingerprint: snapshot.source_fingerprint,
             codec_in_fingerprint: codec_in_fp,
             codec_out_fingerprint: codec_out_fp,
@@ -1849,13 +1986,7 @@ impl<'a> MigrationRunner<'a> {
         fsync_dir(self.shadow_dir)?;
 
         shadow_env.prepare_for_closing().wait();
-
-        Ok(MigrationReport {
-            records_in,
-            records_out,
-            elapsed: started.elapsed(),
-            manifest,
-        })
+        Ok(manifest)
     }
 }
 
@@ -1896,6 +2027,146 @@ impl Drop for RemoveDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+enum ShadowBuildInit {
+    AlreadyCompleted(MigrationManifest),
+    Ready {
+        shadow_env: Env<WithoutTls>,
+        checkpoint: Option<MigrationCheckpoint>,
+    },
+}
+
+struct BatchBuildState {
+    records_in: u64,
+    records_out: u64,
+    batch_index: u64,
+    output_series_keys: BTreeSet<String>,
+    dropped_any: bool,
+    lossy_consent_verified: bool,
+    manifest_budget: ManifestSizeBudget,
+}
+
+#[derive(Debug, Clone)]
+struct ManifestSizeBudget {
+    base_bytes: usize,
+    output_count: usize,
+    output_keys_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ManifestSizeBudget {
+    fn new(
+        source_epoch: SchemaEpoch,
+        target_epoch: SchemaEpoch,
+        source_path: &Path,
+        database_name: &str,
+        selected_series_keys: &[&str],
+        max_bytes: usize,
+    ) -> Result<Self, MigrationError> {
+        let escaped_source_path_len = escape_path_value(source_path)?.len();
+        let escaped_db_name_len = escaped_manifest_len(database_name);
+        let selected_keys_bytes = encoded_key_list_len(selected_series_keys);
+        // Exact lower bound for all non-`output_series_keys` manifest fields
+        // (minimum 1 digit each for `records_in`/`records_out`, `"true"` for
+        // `lossy`, 4x 64-char hex digests, empty `auth_tag`, and `"output_series_keys==\n"`).
+        const FIXED_TEMPLATE_BYTES: usize = "source_epoch=\n\
+             target_epoch=\n\
+             source_path=\n\
+             database_name=\n\
+             series_keys=\n\
+             output_series_keys==\n\
+             records_in=0\n\
+             records_out=0\n\
+             lossy=true\n\
+             source_fingerprint=\n\
+             codec_in_fingerprint=\n\
+             codec_out_fingerprint=\n\
+             manifest_hash=\n\
+             auth_tag=\n"
+            .len()
+            + 4 * 64;
+        let base_bytes = FIXED_TEMPLATE_BYTES
+            .saturating_add(decimal_len(source_epoch as usize))
+            .saturating_add(decimal_len(target_epoch as usize))
+            .saturating_add(escaped_source_path_len)
+            .saturating_add(escaped_db_name_len)
+            .saturating_add(selected_keys_bytes);
+        let budget = Self {
+            base_bytes,
+            output_count: 0,
+            output_keys_bytes: 0,
+            max_bytes,
+        };
+        budget.check()?;
+        Ok(budget)
+    }
+
+    fn min_manifest_bytes(&self) -> usize {
+        self.base_bytes
+            .saturating_add(decimal_len(self.output_count))
+            .saturating_add(self.output_keys_bytes)
+    }
+
+    fn add_output_series_key(&mut self, key: &str) -> Result<(), MigrationError> {
+        let key_bytes = escaped_manifest_len(key);
+        let sep = usize::from(self.output_count > 0);
+        self.output_count = self.output_count.saturating_add(1);
+        self.output_keys_bytes = self
+            .output_keys_bytes
+            .saturating_add(sep)
+            .saturating_add(key_bytes);
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), MigrationError> {
+        let min_bytes = self.min_manifest_bytes();
+        if min_bytes.saturating_add(MANIFEST_HISTORY_SEP.len()) > self.max_bytes {
+            return Err(MigrationError::Validation(format!(
+                "migration manifest exceeds maximum control file size ({min_bytes} + {} > {} bytes) across {} distinct output_series_keys",
+                MANIFEST_HISTORY_SEP.len(),
+                self.max_bytes,
+                self.output_count
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn decimal_len(n: usize) -> usize {
+    if n == 0 { 1 } else { (n.ilog10() as usize) + 1 }
+}
+
+fn escaped_manifest_len(input: &str) -> usize {
+    input.bytes().fold(0_usize, |acc, b| {
+        acc.saturating_add(match b {
+            b'%' | b',' | b'=' | b'\n' | b'\r' | b'\0' => 3,
+            _ => 1,
+        })
+    })
+}
+
+fn encoded_key_list_len(keys: &[&str]) -> usize {
+    let mut total = decimal_len(keys.len()).saturating_add(1); // "<count>="
+    for (idx, key) in keys.iter().enumerate() {
+        if idx > 0 {
+            total = total.saturating_add(1);
+        }
+        total = total.saturating_add(escaped_manifest_len(key));
+    }
+    total
+}
+
+fn compute_expected_records(snapshot: &SourceSnapshot, selected_series_keys: &[&str]) -> u64 {
+    selected_series_keys.iter().fold(0_u64, |acc, key| {
+        let count = snapshot
+            .s2i
+            .get(*key)
+            .and_then(|id| snapshot.series_counts.get(id))
+            .copied()
+            .unwrap_or(0);
+        acc.saturating_add(count)
+    })
 }
 
 struct SourceSnapshot {
@@ -1983,27 +2254,32 @@ impl MigrationCheckpoint {
     }
 
     fn decode(raw: &[u8]) -> Result<Self, MigrationError> {
-        let mut cursor = ByteCursor::new(raw);
-        let version = cursor.read_u8()?;
+        let mut cursor = ByteCursor::new(raw, "migration checkpoint");
+        let version = cursor.read_u8().map_err(lmdb_err_to_migration_err)?;
         if version != CHECKPOINT_FORMAT_VERSION {
             return Err(MigrationError::Validation(format!(
                 "unsupported migration checkpoint format version {version}"
             )));
         }
-        let phase = CheckpointPhase::decode(cursor.read_u8()?)?;
-        let lossy_consent_verified = cursor.read_bool()?;
-        let dropped_any = cursor.read_bool()?;
-        let records_in = cursor.read_u64()?;
-        let records_out = cursor.read_u64()?;
-        let batch_index = cursor.read_u64()?;
-        let series_idx = cursor.read_u64()?;
-        let last_key_len = cursor.read_u32()? as usize;
-        let last_key = cursor.read_bytes(last_key_len)?.to_vec();
-        let out_count = cursor.read_u32()? as usize;
+        let phase = CheckpointPhase::decode(cursor.read_u8().map_err(lmdb_err_to_migration_err)?)?;
+        let lossy_consent_verified = cursor.read_bool().map_err(lmdb_err_to_migration_err)?;
+        let dropped_any = cursor.read_bool().map_err(lmdb_err_to_migration_err)?;
+        let records_in = cursor.read_u64().map_err(lmdb_err_to_migration_err)?;
+        let records_out = cursor.read_u64().map_err(lmdb_err_to_migration_err)?;
+        let batch_index = cursor.read_u64().map_err(lmdb_err_to_migration_err)?;
+        let series_idx = cursor.read_u64().map_err(lmdb_err_to_migration_err)?;
+        let last_key_len = cursor.read_u32().map_err(lmdb_err_to_migration_err)? as usize;
+        let last_key = cursor
+            .read_bytes(last_key_len)
+            .map_err(lmdb_err_to_migration_err)?
+            .to_vec();
+        let out_count = cursor.read_u32().map_err(lmdb_err_to_migration_err)? as usize;
         let mut output_series_keys = BTreeSet::new();
         for _ in 0..out_count {
-            let key_len = cursor.read_u32()? as usize;
-            let key_bytes = cursor.read_bytes(key_len)?;
+            let key_len = cursor.read_u32().map_err(lmdb_err_to_migration_err)? as usize;
+            let key_bytes = cursor
+                .read_bytes(key_len)
+                .map_err(lmdb_err_to_migration_err)?;
             let key = std::str::from_utf8(key_bytes).map_err(|err| {
                 MigrationError::Validation(format!("checkpoint series_key is not utf8: {err}"))
             })?;
@@ -2025,56 +2301,6 @@ impl MigrationCheckpoint {
             lossy_consent_verified,
             dropped_any,
         })
-    }
-}
-
-struct ByteCursor<'a> {
-    raw: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteCursor<'a> {
-    fn new(raw: &'a [u8]) -> Self {
-        Self { raw, pos: 0 }
-    }
-
-    fn is_eof(&self) -> bool {
-        self.pos == self.raw.len()
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], MigrationError> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
-        let slice = self
-            .raw
-            .get(self.pos..end)
-            .ok_or_else(|| MigrationError::Validation("checkpoint truncated".to_string()))?;
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, MigrationError> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_bool(&mut self) -> Result<bool, MigrationError> {
-        match self.read_u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            other => Err(MigrationError::Validation(format!(
-                "invalid boolean byte {other} in migration checkpoint"
-            ))),
-        }
-    }
-
-    fn read_u32(&mut self) -> Result<u32, MigrationError> {
-        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, MigrationError> {
-        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
     }
 }
 
@@ -2150,15 +2376,42 @@ fn verify_lossy_consent(
 fn apply_plan(
     input: MigrationInput<'_>,
     plan: &[MigrationStep],
-    step_batches: &mut [Vec<MigrationOutputRecord>],
-) -> Result<(Vec<MigrationOutputRecord>, bool), MigrationError> {
-    let mut current = vec![MigrationOutputRecord {
-        series_key: input.series_key.to_string(),
-        timestamp: input.timestamp,
-        plain: input.plain.to_vec(),
-    }];
+    intermediate_batches: &mut [Vec<MigrationOutputRecord>],
+    final_batch: &mut Vec<MigrationOutputRecord>,
+) -> Result<(Range<usize>, bool), MigrationError> {
+    let Some((last_step, init_steps)) = plan.split_last() else {
+        let start = final_batch.len();
+        final_batch.push(MigrationOutputRecord {
+            series_key: input.series_key.to_string(),
+            timestamp: input.timestamp,
+            plain: input.plain.to_vec(),
+        });
+        return Ok((start..final_batch.len(), false));
+    };
+
+    if init_steps.is_empty() {
+        let start = final_batch.len();
+        let mut sink = MigrationOutSink::new(final_batch);
+        (last_step.migrate)(input, &mut sink)?;
+        let dropped = final_batch.len() == start;
+        return Ok((start..final_batch.len(), dropped));
+    }
+
     let mut dropped = false;
-    for (step, step_batch) in plan.iter().zip(step_batches.iter_mut()) {
+    let mut current = Vec::new();
+    {
+        let mut sink = MigrationOutSink::new(&mut current);
+        (init_steps[0].migrate)(input, &mut sink)?;
+    }
+    if current.is_empty() {
+        dropped = true;
+    }
+    intermediate_batches[0].extend(current.iter().cloned());
+
+    for (step, step_batch) in init_steps[1..]
+        .iter()
+        .zip(intermediate_batches[1..].iter_mut())
+    {
         let mut next = Vec::new();
         for record in &current {
             let before = next.len();
@@ -2181,20 +2434,45 @@ fn apply_plan(
         step_batch.extend(next.iter().cloned());
         current = next;
     }
-    if current.is_empty() {
+
+    let start = final_batch.len();
+    for record in &current {
+        let before = final_batch.len();
+        let mut sink = MigrationOutSink::new(final_batch);
+        (last_step.migrate)(
+            MigrationInput {
+                series_key: record.series_key.as_str(),
+                timestamp: record.timestamp,
+                plain: record.plain.as_slice(),
+            },
+            &mut sink,
+        )?;
+        if final_batch.len() == before {
+            dropped = true;
+        }
+    }
+    let emitted = final_batch.len() - start;
+    if (!current.is_empty() && emitted < current.len()) || emitted == 0 {
         dropped = true;
     }
-    Ok((current, dropped))
+    Ok((start..final_batch.len(), dropped))
 }
 
 fn validate_steps(
     plan: &[MigrationStep],
-    step_batches: &[Vec<MigrationOutputRecord>],
+    intermediate_batches: &[Vec<MigrationOutputRecord>],
+    final_batch: &[MigrationOutputRecord],
 ) -> Result<(), MigrationError> {
-    for (step, batch) in plan.iter().zip(step_batches.iter()) {
+    let Some((last_step, init_steps)) = plan.split_last() else {
+        return Ok(());
+    };
+    for (step, batch) in init_steps.iter().zip(intermediate_batches.iter()) {
         if !batch.is_empty() {
             (step.validate_batch)(batch)?;
         }
+    }
+    if !final_batch.is_empty() {
+        (last_step.validate_batch)(final_batch)?;
     }
     Ok(())
 }
@@ -2365,8 +2643,6 @@ fn open_payload_db(
         .map_err(heed_err(|| format!("failed to open database {db_name}")))?
         .ok_or_else(|| MigrationError::Validation(format!("database {db_name} not found")))
 }
-
-type SeriesDictionary = (BTreeMap<String, u64>, BTreeMap<u64, String>);
 
 fn db_entry_count(
     rtxn: &RoTxn<'_>,
@@ -2920,29 +3196,24 @@ fn required_journal_path_normalized(canonical_source: &Path) -> Result<PathBuf, 
     })
 }
 
-#[cfg(test)]
-fn required_journal_path(source_dir: &Path) -> Result<PathBuf, MigrationError> {
-    let canonical = normalize_path(source_dir)?;
-    required_journal_path_normalized(&canonical)
-}
-
-fn acquire_migration_lock_normalized(canonical_source: &Path) -> Result<File, MigrationError> {
+fn acquire_migration_lock_normalized(
+    canonical_source: &Path,
+    exclusive: bool,
+) -> Result<File, MigrationError> {
     let lock_path = migration_lock_path(canonical_source).ok_or_else(|| {
         MigrationError::Validation(format!(
             "source dir {} must have a final path component",
             canonical_source.display()
         ))
     })?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(io_err(|| {
-            format!("failed to open migration lock {}", lock_path.display())
-        }))?;
-    match file.try_lock() {
+    let file = open_regular_file_rw_create_nofollow(&lock_path, "migration lock")
+        .map_err(lmdb_err_to_migration_err)?;
+    let lock_res = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match lock_res {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(MigrationError::Locked(lock_path)),
         Err(TryLockError::Error(source)) => Err(MigrationError::Io {
@@ -3167,7 +3438,7 @@ fn verify_env_integrity_in_txn(
     if stat_entries != records_out {
         verify_all_keys_in_txn(rtxn, db, &i2s)?;
         return Err(MigrationError::Validation(format!(
-            "{label} total records_out mismatch: manifest={}, {actual_label}={stat_entries}",
+            "{label} total records_out mismatch: visited={records_out} across output_series_keys, {actual_label}_entries={stat_entries} (manifest={})",
             manifest.records_out
         )));
     }
@@ -3537,25 +3808,25 @@ fn write_manifest_bytes_to_shadow(
     body: &[u8],
     max_bytes: usize,
 ) -> Result<(), MigrationError> {
-    const SEP: &[u8] = b"\n---\n";
-    if body.len() > max_bytes || body.len().saturating_add(SEP.len()) > max_bytes {
+    if body.len() > max_bytes || body.len().saturating_add(MANIFEST_HISTORY_SEP.len()) > max_bytes {
         return Err(MigrationError::Validation(format!(
             "migration manifest exceeds maximum control file size ({} + {} > {max_bytes} bytes)",
             body.len(),
-            SEP.len()
+            MANIFEST_HISTORY_SEP.len()
         )));
     }
     write_atomic(&shadow_dir.join(MANIFEST_FILE), body)?;
 
     let source_history_path = source_dir.join(MANIFEST_HISTORY_FILE);
     let existing_history = read_bounded_manifest_history(&source_history_path)?;
-    let max_kept = max_bytes - body.len() - SEP.len();
+    let max_kept = max_bytes - body.len() - MANIFEST_HISTORY_SEP.len();
     let start = trim_history_tail_offset(&existing_history, max_kept);
     let kept = &existing_history[start..];
-    let mut history_bytes = Vec::with_capacity(kept.len() + body.len() + SEP.len());
+    let mut history_bytes =
+        Vec::with_capacity(kept.len() + body.len() + MANIFEST_HISTORY_SEP.len());
     history_bytes.extend_from_slice(kept);
     history_bytes.extend_from_slice(body);
-    history_bytes.extend_from_slice(SEP);
+    history_bytes.extend_from_slice(MANIFEST_HISTORY_SEP);
     write_atomic(&shadow_dir.join(MANIFEST_HISTORY_FILE), &history_bytes)
 }
 
@@ -3564,60 +3835,7 @@ fn open_bounded_regular_file(
     label: &str,
     allow_missing: bool,
 ) -> Result<Option<(File, u64)>, MigrationError> {
-    let sym_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(source) => {
-            return Err(MigrationError::Io {
-                context: format!("failed to stat {label} {}", path.display()),
-                source,
-            });
-        }
-    };
-    if !sym_meta.file_type().is_file() {
-        return Err(MigrationError::Validation(format!(
-            "{label} {} is not a regular file",
-            path.display()
-        )));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(MigrationError::Validation(format!(
-                "{label} {} is not a regular file",
-                path.display()
-            )));
-        }
-        Err(source) => {
-            return Err(MigrationError::Io {
-                context: format!("failed to read {label} {}", path.display()),
-                source,
-            });
-        }
-    };
-    let meta = file.metadata().map_err(io_err(|| {
-        format!("failed to stat {label} {}", path.display())
-    }))?;
-    if !meta.file_type().is_file() {
-        return Err(MigrationError::Validation(format!(
-            "{label} {} is not a regular file",
-            path.display()
-        )));
-    }
-    Ok(Some((file, meta.len())))
+    open_regular_file_nofollow(path, label, allow_missing).map_err(lmdb_err_to_migration_err)
 }
 
 fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError> {
@@ -3661,11 +3879,13 @@ fn read_bounded_manifest_history(path: &Path) -> Result<Vec<u8>, MigrationError>
 }
 
 fn trim_history_tail_offset(buf: &[u8], max_kept: usize) -> usize {
-    const SEP: &[u8] = b"\n---\n";
     let mut start = 0usize;
     while buf.len() - start > max_kept {
-        if let Some(rel) = buf[start..].windows(SEP.len()).position(|w| w == SEP) {
-            start += rel + SEP.len();
+        if let Some(rel) = buf[start..]
+            .windows(MANIFEST_HISTORY_SEP.len())
+            .position(|w| w == MANIFEST_HISTORY_SEP)
+        {
+            start += rel + MANIFEST_HISTORY_SEP.len();
         } else {
             return buf.len();
         }
@@ -3674,22 +3894,24 @@ fn trim_history_tail_offset(buf: &[u8], max_kept: usize) -> usize {
 }
 
 fn trim_history_tail(buf: &[u8]) -> Vec<u8> {
-    const SEP: &[u8] = b"\n---\n";
-    if let Some(pos) = buf.windows(SEP.len()).position(|w| w == SEP) {
-        buf[pos + SEP.len()..].to_vec()
-    } else {
-        Vec::new()
-    }
+    let start = trim_history_tail_offset(buf, buf.len().saturating_sub(1));
+    buf[start..].to_vec()
 }
 
 fn manifest_hash(manifest: &MigrationManifest) -> Result<[u8; 32], MigrationError> {
-    let mut clone = manifest.clone();
-    clone.manifest_hash = [0; 32];
-    clone.auth_tag = ManifestAuthTag(Vec::new());
-    Ok(*blake3::hash(manifest_text(&clone)?.as_bytes()).as_bytes())
+    let text = manifest_text_with(manifest, &[0; 32], &[])?;
+    Ok(*blake3::hash(text.as_bytes()).as_bytes())
 }
 
 fn manifest_text(manifest: &MigrationManifest) -> Result<String, MigrationError> {
+    manifest_text_with(manifest, &manifest.manifest_hash, &manifest.auth_tag.0)
+}
+
+fn manifest_text_with(
+    manifest: &MigrationManifest,
+    hash_bytes: &[u8; 32],
+    auth_tag: &[u8],
+) -> Result<String, MigrationError> {
     Ok(format!(
         "source_epoch={}\ntarget_epoch={}\nsource_path={}\ndatabase_name={}\nseries_keys={}\noutput_series_keys={}\nrecords_in={}\nrecords_out={}\nlossy={}\nsource_fingerprint={}\ncodec_in_fingerprint={}\ncodec_out_fingerprint={}\nmanifest_hash={}\nauth_tag={}\n",
         manifest.source_epoch,
@@ -3704,8 +3926,8 @@ fn manifest_text(manifest: &MigrationManifest) -> Result<String, MigrationError>
         hex_lower(&manifest.source_fingerprint),
         hex_lower(&manifest.codec_in_fingerprint),
         hex_lower(&manifest.codec_out_fingerprint),
-        hex_lower(&manifest.manifest_hash),
-        hex_lower(&manifest.auth_tag.0),
+        hex_lower(hash_bytes),
+        hex_lower(auth_tag),
     ))
 }
 
@@ -4256,7 +4478,10 @@ mod tests {
             fs::read(backup_dir.join("marker")).expect("previous backup restored"),
             b"keep-me"
         );
-        let journal = required_journal_path(&source_dir).expect("journal path");
+        let journal = required_journal_path_normalized(
+            &normalize_path(&source_dir).expect("normalize source"),
+        )
+        .expect("journal path");
         assert!(
             fs::symlink_metadata(&journal).is_err(),
             "cutover journal must be removed after clean rollback"
@@ -4713,5 +4938,126 @@ mod tests {
             matches!(err, MigrationError::Validation(ref msg) if msg.contains("duplicate")),
             "expected duplicate validation error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn manifest_size_budget_matches_lower_bound_and_fails_fast() {
+        let source_path = Path::new("/tmp/live");
+        let selected = ["alpha", "beta%1,2=3"];
+        let mut budget = ManifestSizeBudget::new(1, 2, source_path, "ts", &selected, 1024)
+            .expect("initial budget fits");
+        budget
+            .add_output_series_key("out-a")
+            .expect("first output key fits");
+        budget
+            .add_output_series_key("out-b,x=y")
+            .expect("second output key fits");
+
+        let manifest = MigrationManifest {
+            source_epoch: 1,
+            target_epoch: 2,
+            source_path: source_path.to_path_buf(),
+            database_name: "ts".to_string(),
+            series_keys: selected.iter().map(|s| (*s).to_string()).collect(),
+            output_series_keys: vec!["out-a".to_string(), "out-b,x=y".to_string()],
+            records_in: 0,
+            records_out: 0,
+            lossy: true,
+            source_fingerprint: [0; 32],
+            codec_in_fingerprint: [0; 32],
+            codec_out_fingerprint: [0; 32],
+            manifest_hash: [0; 32],
+            auth_tag: ManifestAuthTag(Vec::new()),
+        };
+        let actual_len = manifest_text(&manifest).expect("manifest text").len();
+        assert_eq!(
+            budget.min_manifest_bytes(),
+            actual_len,
+            "ManifestSizeBudget lower bound must match minimal serialized manifest exactly"
+        );
+
+        let err = budget
+            .add_output_series_key(&"k".repeat(700))
+            .expect_err("exceeding max_bytes must fail fast");
+        assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+
+        // Initial budget rejects oversized selected_series_keys upfront.
+        let huge = "s".repeat(1024);
+        let init_err = ManifestSizeBudget::new(1, 2, source_path, "ts", &[huge.as_str()], 512)
+            .expect_err("oversized selected series_keys must fail upfront");
+        assert!(
+            matches!(init_err, MigrationError::Validation(_)),
+            "{init_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_lock_enforces_0600_and_rejects_fifo_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "shared-lmdb-lock-hardening-{}-{}",
+            std::process::id(),
+            STAGING_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _guard = RemoveDirGuard(root.clone());
+        fs::create_dir_all(&root).expect("create root");
+
+        // Fresh lockfile must be created with mode 0o600 (no group/other bits).
+        let fresh_src = root.join("fresh_src");
+        fs::create_dir(&fresh_src).expect("create fresh_src");
+        let lock_file = acquire_migration_lock_normalized(&fresh_src, true).expect("acquire lock");
+        let lock_path = migration_lock_path(&fresh_src).expect("lock path");
+        let mode = fs::symlink_metadata(&lock_path)
+            .expect("stat lock")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "lockfile mode must be 0o600, got {mode:04o}");
+        drop(lock_file);
+
+        // FIFO at lock path must fail immediately without blocking.
+        let fifo_src = root.join("fifo_src");
+        fs::create_dir(&fifo_src).expect("create fifo_src");
+        let fifo_lock = migration_lock_path(&fifo_src).expect("fifo lock path");
+        let c_fifo =
+            std::ffi::CString::new(fifo_lock.as_os_str().as_encoded_bytes()).expect("cstr");
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        for exclusive in [true, false] {
+            let err = acquire_migration_lock_normalized(&fifo_src, exclusive)
+                .expect_err("FIFO lockfile must be rejected");
+            assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+        }
+
+        // Live symlink at lock path must fail closed.
+        let live_sym_src = root.join("live_sym_src");
+        fs::create_dir(&live_sym_src).expect("create live_sym_src");
+        let target_file = root.join("target_lock");
+        fs::write(&target_file, b"").expect("write target");
+        let live_sym_lock = migration_lock_path(&live_sym_src).expect("live sym lock path");
+        std::os::unix::fs::symlink(&target_file, &live_sym_lock).expect("symlink live");
+        for exclusive in [true, false] {
+            let err = acquire_migration_lock_normalized(&live_sym_src, exclusive)
+                .expect_err("live symlink lockfile must be rejected");
+            assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+        }
+
+        // Dangling symlink at lock path must fail closed without creating target.
+        let dangling_src = root.join("dangling_src");
+        fs::create_dir(&dangling_src).expect("create dangling_src");
+        let nonexistent_target = root.join("must_not_be_created");
+        let dangling_lock = migration_lock_path(&dangling_src).expect("dangling lock path");
+        std::os::unix::fs::symlink(&nonexistent_target, &dangling_lock).expect("symlink dangling");
+        for exclusive in [true, false] {
+            let err = acquire_migration_lock_normalized(&dangling_src, exclusive)
+                .expect_err("dangling symlink lockfile must be rejected");
+            assert!(matches!(err, MigrationError::Validation(_)), "{err:?}");
+            assert!(
+                !nonexistent_target.exists(),
+                "dangling symlink target must never be created"
+            );
+        }
     }
 }

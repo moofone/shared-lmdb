@@ -1,5 +1,13 @@
 #![cfg(feature = "migrations")]
 
+mod common;
+
+use common::{
+    encode_i2s_key as i2s_meta_key, encode_ni2_key as ni2_meta_key, encode_s2i_key as s2i_meta_key,
+    encode_sample_key_16 as sample_key_16, encode_sc3_key as sc3_meta_key, encode_sm2_key,
+    read_db_id,
+};
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +21,8 @@ use shared_lmdb::migrations::{
     compute_source_fingerprint, recover_interrupted_migration, verify_migration_artifacts,
 };
 use shared_lmdb::{
-    LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME, RotationPolicy, StoreConfig,
+    LmdbMultiDbStore, LmdbTimeseriesStore, MAX_SERIES_KEY_BYTES, META_DB_NAME, MultiDbStoreConfig,
+    RotationPolicy, StoreConfig,
 };
 
 #[cfg(feature = "migrations-test")]
@@ -1329,7 +1338,7 @@ fn verify_migration_artifacts_rejects_extra_unmanifested_rows_and_wrong_meta_epo
             .open_database::<heed::types::Bytes, heed::types::Bytes>(&wtxn, Some(META_DB_NAME))
             .expect("open meta")
             .expect("meta db");
-        let key = [b"sm2:".as_slice(), b"ts".as_slice()].concat();
+        let key = encode_sm2_key("ts");
         let mut raw = meta_db
             .get(&wtxn, key.as_slice())
             .expect("get")
@@ -3178,60 +3187,6 @@ fn run_closing_store_closes_live_handle_before_promoting_shadow() {
 // Adversarial & Non-Happy-Path Tests for 16-Byte Dictionary-Interned Engine
 // ============================================================================
 
-fn read_db_id(env: &heed::Env<heed::WithoutTls>, db_name: &str) -> u32 {
-    let rtxn = env.read_txn().expect("rtxn");
-    let meta_db = env
-        .open_database::<heed::types::Bytes, heed::types::Bytes>(&rtxn, Some(META_DB_NAME))
-        .expect("open meta")
-        .expect("meta db");
-    let key = [b"sm2:".as_slice(), db_name.as_bytes()].concat();
-    let raw = meta_db
-        .get(&rtxn, key.as_slice())
-        .expect("get")
-        .expect("sm2");
-    assert_eq!(raw.len(), 20);
-    u32::from_le_bytes(raw[8..12].try_into().unwrap())
-}
-
-fn s2i_meta_key(db_id: u32, series_key: &str) -> Vec<u8> {
-    [
-        b"s2i:".as_slice(),
-        &db_id.to_be_bytes(),
-        series_key.as_bytes(),
-    ]
-    .concat()
-}
-
-fn i2s_meta_key(db_id: u32, series_id: u64) -> [u8; 16] {
-    let mut key = [0_u8; 16];
-    key[0..4].copy_from_slice(b"i2s:");
-    key[4..8].copy_from_slice(&db_id.to_be_bytes());
-    key[8..16].copy_from_slice(&series_id.to_be_bytes());
-    key
-}
-
-fn sc3_meta_key(db_id: u32, series_id: u64) -> [u8; 16] {
-    let mut key = [0_u8; 16];
-    key[0..4].copy_from_slice(b"sc3:");
-    key[4..8].copy_from_slice(&db_id.to_be_bytes());
-    key[8..16].copy_from_slice(&series_id.to_be_bytes());
-    key
-}
-
-fn ni2_meta_key(db_id: u32) -> [u8; 8] {
-    let mut key = [0_u8; 8];
-    key[0..4].copy_from_slice(b"ni2:");
-    key[4..8].copy_from_slice(&db_id.to_be_bytes());
-    key
-}
-
-fn sample_key_16(series_id: u64, ts: u64) -> [u8; 16] {
-    let mut key = [0_u8; 16];
-    key[0..8].copy_from_slice(&series_id.to_be_bytes());
-    key[8..16].copy_from_slice(&ts.to_be_bytes());
-    key
-}
-
 fn assert_all_entrypoints_fail_validation(
     store: &LmdbTimeseriesStore,
     paths: &TestPaths,
@@ -4778,4 +4733,400 @@ fn recover_interrupted_migration_handles_dangling_source_symlink_roll_forward_an
             "expected Validation for symlink cycle, got {err:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_lockfile_rejects_fifo_and_symlinks_and_enforces_0600_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    // Newly created `.migration.lock` on Unix must have mode 0o600.
+    {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let _ = std::fs::remove_file(paths.lock());
+        let store = open_store(&paths.live);
+        make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .dry_run()
+        .expect("dry_run creates lockfile");
+        let mode = std::fs::symlink_metadata(paths.lock())
+            .expect("stat lockfile")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "lockfile mode must be 0o600, got {mode:04o}");
+    }
+
+    // FIFO, live symlink, and dangling symlink at `.live.migration.lock` must fail closed
+    // immediately without hanging in MigrationRunner and recover_interrupted_migration.
+    for kind in ["fifo", "live_symlink", "dangling_symlink"] {
+        let paths = TestPaths::new();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        let store = open_store(&paths.live);
+        let lock_path = paths.lock();
+        let _ = std::fs::remove_file(&lock_path);
+        let dangling_target = paths.dir.path().join("must_never_exist");
+        match kind {
+            "fifo" => {
+                let c_path =
+                    std::ffi::CString::new(lock_path.as_os_str().as_encoded_bytes()).expect("cstr");
+                let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+                assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            }
+            "live_symlink" => {
+                let target = paths.dir.path().join("real_lock_target");
+                std::fs::write(&target, b"").expect("write target");
+                std::os::unix::fs::symlink(&target, &lock_path).expect("symlink live");
+            }
+            "dangling_symlink" => {
+                std::os::unix::fs::symlink(&dangling_target, &lock_path).expect("symlink dangling");
+            }
+            _ => unreachable!(),
+        }
+
+        let dry_err = make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .dry_run()
+        .expect_err("non-regular lockfile must fail dry_run");
+        assert!(
+            matches!(dry_err, MigrationError::Validation(_)),
+            "kind={kind}: expected Validation on dry_run, got {dry_err:?}"
+        );
+
+        let rec_err =
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("non-regular lockfile must fail recovery");
+        assert!(
+            matches!(rec_err, MigrationError::Validation(_)),
+            "kind={kind}: expected Validation on recovery, got {rec_err:?}"
+        );
+
+        let commit_err = run_closing(
+            &registry,
+            store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .expect_err("non-regular lockfile must fail commit");
+        assert!(
+            matches!(commit_err, MigrationError::Validation(_)),
+            "kind={kind}: expected Validation on commit, got {commit_err:?}"
+        );
+
+        if kind == "dangling_symlink" {
+            assert!(
+                !dangling_target.exists(),
+                "dangling symlink target must not be created"
+            );
+        }
+    }
+}
+
+#[test]
+fn dry_run_acquires_shared_lock_allowing_concurrent_store_opens_while_blocking_commit() {
+    struct SharedLockProbeSink {
+        lock_path: PathBuf,
+        live_dir: PathBuf,
+        shadow_dir: PathBuf,
+        backup_dir: PathBuf,
+        probed: AtomicBool,
+    }
+
+    impl ProgressSink for SharedLockProbeSink {
+        fn on_event(&self, event: ProgressEvent<'_>) {
+            if matches!(event, ProgressEvent::Started { .. }) {
+                let lock_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.lock_path)
+                    .expect("open lock during dry_run");
+                // Exclusive lock must fail with WouldBlock while dry_run holds shared lock.
+                assert!(
+                    matches!(lock_file.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    "dry_run must block exclusive lock acquisition"
+                );
+                // Shared lock must succeed concurrently while dry_run holds shared lock.
+                lock_file
+                    .try_lock_shared()
+                    .expect("shared lock must succeed alongside active dry_run");
+                drop(lock_file);
+
+                // Recovery requires an exclusive lock and must see Locked during dry_run.
+                let codec = AadRecordingCodec::default();
+                let auth = TestManifestAuth::default();
+                let rec_err = recover_interrupted_migration(
+                    &self.live_dir,
+                    &self.shadow_dir,
+                    &self.backup_dir,
+                    &codec,
+                    &auth,
+                )
+                .expect_err("recovery must be blocked while dry_run holds shared lock");
+                assert!(matches!(rec_err, MigrationError::Locked(_)), "{rec_err:?}");
+
+                self.probed.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let store = open_store(&paths.live);
+    let sink = SharedLockProbeSink {
+        lock_path: paths.lock(),
+        live_dir: paths.live.clone(),
+        shadow_dir: paths.shadow.clone(),
+        backup_dir: paths.backup.clone(),
+        probed: AtomicBool::new(false),
+    };
+    let mut runner = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    );
+    runner.progress = Some(&sink);
+    runner.dry_run().expect("dry_run succeeds");
+    assert!(
+        sink.probed.load(Ordering::Acquire),
+        "SharedLockProbeSink must have observed ProgressEvent::Started"
+    );
+    store.prepare_for_closing().wait();
+
+    // Hold a shared lock on `.live.migration.lock` (matching dry_run) and verify live
+    // store opens (LmdbTimeseriesStore::open, LmdbMultiDbStore::open, open_existing_read_only)
+    // all succeed concurrently while an exclusive Commit migration still returns Locked.
+    let shared_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(paths.lock())
+        .expect("open lock");
+    shared_lock.try_lock_shared().expect("acquire shared lock");
+
+    let ts_store = open_store(&paths.live);
+    assert_eq!(
+        ts_store
+            .load_from("auth", 0)
+            .expect("load under shared lock"),
+        vec![(1_u64, b"alice".to_vec())]
+    );
+    let commit_err = run_closing(
+        &registry,
+        ts_store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .expect_err("commit migration must fail with Locked while shared dry_run lock is held");
+    assert!(
+        matches!(commit_err, MigrationError::Locked(_)),
+        "expected Locked on commit, got {commit_err:?}"
+    );
+
+    let multi_rw = LmdbMultiDbStore::open(
+        &paths.live,
+        MultiDbStoreConfig::new(["ts"]),
+        "shared-lock-multi-rw",
+    )
+    .expect("LmdbMultiDbStore::open must succeed under shared dry_run lock");
+    multi_rw.prepare_for_closing().wait();
+
+    let multi_ro = LmdbMultiDbStore::open_existing_read_only(
+        &paths.live,
+        MultiDbStoreConfig::new(["ts"]).with_on_disk_map_size(),
+        "shared-lock-multi-ro",
+    )
+    .expect("LmdbMultiDbStore::open_existing_read_only must succeed under shared dry_run lock");
+    multi_ro.prepare_for_closing().wait();
+}
+
+static COUNTING_TRANSFORM_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct CountingV1ToV2;
+
+impl Migration for CountingV1ToV2 {
+    const FROM: u32 = 1;
+    const TO: u32 = 2;
+
+    fn migrate(
+        input: MigrationInput<'_>,
+        out: &mut MigrationOutSink<'_>,
+    ) -> Result<(), MigrationError> {
+        COUNTING_TRANSFORM_CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut next = b"v2:".to_vec();
+        next.extend_from_slice(input.plain);
+        out.push_same_key(input, next);
+        Ok(())
+    }
+}
+
+#[test]
+fn commit_with_incomplete_series_keys_fails_before_dry_run_preflight_and_transform() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<CountingV1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[
+            ("auth", vec![(1_u64, b"alice".as_slice())]),
+            ("billing", vec![(2_u64, b"bob".as_slice())]),
+        ],
+        1,
+    );
+    let store = open_store(&paths.live);
+
+    let before_calls = COUNTING_TRANSFORM_CALLS.load(Ordering::Relaxed);
+    let mut policy = run_policy();
+    policy.validate_with_dry_run_first = true;
+
+    let err = run_closing(
+        &registry,
+        store,
+        &paths,
+        &["auth"], // omits "billing"
+        1,
+        2,
+        &codec,
+        &auth,
+        policy,
+    )
+    .expect_err("incomplete series_keys on commit must fail immediately");
+    assert!(
+        matches!(err, MigrationError::Validation(ref msg) if msg.contains("commit migrations must include every source record")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        COUNTING_TRANSFORM_CALLS.load(Ordering::Relaxed),
+        before_calls,
+        "incomplete commit must fail before invoking dry-run preflight or migration transform"
+    );
+    assert!(
+        codec.seen().is_empty(),
+        "incomplete commit must fail before decoding any source rows"
+    );
+}
+
+static FANOUT_TRANSFORM_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+struct FanoutHugeManifestKeys;
+
+impl Migration for FanoutHugeManifestKeys {
+    const FROM: u32 = 1;
+    const TO: u32 = 2;
+
+    fn migrate(
+        input: MigrationInput<'_>,
+        out: &mut MigrationOutSink<'_>,
+    ) -> Result<(), MigrationError> {
+        FANOUT_TRANSFORM_CALLS.fetch_add(1, Ordering::Relaxed);
+        let pad = "k".repeat(480);
+        for idx in 0..1_000_u64 {
+            let dest_key = format!("s{:04}_{:04}_{pad}", input.timestamp, idx);
+            out.push(dest_key, input.timestamp, input.plain);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn incremental_manifest_budget_fails_fast_during_build_before_shadow_validation() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<FanoutHugeManifestKeys>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let rows: Vec<(u64, &[u8])> = (0_u64..40).map(|ts| (ts, b"x".as_slice())).collect();
+    seed_store_at_epoch(&paths.live, &[("fanout", rows)], 1);
+    let store = open_store(&paths.live);
+
+    let before_calls = FANOUT_TRANSFORM_CALLS.load(Ordering::Relaxed);
+    let mut policy = run_policy();
+    policy.validate_with_dry_run_first = false;
+    policy.batch_size = 5;
+    policy.target_map_size = Some(64 * 1024 * 1024);
+
+    let err = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["fanout"],
+        1,
+        2,
+        &codec,
+        &auth,
+        policy,
+    )
+    .dry_run()
+    .expect_err("oversized distinct output_series_keys must fail fast during build");
+    assert!(
+        matches!(err, MigrationError::Validation(ref msg) if msg.contains("exceeds maximum control file size")),
+        "unexpected error: {err:?}"
+    );
+    let calls = FANOUT_TRANSFORM_CALLS.load(Ordering::Relaxed) - before_calls;
+    assert!(
+        calls < 40,
+        "expected fast-fail before scanning all 40 source rows, saw {calls} transform calls"
+    );
+    let target_decodes = codec
+        .seen()
+        .into_iter()
+        .filter(|(_, _, _, epoch, op)| *epoch == 2 && *op == "decode")
+        .count();
+    assert_eq!(
+        target_decodes, 0,
+        "manifest budget failure must abort before validate_shadow_payloads runs"
+    );
 }

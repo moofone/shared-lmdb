@@ -1,5 +1,9 @@
 #![cfg(feature = "postgres-sync")]
 
+mod common;
+
+use common::{I2S_PREFIX, NI2_PREFIX, S2I_PREFIX};
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,15 +150,15 @@ fn inspect_meta_dictionary(store: &LmdbTimeseriesStore) -> DictMetaSnapshot {
     let mut ni2 = Vec::new();
     for entry in meta_db.iter(&rtxn).expect("iter meta db") {
         let (k, v) = entry.expect("meta entry");
-        if k.starts_with(b"s2i:") {
+        if k.starts_with(S2I_PREFIX) {
             let key = std::str::from_utf8(&k[8..]).expect("utf8 s2i key");
             let id = u64::from_be_bytes(v.try_into().expect("8-byte s2i value"));
             assert!(s2i.insert(key.to_string(), id).is_none());
-        } else if k.starts_with(b"i2s:") {
+        } else if k.starts_with(I2S_PREFIX) {
             let id = u64::from_be_bytes(k[8..16].try_into().expect("8-byte i2s id"));
             let key = std::str::from_utf8(v).expect("utf8 i2s value");
             assert!(i2s.insert(id, key.to_string()).is_none());
-        } else if k.starts_with(b"ni2:") {
+        } else if k.starts_with(NI2_PREFIX) {
             let db_id = u32::from_be_bytes(k[4..8].try_into().expect("4-byte db_id"));
             let next_id = u64::from_le_bytes(v.try_into().expect("8-byte ni2 value"));
             ni2.push((db_id, next_id));
