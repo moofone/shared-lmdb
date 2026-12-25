@@ -1800,3 +1800,292 @@ fn fetch_after_fails_closed_on_empty_log_missing_tail_and_orphan_records() {
         FetchOutcome::Batch(shared_lmdb::replication::CommittedBatch::empty())
     );
 }
+
+#[test]
+fn snapshot_install_tombstones_pending_staged_entries_and_blocks_equivocation() {
+    use shared_lmdb::replication::{
+        CommittedBatch, CommittedRecord, PreparedRecord, SyncWatermark, compute_record_hash,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store_with_snap_db(dir.path());
+    store
+        .store()
+        .write_transaction(|txn| txn.put(SNAP_DB, b"snap_k", b"snap_v"))
+        .unwrap();
+
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    // Commit index 1 at epoch 2 so passive watermark is (epoch=2, index=1, h1).
+    let h1 = compute_record_hash(2, 1, [0; 32], 1, b"rec1");
+    let rec1 = CommittedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: h1,
+        writer_replica_id: 1,
+        payload: b"rec1".to_vec(),
+        proof: CommitProof::local_only(2, 1, h1),
+    };
+    let wm1 = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: h1,
+    };
+    store
+        .apply_committed_batch_atomic(
+            &mut passive,
+            &CommittedBatch {
+                records: vec![rec1],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, _| txn.put(KV_DB, b"k1", b"v1"),
+        )
+        .unwrap();
+
+    // Stage prep_2a = (epoch=2, index=2, h2a) and durably ack it.
+    let h2a = compute_record_hash(2, 2, h1, 1, b"payload_2a");
+    let prep_2a = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: h1,
+        record_hash: h2a,
+        writer_replica_id: 1,
+        payload: b"payload_2a".to_vec(),
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_2a, None)
+        .expect("stage prep_2a");
+
+    // Snapshot install at (epoch=2, index=1, h1) MUST tombstone staged:2 as discarded:2=(2, h2a).
+    store
+        .install_snapshot_atomic(&mut passive, wm1, |txn| txn.put(KV_DB, b"k1", b"snap1"))
+        .expect("install snapshot at wm1");
+    assert_eq!(store.read_staged_prepared(2).unwrap(), None);
+
+    // Re-staging conflicting prep_2b = (epoch=2, index=2, h2b) MUST fail closed with ConflictingRecord.
+    let h2b = compute_record_hash(2, 2, h1, 1, b"payload_2b");
+    let prep_2b = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: h1,
+        record_hash: h2b,
+        writer_replica_id: 1,
+        payload: b"payload_2b".to_vec(),
+    };
+    let err = store
+        .stage_prepared_atomic(&passive, &prep_2b, None)
+        .expect_err("snapshot install must preserve same-epoch tombstone for staged:2");
+    assert!(
+        matches!(
+            err,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err:?}"
+    );
+
+    // Same check for install_snapshot_from_db_atomic:
+    // Re-stage identical prep_2a (allowed by tombstone), then install_snapshot_from_db_atomic at wm1.
+    store
+        .stage_prepared_atomic(&passive, &prep_2a, None)
+        .expect("re-stage identical prep_2a");
+    store
+        .install_snapshot_from_db_atomic(&mut passive, wm1, SNAP_DB, &[KV_DB], |txn, k, v| {
+            txn.put(KV_DB, k, v)
+        })
+        .expect("install snapshot from db at wm1");
+    assert_eq!(store.read_staged_prepared(2).unwrap(), None);
+    let err_db = store
+        .stage_prepared_atomic(&passive, &prep_2b, None)
+        .expect_err("install_snapshot_from_db_atomic must preserve same-epoch tombstone");
+    assert!(
+        matches!(
+            err_db,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err_db:?}"
+    );
+
+    // Strictly higher epoch (epoch=3, index=2) cleanly supersedes the tombstone.
+    let h2_e3 = compute_record_hash(3, 2, h1, 1, b"payload_2_e3");
+    let prep_2_e3 = PreparedRecord {
+        leader_epoch: 3,
+        index: 2,
+        previous_hash: h1,
+        record_hash: h2_e3,
+        writer_replica_id: 1,
+        payload: b"payload_2_e3".to_vec(),
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_2_e3, None)
+        .expect("higher epoch must supersede tombstone");
+}
+
+#[test]
+fn apply_committed_batch_rejects_same_epoch_conflict_against_staged_and_discarded() {
+    use shared_lmdb::replication::{
+        CommittedBatch, CommittedRecord, PreparedRecord, compute_record_hash,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    // Case 1: Conflicting record against active staged:1 at the same epoch.
+    let h1a = compute_record_hash(2, 1, [0; 32], 1, b"prep_a");
+    let prep_a = PreparedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: h1a,
+        writer_replica_id: 1,
+        payload: b"prep_a".to_vec(),
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_a, None)
+        .expect("stage prep_a");
+
+    let h1b = compute_record_hash(2, 1, [0; 32], 1, b"rec_b");
+    let rec_b = CommittedRecord {
+        leader_epoch: 2,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: h1b,
+        writer_replica_id: 1,
+        payload: b"rec_b".to_vec(),
+        proof: CommitProof::local_only(2, 1, h1b),
+    };
+    let err_staged = store
+        .apply_committed_batch_atomic(
+            &mut passive,
+            &CommittedBatch {
+                records: vec![rec_b.clone()],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, _| txn.put(KV_DB, b"k", b"bad"),
+        )
+        .expect_err("apply_committed_batch must reject same-epoch conflict with staged:1");
+    assert!(
+        matches!(
+            err_staged,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 1 })
+        ),
+        "expected ConflictingRecord {{ index: 1 }}, got {err_staged:?}"
+    );
+    assert_eq!(store.read(KV_DB, b"k").unwrap(), None);
+    assert_eq!(store.read_staged_prepared(1).unwrap(), Some(prep_a.clone()));
+    assert_eq!(store.watermark().unwrap().committed_index, 0);
+
+    // Case 2: Discard staged:1 into discarded:1; conflicting same-epoch batch MUST still fail.
+    assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+    let err_disc = store
+        .apply_committed_batch_atomic(
+            &mut passive,
+            &CommittedBatch {
+                records: vec![rec_b],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, _| txn.put(KV_DB, b"k", b"bad"),
+        )
+        .expect_err("apply_committed_batch must reject same-epoch conflict with discarded:1");
+    assert!(
+        matches!(
+            err_disc,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 1 })
+        ),
+        "expected ConflictingRecord {{ index: 1 }}, got {err_disc:?}"
+    );
+    assert_eq!(store.read(KV_DB, b"k").unwrap(), None);
+    assert_eq!(store.watermark().unwrap().committed_index, 0);
+
+    // Case 3: Strictly higher epoch (epoch=3) cleanly supersedes discarded:1.
+    let h1_e3 = compute_record_hash(3, 1, [0; 32], 1, b"rec_e3");
+    let rec_e3 = CommittedRecord {
+        leader_epoch: 3,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: h1_e3,
+        writer_replica_id: 1,
+        payload: b"rec_e3".to_vec(),
+        proof: CommitProof::local_only(3, 1, h1_e3),
+    };
+    store
+        .apply_committed_batch_atomic(
+            &mut passive,
+            &CommittedBatch {
+                records: vec![rec_e3],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, _| txn.put(KV_DB, b"k", b"ok_e3"),
+        )
+        .expect("higher epoch batch must supersede discarded tombstone");
+    assert_eq!(
+        store.read(KV_DB, b"k").unwrap().as_deref(),
+        Some(b"ok_e3".as_slice())
+    );
+}
+
+#[test]
+fn fetch_after_rejects_uncompacted_record_below_min_retained_index() {
+    use heed::types::Bytes;
+    use shared_lmdb::replication::SyncWatermark;
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+
+    for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        store
+            .execute_active_write(
+                &mut active,
+                encode_kv_payload(k.as_bytes(), v.as_bytes()),
+                |txn, p| {
+                    let (pk, pv) = decode_kv_payload(&p.payload);
+                    txn.put(KV_DB, pk, pv)
+                },
+            )
+            .unwrap();
+    }
+
+    let env = store.env();
+    let log_db = {
+        let rtxn = env.read_txn().unwrap();
+        env.open_database::<Bytes, Bytes>(&rtxn, Some(REPL_LOG_DB_NAME))
+            .unwrap()
+            .unwrap()
+    };
+    let rec1_raw = {
+        let rtxn = env.read_txn().unwrap();
+        log_db
+            .get(&rtxn, &1_u64.to_be_bytes())
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    };
+    assert_eq!(store.trim_log_before(2).unwrap(), 1);
+    assert_eq!(store.min_retained_index().unwrap(), 2);
+
+    // Re-insert valid committed record 1 below min_retained_index == 2.
+    {
+        let mut wtxn = env.write_txn().unwrap();
+        log_db
+            .put(&mut wtxn, &1_u64.to_be_bytes(), &rec1_raw)
+            .unwrap();
+        wtxn.commit().unwrap();
+    }
+
+    let err = store
+        .fetch_after(SyncWatermark::default(), 10)
+        .expect_err("uncompacted record below min_retained_index must fail closed");
+    assert!(
+        err.to_string().contains("min_retained_index"),
+        "expected min_retained_index validation error, got {err}"
+    );
+}

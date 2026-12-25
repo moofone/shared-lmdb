@@ -2115,6 +2115,17 @@ impl LmdbMultiDbStore {
     where
         F: FnOnce(&LmdbMultiDbReadTxn<'_>) -> Result<T, LmdbError>,
     {
+        self.read_transaction_with(|_, txn| f(txn))
+    }
+
+    /// Runs `f` inside one read-only transaction, exposing the raw LMDB read
+    /// snapshot alongside [`LmdbMultiDbReadTxn`] so internal wrappers can verify
+    /// metadata and read domain data from a single coherent MVCC snapshot.
+    pub(crate) fn read_transaction_with<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        E: From<LmdbError>,
+        F: FnOnce(&heed::RoTxn<'_, heed::WithoutTls>, &LmdbMultiDbReadTxn<'_>) -> Result<T, E>,
+    {
         let rtxn = self.env.read_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} read txn", self.label),
             source,
@@ -2124,7 +2135,7 @@ impl LmdbMultiDbStore {
             dbs: &self.dbs,
             rtxn,
         };
-        f(&txn)
+        f(&txn.rtxn, &txn)
     }
 
     /// Runs `f` inside one atomic write transaction across all configured named
