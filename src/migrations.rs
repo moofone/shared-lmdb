@@ -2682,12 +2682,20 @@ fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
                 }
                 resolved.pop();
             }
+            Component::Prefix(prefix) => {
+                resolved.push(prefix.as_os_str());
+            }
             other => {
                 resolved.push(other.as_os_str());
-                if let Ok(meta) = fs::symlink_metadata(&resolved)
-                    && meta.file_type().is_symlink()
-                {
-                    resolved = canonicalize_symlink_target(&resolved)?;
+                if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                    resolved = if meta.file_type().is_symlink() {
+                        canonicalize_symlink_target(&resolved)?
+                    } else {
+                        fs::canonicalize(&resolved).map_err(|source| MigrationError::Io {
+                            context: format!("failed to canonicalize path {}", resolved.display()),
+                            source,
+                        })?
+                    };
                 }
             }
         }

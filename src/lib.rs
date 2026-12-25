@@ -16,9 +16,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
-#[cfg(unix)]
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use heed::types::{Bytes, DecodeIgnore};
 use thiserror::Error;
@@ -225,6 +223,54 @@ impl OpenEnvRegistry {
 #[cfg(unix)]
 static OPEN_ENV_PATHS: LazyLock<Mutex<OpenEnvRegistry>> =
     LazyLock::new(|| Mutex::new(OpenEnvRegistry::default()));
+
+#[cfg(not(unix))]
+struct RetiredNonUnixEnv {
+    canon_root: PathBuf,
+    closing_event: heed::EnvClosingEvent,
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+struct NonUnixEnvRegistry {
+    active_roots: Vec<(PathBuf, usize)>,
+    retired: Vec<RetiredNonUnixEnv>,
+}
+
+#[cfg(not(unix))]
+impl NonUnixEnvRegistry {
+    fn reap_retired(&mut self) {
+        self.retired
+            .retain(|entry| !entry.closing_event.wait_timeout(std::time::Duration::ZERO));
+    }
+
+    fn register_env(
+        &mut self,
+        canon_root: PathBuf,
+        closing_event: heed::EnvClosingEvent,
+    ) -> Arc<OpenEnvGuard> {
+        self.reap_retired();
+        self.retired
+            .retain(|entry| !paths_equal_target(&entry.canon_root, &canon_root));
+        if let Some((_, count)) = self
+            .active_roots
+            .iter_mut()
+            .find(|(p, _)| paths_equal_target(p, &canon_root))
+        {
+            *count += 1;
+        } else {
+            self.active_roots.push((canon_root.clone(), 1));
+        }
+        Arc::new(OpenEnvGuard {
+            canon_root,
+            closing_event,
+        })
+    }
+}
+
+#[cfg(not(unix))]
+static OPEN_ENV_PATHS: LazyLock<Mutex<NonUnixEnvRegistry>> =
+    LazyLock::new(|| Mutex::new(NonUnixEnvRegistry::default()));
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MIN_PAGE_ALIGNMENT: usize = 16 * 1024;
@@ -1017,14 +1063,12 @@ impl EnvIdentity {
     }
 }
 
-#[cfg(unix)]
 pub(crate) type OpenEnvHandle = Arc<OpenEnvGuard>;
-#[cfg(not(unix))]
-pub(crate) struct OpenEnvHandle;
 
-#[cfg(unix)]
 pub(crate) struct OpenEnvGuard {
+    #[cfg(unix)]
     data_key: (u64, u64),
+    #[cfg(unix)]
     lock_key: Option<(u64, u64)>,
     canon_root: PathBuf,
     closing_event: heed::EnvClosingEvent,
@@ -1050,6 +1094,39 @@ impl Drop for OpenEnvGuard {
             registry.retired.push(RetiredEnvEntry {
                 data_key: self.data_key,
                 lock_key: self.lock_key,
+                canon_root: std::mem::take(&mut self.canon_root),
+                closing_event: self.closing_event.clone(),
+            });
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for OpenEnvGuard {
+    fn drop(&mut self) {
+        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed_last = false;
+        if let Some(pos) = registry
+            .active_roots
+            .iter()
+            .position(|(p, _)| paths_equal_target(p, &self.canon_root))
+        {
+            if registry.active_roots[pos].1 <= 1 {
+                registry.active_roots.swap_remove(pos);
+                removed_last = true;
+            } else {
+                registry.active_roots[pos].1 -= 1;
+            }
+        }
+        registry.reap_retired();
+        if removed_last
+            && !self.closing_event.wait_timeout(std::time::Duration::ZERO)
+            && !registry
+                .retired
+                .iter()
+                .any(|entry| paths_equal_target(&entry.canon_root, &self.canon_root))
+        {
+            registry.retired.push(RetiredNonUnixEnv {
                 canon_root: std::mem::take(&mut self.canon_root),
                 closing_event: self.closing_event.clone(),
             });
@@ -1160,6 +1237,28 @@ fn reject_invalid_snapshot_target(
                 target.display()
             )));
         }
+        if let Some(ref resolved_path) = resolved {
+            let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+            registry.reap_retired();
+            for (env_root, _) in &registry.active_roots {
+                if matches_env_path(resolved_path, env_root) {
+                    return Err(LmdbError::Validation(format!(
+                        "refusing to write snapshot over live LMDB environment path (open at {}): {}",
+                        env_root.display(),
+                        target.display()
+                    )));
+                }
+            }
+            for entry in &registry.retired {
+                if matches_env_path(resolved_path, &entry.canon_root) {
+                    return Err(LmdbError::Validation(format!(
+                        "refusing to write snapshot over live LMDB environment path (retired handle at {}): {}",
+                        entry.canon_root.display(),
+                        target.display()
+                    )));
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1262,6 +1361,24 @@ fn register_existing_env_guard(
     Ok((env_id, guard))
 }
 
+#[cfg(not(unix))]
+fn register_existing_env_guard(
+    env: &heed::Env<heed::WithoutTls>,
+) -> Result<(EnvIdentity, Arc<OpenEnvGuard>), LmdbError> {
+    let canon_root = env.path().canonicalize().map_err(|source| LmdbError::Io {
+        context: format!(
+            "failed to canonicalize LMDB directory {}",
+            env.path().display()
+        ),
+        source,
+    })?;
+    let env_id = EnvIdentity::from_env(env)?;
+    let closing_event = env.clone().prepare_for_closing();
+    let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = registry.register_env(canon_root, closing_event);
+    Ok((env_id, guard))
+}
+
 #[cfg(feature = "migrations")]
 pub(crate) fn open_recovery_env_guarded(
     dir: &Path,
@@ -1315,9 +1432,16 @@ fn open_env_guarded(
     }
     #[cfg(not(unix))]
     {
-        let env = open_env(root)?;
+        let canon_root = root.canonicalize().map_err(|source| LmdbError::Io {
+            context: format!("failed to canonicalize LMDB directory {}", root.display()),
+            source,
+        })?;
+        let env = open_env(&canon_root)?;
         let env_id = EnvIdentity::from_env(&env)?;
-        Ok((env, env_id, OpenEnvHandle))
+        let closing_event = env.clone().prepare_for_closing();
+        let mut registry = OPEN_ENV_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = registry.register_env(canon_root, closing_event);
+        Ok((env, env_id, guard))
     }
 }
 
@@ -1363,8 +1487,16 @@ where
 fn paths_equal_target(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        fn strip_verbatim(s: &str) -> &str {
+            if s.starts_with(r"\\?\UNC\") {
+                s
+            } else {
+                s.strip_prefix(r"\\?\").unwrap_or(s)
+            }
+        }
+        let a_str = a.to_string_lossy();
+        let b_str = b.to_string_lossy();
+        strip_verbatim(&a_str).eq_ignore_ascii_case(strip_verbatim(&b_str))
     }
     #[cfg(not(windows))]
     {
@@ -1492,7 +1624,6 @@ pub struct LmdbMultiDbStore {
     dbs: HashMap<String, heed::Database<Bytes, Bytes>>,
     label: String,
     durability: DurabilityMode,
-    #[cfg(unix)]
     _open_guard: Option<Arc<OpenEnvGuard>>,
 }
 
@@ -1701,10 +1832,7 @@ impl LmdbMultiDbStore {
         let label = label.into();
         let collected_names = names.into_iter().map(Into::into).collect::<Vec<String>>();
         validate_multi_db_names(&collected_names, &label)?;
-        #[cfg(unix)]
         let (env_id, open_guard) = register_existing_env_guard(&env)?;
-        #[cfg(not(unix))]
-        let (env_id, open_guard) = (EnvIdentity::from_env(&env)?, OpenEnvHandle);
         Self::from_env_with_guard(env, env_id, open_guard, collected_names, label, None)
     }
 
@@ -1747,15 +1875,12 @@ impl LmdbMultiDbStore {
             source,
         })?;
 
-        #[cfg(not(unix))]
-        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             env_id,
             dbs,
             label,
             durability,
-            #[cfg(unix)]
             _open_guard: Some(open_guard),
         })
     }
@@ -1846,15 +1971,12 @@ impl LmdbMultiDbStore {
             dbs
         };
 
-        #[cfg(not(unix))]
-        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             env_id,
             dbs,
             label,
             durability: config.durability,
-            #[cfg(unix)]
             _open_guard: Some(open_guard),
         })
     }
@@ -2502,7 +2624,6 @@ pub struct LmdbTimeseriesStore {
     rotation_policy: RotationPolicy,
     durability: DurabilityMode,
     max_future_skew_ms: Option<u64>,
-    #[cfg(unix)]
     _open_guard: Option<Arc<OpenEnvGuard>>,
 }
 
@@ -2666,8 +2787,6 @@ impl LmdbTimeseriesStore {
             source,
         })?;
 
-        #[cfg(not(unix))]
-        let OpenEnvHandle = open_guard;
         Ok(Self {
             env,
             db,
@@ -2680,7 +2799,6 @@ impl LmdbTimeseriesStore {
             rotation_policy: config.rotation_policy,
             durability: config.durability,
             max_future_skew_ms: config.max_future_skew_ms,
-            #[cfg(unix)]
             _open_guard: Some(open_guard),
         })
     }
