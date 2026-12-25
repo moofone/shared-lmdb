@@ -951,6 +951,7 @@ impl ReplicatedLmdbStore {
         let mut apply_domain = Some(apply_domain);
         let mut applied_new = false;
         let mut needs_sync = false;
+        let mut record_is_current_epoch = false;
         let mut meta_wm_after = SyncWatermark::default();
 
         self.store
@@ -962,7 +963,15 @@ impl ReplicatedLmdbStore {
                     if let Some(readiness) = meta.readiness.as_replica_readiness() {
                         return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
                     }
+                    if meta.watermark != passive_wm {
+                        return Err(ReplicationError::WatermarkDiverged {
+                            local_index: meta.watermark.committed_index,
+                            remote_index: passive_wm.committed_index,
+                        }
+                        .into());
+                    }
                     let effective_epoch = meta.effective_epoch();
+                    record_is_current_epoch = record.leader_epoch >= effective_epoch;
                     match self
                         .meta_db
                         .get(wtxn, &staged_key)
@@ -986,13 +995,6 @@ impl ReplicatedLmdbStore {
                                 .into());
                             }
                             let expected_index = next_fresh_index(passive_wm)?;
-                            if meta.watermark != passive_wm {
-                                return Err(ReplicationError::WatermarkDiverged {
-                                    local_index: meta.watermark.committed_index,
-                                    remote_index: passive_wm.committed_index,
-                                }
-                                .into());
-                            }
                             validate_record_link(
                                 record.leader_epoch,
                                 record.index,
@@ -1053,6 +1055,7 @@ impl ReplicatedLmdbStore {
             passive,
             applied_new,
             needs_sync,
+            record_is_current_epoch,
             target_watermark,
             meta_wm_after,
             || self.sync_if_needed(),
@@ -1134,6 +1137,7 @@ impl ReplicatedLmdbStore {
         passive: &mut PassiveReplicaState,
         applied_new: bool,
         needs_sync: bool,
+        record_is_current_epoch: bool,
         target_watermark: SyncWatermark,
         meta_wm_after: SyncWatermark,
         sync_fn: F,
@@ -1144,7 +1148,9 @@ impl ReplicatedLmdbStore {
         if applied_new {
             Self::reconcile_passive_sync(passive, target_watermark, sync_fn())?;
             passive.commit_persisted_state(target_watermark, ReplicaReadiness::FreshReadReplica);
-        } else if passive.watermark() == meta_wm_after
+        } else if target_watermark == meta_wm_after
+            && record_is_current_epoch
+            && passive.watermark() == meta_wm_after
             && matches!(
                 passive.readiness(),
                 ReplicaReadiness::Stale | ReplicaReadiness::NotReady
@@ -1349,9 +1355,16 @@ impl ReplicatedLmdbStore {
     {
         // Pre-validate passive state transition before touching LMDB.
         passive.validate_install_snapshot(snapshot_watermark)?;
+        let passive_is_diverged = passive.readiness() == ReplicaReadiness::Diverged;
 
         self.run_repl_write_txn(
-            |wtxn| self.validate_snapshot_against_meta_rw(wtxn, snapshot_watermark),
+            |wtxn| {
+                self.validate_snapshot_against_meta_rw(
+                    wtxn,
+                    snapshot_watermark,
+                    passive_is_diverged,
+                )
+            },
             apply_snapshot,
             |wtxn, _| self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark),
         )?;
@@ -1381,6 +1394,7 @@ impl ReplicatedLmdbStore {
         ApplyRow: FnMut(&mut LmdbMultiDbWriteTxn<'_>, &[u8], &[u8]) -> Result<(), LmdbError>,
     {
         passive.validate_install_snapshot(snapshot_watermark)?;
+        let passive_is_diverged = passive.readiness() == ReplicaReadiness::Diverged;
         let pre_guard = std::cell::Cell::new(None);
 
         self.store
@@ -1389,7 +1403,11 @@ impl ReplicatedLmdbStore {
                 destination_db_names,
                 |txn| {
                     let wtxn = self.borrow_wtxn(txn)?;
-                    self.validate_snapshot_against_meta_rw(wtxn, snapshot_watermark)?;
+                    self.validate_snapshot_against_meta_rw(
+                        wtxn,
+                        snapshot_watermark,
+                        passive_is_diverged,
+                    )?;
                     pre_guard.set(Some(self.capture_internal_db_guard(wtxn)?));
                     Ok(())
                 },
@@ -1424,6 +1442,9 @@ impl ReplicatedLmdbStore {
     ) -> Result<FetchOutcome, ReplicationStoreError> {
         let rtxn = self.open_read_txn("failed to open replication transport read txn")?;
         let meta = self.read_meta(&rtxn)?;
+        if let Some(readiness) = meta.readiness.as_replica_readiness() {
+            return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
+        }
 
         let retained = if watermark.committed_index > 0 {
             self.read_log_record_txn(&rtxn, watermark.committed_index)?
@@ -1680,6 +1701,7 @@ impl ReplicatedLmdbStore {
         &self,
         wtxn: &heed::RwTxn<'_>,
         snapshot_watermark: SyncWatermark,
+        passive_is_diverged: bool,
     ) -> Result<(), ReplicationStoreError> {
         let meta = self.read_meta(wtxn)?;
         if meta.readiness == PersistedReadiness::OperatorRecoveryRequired {
@@ -1693,6 +1715,54 @@ impl ReplicatedLmdbStore {
             meta.watermark.applied_index,
             snapshot_watermark,
         )?;
+        if snapshot_watermark.applied_index > 0 {
+            let idx = snapshot_watermark.applied_index;
+            let reject_same_epoch_conflict =
+                meta.readiness == PersistedReadiness::Normal && !passive_is_diverged;
+            let check_entry = |entry_epoch: LeaderEpoch, entry_hash: LogHash| {
+                if entry_epoch > snapshot_watermark.leader_epoch {
+                    return Err(ReplicationStoreError::Replication(
+                        ReplicationError::LeaderEpochRegression {
+                            previous: entry_epoch,
+                            actual: snapshot_watermark.leader_epoch,
+                        },
+                    ));
+                }
+                if reject_same_epoch_conflict
+                    && entry_epoch == snapshot_watermark.leader_epoch
+                    && entry_hash != snapshot_watermark.last_applied_hash
+                {
+                    return Err(ReplicationStoreError::Replication(
+                        ReplicationError::ConflictingRecord { index: idx },
+                    ));
+                }
+                Ok(())
+            };
+            let staged_key = staged_meta_key(idx);
+            if let Some(raw) =
+                self.meta_db
+                    .get(wtxn, &staged_key)
+                    .map_err(|source| LmdbError::Heed {
+                        context: format!("failed reading staged proposal {idx}"),
+                        source,
+                    })?
+            {
+                let staged = decode_prepared_record(raw, Some(idx))?;
+                check_entry(staged.leader_epoch, staged.record_hash)?;
+            }
+            let discarded_key = discarded_meta_key(idx);
+            if let Some(raw) =
+                self.meta_db
+                    .get(wtxn, &discarded_key)
+                    .map_err(|source| LmdbError::Heed {
+                        context: format!("failed reading discarded stage tombstone {idx}"),
+                        source,
+                    })?
+            {
+                let (disc_epoch, disc_hash) = decode_discarded_entry(raw)?;
+                check_entry(disc_epoch, disc_hash)?;
+            }
+        }
         Ok(())
     }
 
@@ -3072,11 +3142,16 @@ mod tests {
         let mut passive = PassiveReplicaState::new(2, wm);
         passive.commit_persisted_state(wm, ReplicaReadiness::FreshReadReplica);
 
-        let err =
-            ReplicatedLmdbStore::reconcile_confirm_sync(&mut passive, false, true, wm, wm, || {
-                Err(LmdbError::Validation("ack-merge fsync failed".to_string()))
-            })
-            .unwrap_err();
+        let err = ReplicatedLmdbStore::reconcile_confirm_sync(
+            &mut passive,
+            false,
+            true,
+            true,
+            wm,
+            wm,
+            || Err(LmdbError::Validation("ack-merge fsync failed".to_string())),
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             ReplicationStoreError::SyncAfterCommit {
@@ -3099,6 +3174,7 @@ mod tests {
         let err_ahead = ReplicatedLmdbStore::reconcile_confirm_sync(
             &mut ahead_passive,
             false,
+            true,
             true,
             wm,
             wm,
@@ -3123,10 +3199,18 @@ mod tests {
         let mut not_ready = PassiveReplicaState::new(2, wm);
         assert_eq!(not_ready.readiness(), ReplicaReadiness::NotReady);
         let mut synced = false;
-        ReplicatedLmdbStore::reconcile_confirm_sync(&mut not_ready, false, false, wm, wm, || {
-            synced = true;
-            Ok(())
-        })
+        ReplicatedLmdbStore::reconcile_confirm_sync(
+            &mut not_ready,
+            false,
+            false,
+            true,
+            wm,
+            wm,
+            || {
+                synced = true;
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(
             synced,
@@ -3140,6 +3224,7 @@ mod tests {
             &mut not_ready_fail,
             false,
             false,
+            true,
             wm,
             wm,
             || Err(LmdbError::Validation("not-ready fsync failed".to_string())),

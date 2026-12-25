@@ -2225,3 +2225,416 @@ fn execute_active_write_rejects_conflicting_staged_and_discarded_same_epoch_and_
         );
     }
 }
+
+#[test]
+fn fetch_after_rejects_diverged_and_operator_recovery_required() {
+    use shared_lmdb::replication::SyncWatermark;
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec = store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    assert_eq!(rec.index, 1);
+
+    let wm0 = SyncWatermark::default();
+
+    store.mark_diverged(None).unwrap();
+    for res in [
+        store.fetch_after(wm0, 10),
+        store.fetch_after_with_byte_limit(wm0, 10, 64 * 1024),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(ReplicationStoreError::Replication(
+                    ReplicationError::ReplicaNotEligible {
+                        readiness: ReplicaReadiness::Diverged,
+                    }
+                ))
+            ),
+            "expected ReplicaNotEligible(Diverged), got {res:?}"
+        );
+    }
+
+    store.mark_operator_recovery_required(None).unwrap();
+    for res in [
+        store.fetch_after(wm0, 10),
+        store.fetch_after_with_byte_limit(wm0, 10, 64 * 1024),
+    ] {
+        assert!(
+            matches!(
+                res,
+                Err(ReplicationStoreError::Replication(
+                    ReplicationError::ReplicaNotEligible {
+                        readiness: ReplicaReadiness::OperatorRecoveryRequired,
+                    }
+                ))
+            ),
+            "expected ReplicaNotEligible(OperatorRecoveryRequired), got {res:?}"
+        );
+    }
+
+    store.clear_persisted_readiness().unwrap();
+    match store.fetch_after(wm0, 10).unwrap() {
+        FetchOutcome::Batch(batch) => assert_eq!(batch.records, vec![rec]),
+        other => panic!("expected Batch after clearing readiness, got {other:?}"),
+    }
+}
+
+#[test]
+fn confirm_staged_does_not_promote_not_ready_or_stale_on_historical_or_superseded_replay() {
+    use std::collections::BTreeSet;
+
+    use shared_lmdb::replication::{PreparedRecord, compute_record_hash};
+
+    let policy = DurabilityPolicy::RequirePassiveAcks { min_acks: 1 };
+    let membership = ClusterMembership::new([1, 2, 3]).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    let payload1 = encode_kv_payload(b"k1", b"v1");
+    let h1 = compute_record_hash(1, 1, [0; 32], 1, &payload1);
+    let p1 = PreparedRecord {
+        leader_epoch: 1,
+        index: 1,
+        previous_hash: [0; 32],
+        record_hash: h1,
+        writer_replica_id: 1,
+        payload: payload1,
+    };
+    store
+        .stage_prepared_atomic(&passive, &p1, Some(&membership))
+        .unwrap();
+    let rec1 = p1
+        .clone()
+        .into_committed(CommitProof::from_ack_replicas(1, 1, h1, [1, 2]));
+    store
+        .confirm_staged_committed_atomic(
+            &mut passive,
+            &rec1,
+            policy,
+            Some(&membership),
+            |txn, r| {
+                let (k, v) = decode_kv_payload(&r.payload);
+                txn.put(KV_DB, k, v)
+            },
+        )
+        .unwrap();
+
+    let payload2 = encode_kv_payload(b"k2", b"v2");
+    let h2 = compute_record_hash(1, 2, h1, 1, &payload2);
+    let p2 = PreparedRecord {
+        leader_epoch: 1,
+        index: 2,
+        previous_hash: h1,
+        record_hash: h2,
+        writer_replica_id: 1,
+        payload: payload2,
+    };
+    store
+        .stage_prepared_atomic(&passive, &p2, Some(&membership))
+        .unwrap();
+    let rec2 = p2
+        .clone()
+        .into_committed(CommitProof::from_ack_replicas(1, 2, h2, [1, 2]));
+    store
+        .confirm_staged_committed_atomic(
+            &mut passive,
+            &rec2,
+            policy,
+            Some(&membership),
+            |txn, r| {
+                let (k, v) = decode_kv_payload(&r.payload);
+                txn.put(KV_DB, k, v)
+            },
+        )
+        .unwrap();
+
+    // Case 1: Replay historical rec1 while passive is NotReady at wm2.
+    let mut restored = store.restore_passive_state(2).unwrap();
+    assert_eq!(restored.readiness(), ReplicaReadiness::NotReady);
+    store
+        .confirm_staged_committed_atomic(&mut restored, &rec1, policy, Some(&membership), |_, _| {
+            panic!("apply_domain must not run on historical replay")
+        })
+        .unwrap();
+    assert_eq!(restored.readiness(), ReplicaReadiness::NotReady);
+    assert!(matches!(
+        store.read_as_passive(&restored, KV_DB, b"k1"),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::NotReady,
+            }
+        ))
+    ));
+
+    // Case 3: Confirming tip rec2 at current epoch still promotes NotReady -> FreshReadReplica.
+    store
+        .confirm_staged_committed_atomic(&mut restored, &rec2, policy, Some(&membership), |_, _| {
+            panic!("apply_domain must not run on idempotent tip replay")
+        })
+        .unwrap();
+    assert_eq!(restored.readiness(), ReplicaReadiness::FreshReadReplica);
+    assert_eq!(
+        store.read_as_passive(&restored, KV_DB, b"k1").unwrap(),
+        Some(b"v1".to_vec())
+    );
+
+    // Case 2: Superseded-epoch replay after fencing at epoch 3 merges acks without promoting NotReady.
+    let dir2 = TempDir::new().unwrap();
+    let store2 = open_store(dir2.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive2 = store2.restore_passive_state(2).unwrap();
+    store2
+        .stage_prepared_atomic(&passive2, &p1, Some(&membership))
+        .unwrap();
+    store2
+        .confirm_staged_committed_atomic(
+            &mut passive2,
+            &rec1,
+            policy,
+            Some(&membership),
+            |txn, r| {
+                let (k, v) = decode_kv_payload(&r.payload);
+                txn.put(KV_DB, k, v)
+            },
+        )
+        .unwrap();
+    let _active_e3 = store2
+        .fence_active(1, 3, DurabilityPolicy::LocalOnly, Some(membership.clone()))
+        .unwrap();
+    let mut passive_after_fence = store2.restore_passive_state(2).unwrap();
+    assert_eq!(passive_after_fence.readiness(), ReplicaReadiness::NotReady);
+
+    let rec1_extra_ack =
+        p1.clone()
+            .into_committed(CommitProof::from_ack_replicas(1, 1, h1, [1, 2, 3]));
+    store2
+        .confirm_staged_committed_atomic(
+            &mut passive_after_fence,
+            &rec1_extra_ack,
+            policy,
+            Some(&membership),
+            |_, _| panic!("apply_domain must not run on superseded-epoch ack merge"),
+        )
+        .unwrap();
+    let stored = store2.read_log_record(1).unwrap().unwrap();
+    assert_eq!(stored.proof.ack_replicas, BTreeSet::from([1, 2, 3]));
+    assert_eq!(passive_after_fence.readiness(), ReplicaReadiness::NotReady);
+    assert!(matches!(
+        store2.read_as_passive(&passive_after_fence, KV_DB, b"k1"),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::NotReady,
+            }
+        ))
+    ));
+}
+
+#[test]
+fn install_snapshot_rejects_conflicting_same_epoch_staged_and_discarded_records() {
+    use shared_lmdb::replication::{PreparedRecord, SyncWatermark, compute_record_hash};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store_with_snap_db(dir.path());
+    store
+        .store()
+        .write_transaction(|txn| txn.put(SNAP_DB, b"sk", b"sv"))
+        .unwrap();
+
+    let mut active = store
+        .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let wm1 = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 1,
+        applied_index: 1,
+        last_applied_hash: rec1.record_hash,
+    };
+
+    let mut passive = store.restore_passive_state(2).unwrap();
+    let payload_2a = encode_kv_payload(b"k2", b"v2a");
+    let h2a = compute_record_hash(2, 2, rec1.record_hash, 1, &payload_2a);
+    let prep_2a = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: rec1.record_hash,
+        record_hash: h2a,
+        writer_replica_id: 1,
+        payload: payload_2a,
+    };
+    store
+        .stage_prepared_atomic(&passive, &prep_2a, None)
+        .unwrap();
+
+    let h2b = compute_record_hash(2, 2, rec1.record_hash, 1, b"conflicting-2b");
+    assert_ne!(h2a, h2b);
+    let snap_2b = SyncWatermark {
+        leader_epoch: 2,
+        committed_index: 2,
+        applied_index: 2,
+        last_applied_hash: h2b,
+    };
+
+    // 1. Both snapshot install entrypoints reject conflicting same-epoch staged:2.
+    let err1 = store
+        .install_snapshot_atomic(&mut passive, snap_2b, |txn| {
+            txn.put(KV_DB, b"k2", b"snap2b")
+        })
+        .expect_err("install_snapshot_atomic must reject conflicting staged:2");
+    assert!(
+        matches!(
+            err1,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err1:?}"
+    );
+    let err2 = store
+        .install_snapshot_from_db_atomic(&mut passive, snap_2b, SNAP_DB, &[KV_DB], |txn, k, v| {
+            txn.put(KV_DB, k, v)
+        })
+        .expect_err("install_snapshot_from_db_atomic must reject conflicting staged:2");
+    assert!(
+        matches!(
+            err2,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err2:?}"
+    );
+    assert_eq!(store.watermark().unwrap(), wm1);
+    assert_eq!(store.read_staged_prepared(2).unwrap(), Some(prep_2a));
+
+    // 2. Discarded tombstone at index 2 still rejects conflicting same-epoch snap_2b.
+    assert_eq!(store.discard_staged_from(2).unwrap(), 1);
+    let err3 = store
+        .install_snapshot_atomic(&mut passive, snap_2b, |txn| {
+            txn.put(KV_DB, b"k2", b"snap2b")
+        })
+        .expect_err("install_snapshot_atomic must reject conflicting discarded:2");
+    assert!(
+        matches!(
+            err3,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err3:?}"
+    );
+    let err4 = store
+        .install_snapshot_from_db_atomic(&mut passive, snap_2b, SNAP_DB, &[KV_DB], |txn, k, v| {
+            txn.put(KV_DB, k, v)
+        })
+        .expect_err("install_snapshot_from_db_atomic must reject conflicting discarded:2");
+    assert!(
+        matches!(
+            err4,
+            ReplicationStoreError::Replication(ReplicationError::ConflictingRecord { index: 2 })
+        ),
+        "expected ConflictingRecord {{ index: 2 }}, got {err4:?}"
+    );
+    assert_eq!(store.watermark().unwrap(), wm1);
+
+    // 3a. Strictly higher epoch snapshot succeeds.
+    let snap_e3 = SyncWatermark {
+        leader_epoch: 3,
+        committed_index: 2,
+        applied_index: 2,
+        last_applied_hash: h2b,
+    };
+    store
+        .install_snapshot_atomic(&mut passive, snap_e3, |txn| {
+            txn.put(KV_DB, b"k2", b"snap_e3")
+        })
+        .expect("strictly higher epoch snapshot must succeed");
+    assert_eq!(store.watermark().unwrap(), snap_e3);
+
+    // 3b. Divergence recovery still allows same-epoch conflicting snapshot install.
+    let dir2 = TempDir::new().unwrap();
+    let store2 = open_store(dir2.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active2 = store2
+        .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1_2 = store2
+        .execute_active_write(&mut active2, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let mut passive2 = store2.restore_passive_state(2).unwrap();
+    let payload_2a_2 = encode_kv_payload(b"k2", b"v2a");
+    let h2a_2 = compute_record_hash(2, 2, rec1_2.record_hash, 1, &payload_2a_2);
+    let prep_2a_2 = PreparedRecord {
+        leader_epoch: 2,
+        index: 2,
+        previous_hash: rec1_2.record_hash,
+        record_hash: h2a_2,
+        writer_replica_id: 1,
+        payload: payload_2a_2,
+    };
+    store2
+        .stage_prepared_atomic(&passive2, &prep_2a_2, None)
+        .unwrap();
+    store2.mark_diverged(Some(&mut passive2)).unwrap();
+    store2
+        .install_snapshot_atomic(&mut passive2, snap_2b, |txn| {
+            txn.put(KV_DB, b"k2", b"recovered")
+        })
+        .expect("divergence recovery snapshot must override same-epoch staged:2");
+    assert_eq!(store2.watermark().unwrap(), snap_2b);
+}
+
+#[test]
+fn confirm_staged_checks_watermark_mismatch_on_idempotent_path() {
+    use shared_lmdb::replication::{PassiveReplicaState, SyncWatermark};
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = store
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = store
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let _rec2 = store
+        .execute_active_write(&mut active, encode_kv_payload(b"k2", b"v2"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    let mut stale_passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    let err = store
+        .confirm_staged_committed_atomic(
+            &mut stale_passive,
+            &rec1,
+            DurabilityPolicy::LocalOnly,
+            None,
+            |_, _| Ok(()),
+        )
+        .expect_err("confirm_staged must reject mismatched passive watermark on None branch");
+    assert!(
+        matches!(
+            err,
+            ReplicationStoreError::Replication(ReplicationError::WatermarkDiverged {
+                local_index: 2,
+                remote_index: 0,
+            })
+        ),
+        "expected WatermarkDiverged(2, 0), got {err:?}"
+    );
+}

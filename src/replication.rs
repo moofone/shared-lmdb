@@ -1827,6 +1827,11 @@ impl ActiveReplicatorState {
                 actual: plan.draining_replica_id,
             });
         }
+        if plan.replacement_replica_id == self.replica_id {
+            return Err(ReplicationError::InvalidReplacementReplica {
+                replica_id: self.replica_id,
+            });
+        }
         if let Some(membership) = &self.membership {
             membership
                 .ensure_member(self.watermark.committed_index, plan.replacement_replica_id)?;
