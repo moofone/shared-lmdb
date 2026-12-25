@@ -2089,3 +2089,139 @@ fn fetch_after_rejects_uncompacted_record_below_min_retained_index() {
         "expected min_retained_index validation error, got {err}"
     );
 }
+
+#[test]
+fn execute_active_write_rejects_conflicting_staged_and_discarded_same_epoch_and_higher_epoch_supersedes()
+ {
+    use shared_lmdb::replication::{PreparedRecord, compute_record_hash};
+
+    // Subcase A: staged:1 conflicts at same epoch=2, then epoch=3 supersedes cleanly.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut active = store
+            .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let passive = store.restore_passive_state(2).unwrap();
+
+        let other_payload = encode_kv_payload(b"k", b"other");
+        let other_hash = compute_record_hash(2, 1, [0; 32], 3, &other_payload);
+        let other_prep = PreparedRecord {
+            leader_epoch: 2,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: other_hash,
+            writer_replica_id: 3,
+            payload: other_payload,
+        };
+        store
+            .stage_prepared_atomic(&passive, &other_prep, None)
+            .unwrap();
+
+        let mine_payload = encode_kv_payload(b"k", b"mine");
+        let err = store
+            .execute_active_write(&mut active, mine_payload.clone(), |txn, p| {
+                let (k, v) = decode_kv_payload(&p.payload);
+                txn.put(KV_DB, k, v)
+            })
+            .expect_err("active write must reject conflicting same-epoch staged:1");
+        assert!(
+            matches!(
+                err,
+                ReplicationStoreError::Replication(ReplicationError::ConflictingRecord {
+                    index: 1
+                })
+            ),
+            "expected ConflictingRecord {{ index: 1 }} against staged:1, got {err:?}"
+        );
+        assert_eq!(store.read(KV_DB, b"k").unwrap(), None);
+        assert_eq!(store.read_log_record(1).unwrap(), None);
+        assert_eq!(store.watermark().unwrap().committed_index, 0);
+        assert_eq!(active.watermark().committed_index, 0);
+        assert_eq!(active.in_flight_commits(), 0);
+
+        // Discard staged:1 before fencing higher epoch=3 (fence_active enforces no pending staged).
+        assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+
+        // Strictly higher epoch=3 cleanly supersedes uncommitted epoch-2 discarded:1.
+        let mut active_e3 = store
+            .fence_active(1, 3, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let rec = store
+            .execute_active_write(&mut active_e3, mine_payload, |txn, p| {
+                let (k, v) = decode_kv_payload(&p.payload);
+                txn.put(KV_DB, k, v)
+            })
+            .expect("epoch-3 active write must supersede discarded epoch-2 proposal");
+        assert_eq!(rec.leader_epoch, 3);
+        assert_eq!(rec.index, 1);
+        assert_eq!(
+            store.read(KV_DB, b"k").unwrap().as_deref(),
+            Some(b"mine".as_slice())
+        );
+    }
+
+    // Subcase B: discarded:1 conflicts at same epoch=2, then epoch=3 supersedes cleanly.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut active = store
+            .fence_active(1, 2, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let passive = store.restore_passive_state(2).unwrap();
+
+        let other_payload = encode_kv_payload(b"k", b"other");
+        let other_hash = compute_record_hash(2, 1, [0; 32], 3, &other_payload);
+        let other_prep = PreparedRecord {
+            leader_epoch: 2,
+            index: 1,
+            previous_hash: [0; 32],
+            record_hash: other_hash,
+            writer_replica_id: 3,
+            payload: other_payload,
+        };
+        store
+            .stage_prepared_atomic(&passive, &other_prep, None)
+            .unwrap();
+        assert_eq!(store.discard_staged_from(1).unwrap(), 1);
+
+        let mine_payload = encode_kv_payload(b"k", b"mine");
+        let err = store
+            .execute_active_write(&mut active, mine_payload.clone(), |txn, p| {
+                let (k, v) = decode_kv_payload(&p.payload);
+                txn.put(KV_DB, k, v)
+            })
+            .expect_err("active write must reject conflicting same-epoch discarded:1");
+        assert!(
+            matches!(
+                err,
+                ReplicationStoreError::Replication(ReplicationError::ConflictingRecord {
+                    index: 1
+                })
+            ),
+            "expected ConflictingRecord {{ index: 1 }} against discarded:1, got {err:?}"
+        );
+        assert_eq!(store.read(KV_DB, b"k").unwrap(), None);
+        assert_eq!(store.read_log_record(1).unwrap(), None);
+        assert_eq!(store.watermark().unwrap().committed_index, 0);
+        assert_eq!(active.watermark().committed_index, 0);
+        assert_eq!(active.in_flight_commits(), 0);
+
+        // Strictly higher epoch=3 cleanly supersedes uncommitted epoch-2 discarded:1.
+        let mut active_e3 = store
+            .fence_active(1, 3, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let rec = store
+            .execute_active_write(&mut active_e3, mine_payload, |txn, p| {
+                let (k, v) = decode_kv_payload(&p.payload);
+                txn.put(KV_DB, k, v)
+            })
+            .expect("epoch-3 active write must supersede epoch-2 discarded:1");
+        assert_eq!(rec.leader_epoch, 3);
+        assert_eq!(rec.index, 1);
+        assert_eq!(
+            store.read(KV_DB, b"k").unwrap().as_deref(),
+            Some(b"mine".as_slice())
+        );
+    }
+}
