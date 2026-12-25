@@ -4252,3 +4252,281 @@ fn p2_8_9_run_rejects_journal_manifest_rejects_unknown_field_and_creates_nested_
         assert_eq!(report.records_out, 1);
     }
 }
+
+#[test]
+fn recover_promoted_source_with_missing_or_mismatched_manifest_fails_closed_via_audit_db() {
+    let (paths, codec, auth) =
+        seed_and_commit_v1_to_v2(&[("auth", vec![(1_u64, b"alice".as_slice())])]);
+    let verified = {
+        let store = open_store(&paths.live);
+        let v = verify_migration_artifacts(store.env(), &codec, &auth).expect("verify promoted");
+        store.prepare_for_closing().wait();
+        v
+    };
+
+    // Simulate post-promotion crash on a subsequent migration (`prev_dir = Some(missing)`)
+    // where `shadow_dir` was recreated and `.migration.manifest` in `source_dir` was deleted.
+    std::fs::create_dir_all(&paths.shadow).expect("recreate shadow");
+    let missing_prev = paths.dir.path().join(".live.preupgrade.prev.99.1");
+    let journal_path = write_test_journal(
+        &paths,
+        Some(&missing_prev),
+        &verified.manifest.manifest_hash_hex(),
+        "",
+    );
+    let manifest_path = paths.live.join(".migration.manifest");
+    let saved_manifest = std::fs::read(&manifest_path).expect("read manifest");
+    std::fs::remove_file(&manifest_path).expect("delete manifest");
+
+    let err = recover_interrupted_migration(
+        &paths.live,
+        &paths.shadow,
+        &paths.backup,
+        &codec,
+        &auth,
+    )
+    .expect_err(
+        "missing manifest on promoted source with matching LMDB audit hash must fail closed",
+    );
+    assert!(
+        err.to_string()
+            .contains("LMDB audit record matches journal manifest hash"),
+        "unexpected error: {err}"
+    );
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Also test bitrotted manifest_hash= line inside `.migration.manifest` (valid hex, wrong hash).
+    let saved_str = String::from_utf8(saved_manifest.clone()).expect("utf8 manifest");
+    let real_hex = verified.manifest.manifest_hash_hex();
+    let alt_hex = if let Some(rest) = real_hex.strip_prefix('0') {
+        format!("f{rest}")
+    } else {
+        format!("0{}", &real_hex[1..])
+    };
+    let bitrotted = saved_str.replace(
+        &format!("manifest_hash={real_hex}"),
+        &format!("manifest_hash={alt_hex}"),
+    );
+    std::fs::write(&manifest_path, bitrotted).expect("write bitrotted manifest");
+    let err2 =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("bitrotted manifest_hash on promoted source must fail closed");
+    assert!(
+        err2.to_string()
+            .contains("LMDB audit record matches journal manifest hash"),
+        "unexpected error: {err2}"
+    );
+    assert!(journal_path.exists(), "journal must remain intact");
+
+    // Restoring intact manifest allows clean roll-forward cleanup.
+    std::fs::write(&manifest_path, saved_manifest).expect("restore manifest");
+    assert_eq!(
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect("roll forward once manifest restored"),
+        CutoverRecoveryOutcome::RolledForward
+    );
+    assert!(!journal_path.exists());
+}
+
+#[test]
+fn dry_run_refuses_overlapping_shadow_or_backup_when_cutover_journal_exists() {
+    let paths = TestPaths::new();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    let store = open_store(&paths.live);
+    let report = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect("initial dry_run builds shadow");
+    let marker = paths.shadow.join("keep.marker");
+    std::fs::write(&marker, b"unrecovered-shadow").expect("write marker");
+
+    let _journal = write_test_journal(&paths, None, &report.manifest.manifest_hash_hex(), "");
+
+    // dry_run targeting journal.shadow_dir must fail closed BEFORE wiping shadow_dir!
+    let err = make_runner(
+        &registry,
+        &store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect_err("dry_run must refuse overwriting journal.shadow_dir");
+    assert!(err.to_string().contains("overlaps"), "got {err}");
+    assert!(marker.exists(), "journal shadow_dir must not be deleted");
+
+    // dry_run targeting an isolated scratch shadow_dir is permitted.
+    let scratch_shadow = paths.dir.path().join("isolated.dry.shadow");
+    MigrationRunner {
+        registry: &registry,
+        source_env: store.env(),
+        shadow_dir: &scratch_shadow,
+        backup_dir: &paths.backup,
+        series_keys: &["auth"],
+        source_epoch: 1,
+        target_epoch: 2,
+        codec_in: &codec,
+        codec_out: &codec,
+        manifest_auth: &auth,
+        lossy_consent_verifier: None,
+        progress: None,
+        policies: run_policy(),
+    }
+    .dry_run()
+    .expect("isolated scratch shadow dry_run succeeds");
+}
+
+#[cfg(unix)]
+#[test]
+fn prepare_and_build_and_recover_reject_in_process_open_shadow_and_backup() {
+    let paths = TestPaths::new();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let live_store = open_store(&paths.live);
+
+    // 1. Open store on shadow_dir blocks dry_run and run without unlinking shadow_dir.
+    let open_shadow = open_store(&paths.shadow);
+    let err_dry = make_runner(
+        &registry,
+        &live_store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .dry_run()
+    .expect_err("in-process open shadow must be rejected");
+    assert!(
+        err_dry
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_dry}"
+    );
+    assert!(paths.shadow.join("data.mdb").exists());
+    open_shadow.prepare_for_closing().wait();
+
+    // 2. Open store on backup_dir blocks commit run and recover_interrupted_migration.
+    let open_backup = open_store(&paths.backup);
+    let err_run = make_runner(
+        &registry,
+        &live_store,
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .run()
+    .expect_err("in-process open backup must be rejected");
+    assert!(
+        err_run
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_run}"
+    );
+
+    live_store.prepare_for_closing().wait();
+    let _journal = write_test_journal(&paths, None, &"11".repeat(32), "");
+    let err_rec =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("recover must reject in-process open backup");
+    assert!(
+        err_rec
+            .to_string()
+            .contains("overlaps live in-process LMDB environment"),
+        "got {err_rec}"
+    );
+    open_backup.prepare_for_closing().wait();
+}
+
+#[test]
+fn journal_gates_propagate_non_not_found_io_errors_and_validate_prev_dir() {
+    let paths = TestPaths::new();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+
+    // 1. Place a regular file at `not_a_dir` so `<not_a_dir>/live` yields sibling journal
+    // `<not_a_dir>/.live.migration.journal`, triggering `ENOTDIR` (not `NotFound`) on stat.
+    #[cfg(unix)]
+    {
+        let blocker_file = paths.dir.path().join("file_not_dir");
+        std::fs::write(&blocker_file, b"regular-file").expect("write file");
+        let impossible_source = blocker_file.join("live");
+        let open_err = LmdbTimeseriesStore::open(
+            &impossible_source,
+            StoreConfig::new("ts", RotationPolicy::Forever),
+            "enotdir-open",
+        )
+        .expect_err("ENOTDIR on journal check must fail open");
+        assert!(
+            matches!(open_err, shared_lmdb::LmdbError::Io { .. }),
+            "{open_err:?}"
+        );
+
+        let rec_err = recover_interrupted_migration(
+            &impossible_source,
+            &paths.shadow,
+            &paths.backup,
+            &codec,
+            &auth,
+        )
+        .expect_err("ENOTDIR on journal check must propagate MigrationError::Io");
+        assert!(matches!(rec_err, MigrationError::Io { .. }), "{rec_err:?}");
+    }
+
+    // 2. Cutover journal with `prev_dir` outside `backup_dir`'s parent must fail closed.
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let outside_sub = paths.dir.path().join("outside_parent");
+    std::fs::create_dir_all(&outside_sub).expect("create outside");
+    let rogue_prev = outside_sub.join("rogue_prev");
+    std::fs::create_dir_all(&rogue_prev).expect("create rogue prev");
+    std::fs::write(rogue_prev.join("precious"), b"do-not-delete").expect("write marker");
+    let journal_path = write_test_journal(&paths, Some(&rogue_prev), &"22".repeat(32), "");
+
+    let err =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("rogue prev_dir outside backup parent must be rejected");
+    assert!(
+        err.to_string()
+            .contains("must reside in backup parent directory"),
+        "got {err}"
+    );
+    assert!(rogue_prev.join("precious").exists());
+    assert!(journal_path.exists());
+}

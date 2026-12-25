@@ -1539,3 +1539,77 @@ fn from_verified_acks_deduplicates_identical_acks_and_rejects_forged_duplicates(
         }
     ));
 }
+
+#[test]
+fn fenced_at_genesis_preserves_valid_watermark_and_clean_shutdown() {
+    let mut active =
+        ActiveReplicatorState::fenced(1, 3, SyncWatermark::default(), DurabilityPolicy::LocalOnly)
+            .expect("fence at genesis");
+    assert_eq!(active.leader_epoch(), 3);
+    assert_eq!(active.watermark(), SyncWatermark::default());
+
+    active.start_draining().expect("drain");
+    let shutdown_wm = active
+        .complete_clean_shutdown()
+        .expect("clean shutdown before first commit");
+    assert_eq!(shutdown_wm, SyncWatermark::default());
+
+    // Returned genesis watermark is directly accepted by PassiveReplicaState::install_snapshot
+    // and InMemoryCommittedLog::try_fetch_outcome_after.
+    let mut passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    passive
+        .install_snapshot(shutdown_wm)
+        .expect("genesis shutdown watermark must satisfy watermark invariants");
+    let log = InMemoryCommittedLog::default();
+    assert_eq!(
+        log.try_fetch_outcome_after(shutdown_wm, 8),
+        Ok(FetchOutcome::Batch(CommittedBatch::empty()))
+    );
+
+    // Invalid genesis watermark with non-zero hash is rejected by both fenced and validate_committed_batch.
+    let bad_genesis = SyncWatermark {
+        leader_epoch: 0,
+        committed_index: 0,
+        applied_index: 0,
+        last_applied_hash: hash(0xAA),
+    };
+    assert!(matches!(
+        ActiveReplicatorState::fenced(1, 1, bad_genesis, DurabilityPolicy::LocalOnly),
+        Err(ReplicationError::DomainValidation(_))
+    ));
+    let r1 = make_record(1, 1, hash(0xAA), 1, vec![1], []);
+    assert!(matches!(
+        validate_committed_batch(
+            bad_genesis,
+            &CommittedBatch { records: vec![r1] },
+            DurabilityPolicy::LocalOnly,
+        ),
+        Err(ReplicationError::DomainValidation(_))
+    ));
+}
+
+#[test]
+fn fetch_watermark_rejects_epoch_zero_after_compaction() {
+    let mut log = InMemoryCommittedLog::default();
+    let r1 = record(1, [0; 32]);
+    let r2 = record(2, r1.record_hash);
+    let r3 = record(3, r2.record_hash);
+    log.append(r1).unwrap();
+    log.append(r2).unwrap();
+    log.append(r3).unwrap();
+    log.trim_before(4);
+
+    let invalid_non_genesis = SyncWatermark {
+        leader_epoch: 0,
+        committed_index: 2,
+        applied_index: 2,
+        last_applied_hash: hash(2),
+    };
+    assert_eq!(
+        log.try_fetch_outcome_after(invalid_non_genesis, 8),
+        Err(ReplicationError::WatermarkDiverged {
+            local_index: 3,
+            remote_index: 2,
+        })
+    );
+}

@@ -13,6 +13,7 @@ const ROOT_ENV: &str = "SHARED_LMDB_READER_SLOT_ROOT";
 const READY_ENV: &str = "SHARED_LMDB_READER_SLOT_READY";
 
 const KIND_MULTI_DB: &str = "multi-db";
+const KIND_MULTI_DB_READ_ONLY: &str = "multi-db-read-only";
 const KIND_TIMESERIES: &str = "timeseries";
 
 fn constrained_config() -> MultiDbStoreConfig {
@@ -81,6 +82,20 @@ fn reader_slot_child() {
                     .read("current", b"authority")
                     .expect("read after killed readers");
             }
+            KIND_MULTI_DB_READ_ONLY => {
+                let store = LmdbMultiDbStore::open_existing_read_only(
+                    &root,
+                    constrained_config().with_on_disk_map_size(),
+                    "reader-slot-ro-verifier",
+                )
+                .expect("open read-only multi-db store after killed readers");
+                assert_eq!(
+                    store
+                        .read("current", b"authority")
+                        .expect("read-only read after killed readers"),
+                    Some(b"ok".to_vec())
+                );
+            }
             KIND_TIMESERIES => {
                 let store = LmdbTimeseriesStore::open(
                     &root,
@@ -100,7 +115,7 @@ fn reader_slot_child() {
     assert_eq!(mode, "hold-read");
 
     let (map_size_bytes, max_dbs, max_readers) = match kind.as_str() {
-        KIND_MULTI_DB => {
+        KIND_MULTI_DB | KIND_MULTI_DB_READ_ONLY => {
             let config = constrained_config();
             (
                 config.map_size_bytes,
@@ -185,6 +200,18 @@ fn store_open_reclaims_reader_slots_left_by_killed_processes() {
         .expect("open reader slot keeper");
 
     assert_reclaims_killed_readers(root.path(), KIND_MULTI_DB);
+}
+
+#[test]
+fn read_only_store_open_reclaims_reader_slots_left_by_killed_processes() {
+    let root = tempfile::tempdir().expect("ro reader slot tempdir");
+    let keeper = LmdbMultiDbStore::open(root.path(), constrained_config(), "ro-reader-slot-keeper")
+        .expect("open reader slot keeper");
+    keeper
+        .write_transaction(|tx| tx.put("current", b"authority", b"ok"))
+        .expect("seed authority");
+
+    assert_reclaims_killed_readers(root.path(), KIND_MULTI_DB_READ_ONLY);
 }
 
 #[test]
