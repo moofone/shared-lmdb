@@ -684,11 +684,25 @@ pub fn recover_interrupted_migration(
     codec_out: &dyn Codec,
     manifest_auth: &dyn ManifestAuthenticator,
 ) -> Result<CutoverRecoveryOutcome, MigrationError> {
-    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
-    reject_leaf_symlink_or_non_dir(backup_dir, "backup dir")?;
-    let source_norm = normalize_path_inner(source_dir, true)?;
-    let shadow_norm = normalize_path(shadow_dir)?;
-    let backup_norm = normalize_path(backup_dir)?;
+    let source_norm = normalize_path_with_policy(source_dir, LeafPolicy::FollowAllowDangling)?;
+    match fs::symlink_metadata(&source_norm) {
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(MigrationError::Validation(format!(
+                "source dir {} must be a directory",
+                source_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(MigrationError::Io {
+                context: format!("failed to stat source dir {}", source_norm.display()),
+                source,
+            });
+        }
+    }
+    let shadow_norm = normalize_path_with_policy(shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
+    let backup_norm = normalize_path_with_policy(backup_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
     validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     ensure_dir_not_open_in_process(&shadow_norm, "shadow").map_err(lmdb_err_to_migration_err)?;
     ensure_dir_not_open_in_process(&backup_norm, "backup").map_err(lmdb_err_to_migration_err)?;
@@ -701,11 +715,15 @@ pub fn recover_interrupted_migration(
     let journal_text = read_bounded_utf8_file(&journal_path, "cutover journal")?;
     let journal = parse_cutover_journal(&journal_text)?;
     if !paths_equal_target(
-        &normalize_path_inner(&journal.source_dir, true)?,
+        &normalize_path_with_policy(&journal.source_dir, LeafPolicy::FollowAllowDangling)?,
         &source_norm,
-    ) || !paths_equal_target(&normalize_path(&journal.shadow_dir)?, &shadow_norm)
-        || !paths_equal_target(&normalize_path(&journal.backup_dir)?, &backup_norm)
-    {
+    ) || !paths_equal_target(
+        &normalize_path_with_policy(&journal.shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?,
+        &shadow_norm,
+    ) || !paths_equal_target(
+        &normalize_path_with_policy(&journal.backup_dir, LeafPolicy::RejectSymlinkOrNonDir)?,
+        &backup_norm,
+    ) {
         return Err(MigrationError::Validation(format!(
             "cutover journal paths do not match recovery arguments: journal=({}, {}, {}), requested=({}, {}, {})",
             journal.source_dir.display(),
@@ -722,8 +740,7 @@ pub fn recover_interrupted_migration(
     let backup_parent = parent_dir_or_dot(&backup_norm)?;
 
     let prev_norm = if let Some(prev_dir) = journal.prev_dir.as_deref() {
-        reject_leaf_symlink(prev_dir, "previous backup dir")?;
-        let prev_norm = normalize_path(prev_dir)?;
+        let prev_norm = normalize_path_with_policy(prev_dir, LeafPolicy::RejectSymlink)?;
         reject_overlap("prev_dir", &prev_norm, "source_dir", &source_norm)?;
         reject_overlap("prev_dir", &prev_norm, "shadow_dir", &shadow_norm)?;
         reject_overlap("prev_dir", &prev_norm, "backup_dir", &backup_norm)?;
@@ -1207,7 +1224,7 @@ impl<'a> MigrationRunner<'a> {
         resume_mode: ResumeMode,
     ) -> Result<MigrationReport, MigrationError> {
         let close_timeout = policies.close_timeout;
-        let (report, source_path, snapshot_txn_id, _lock) = {
+        let (report, source_path, shadow_norm, snapshot_txn_id, _lock) = {
             let runner = MigrationRunner {
                 registry,
                 source_env: store.env(),
@@ -1241,7 +1258,7 @@ impl<'a> MigrationRunner<'a> {
 
         atomic_promote(
             &source_path,
-            shadow_dir,
+            &shadow_norm,
             backup_dir,
             report.manifest.manifest_hash,
         )?;
@@ -1261,13 +1278,13 @@ impl<'a> MigrationRunner<'a> {
             ));
         }
 
-        let (report, source_path, snapshot_txn_id, _lock) =
+        let (report, source_path, shadow_norm, snapshot_txn_id, _lock) =
             self.prepare_and_build(mode, resume_mode)?;
         if mode == RunMode::Commit {
             ensure_source_unmodified(self.source_env, snapshot_txn_id)?;
             atomic_promote(
                 &source_path,
-                self.shadow_dir,
+                &shadow_norm,
                 self.backup_dir,
                 report.manifest.manifest_hash,
             )?;
@@ -1294,15 +1311,15 @@ impl<'a> MigrationRunner<'a> {
         &self,
         mode: RunMode,
         resume_mode: ResumeMode,
-    ) -> Result<(MigrationReport, PathBuf, usize, File), MigrationError> {
+    ) -> Result<(MigrationReport, PathBuf, PathBuf, usize, File), MigrationError> {
         let source_path = self.source_env.path().to_path_buf();
-        reject_leaf_symlink_or_non_dir(self.shadow_dir, "shadow dir")?;
-        reject_leaf_symlink_or_non_dir(self.backup_dir, "backup dir")?;
         let (source_norm, shadow_norm, backup_norm) = validate_distinct_non_overlapping_paths(
             &source_path,
             self.shadow_dir,
             self.backup_dir,
         )?;
+        let normalized_runner =
+            self.with_overrides(&shadow_norm, self.progress, self.policies.clone());
         ensure_dir_not_open_in_process(&shadow_norm, "shadow")
             .map_err(lmdb_err_to_migration_err)?;
         if mode == RunMode::Commit {
@@ -1378,9 +1395,9 @@ impl<'a> MigrationRunner<'a> {
         let should_run_preflight =
             if mode == RunMode::Commit && self.policies.validate_with_dry_run_first {
                 if resume_mode == ResumeMode::Resumable
-                    && path_exists(&self.shadow_dir.join(SENTINEL_FILE), "shadow sentinel")?
+                    && path_exists(&shadow_norm.join(SENTINEL_FILE), "shadow sentinel")?
                 {
-                    !sentinel_matches(self.shadow_dir, &expected_sentinel)?
+                    !sentinel_matches(&shadow_norm, &expected_sentinel)?
                 } else {
                     true
                 }
@@ -1389,7 +1406,7 @@ impl<'a> MigrationRunner<'a> {
             };
 
         if should_run_preflight {
-            let dry_shadow_dir = create_unique_staging_dir(self.shadow_dir, "dry-run")?;
+            let dry_shadow_dir = create_unique_staging_dir(&shadow_norm, "dry-run")?;
             let _dry_guard = RemoveDirGuard(dry_shadow_dir.clone());
             let _ = validate_distinct_non_overlapping_paths(
                 &source_path,
@@ -1414,7 +1431,7 @@ impl<'a> MigrationRunner<'a> {
             )?;
         }
 
-        let report = self.execute_build(
+        let report = normalized_runner.execute_build(
             mode,
             resume_mode,
             &plan,
@@ -1427,7 +1444,7 @@ impl<'a> MigrationRunner<'a> {
             codec_out_fp,
             &expected_sentinel,
         )?;
-        Ok((report, source_path, snapshot_txn_id, lock_file))
+        Ok((report, source_path, shadow_norm, snapshot_txn_id, lock_file))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2980,7 +2997,8 @@ fn prepare_shadow(
     resume_mode: ResumeMode,
     expected_sentinel: &str,
 ) -> Result<bool, MigrationError> {
-    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
+    let shadow_norm = normalize_path_with_policy(shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
+    let shadow_dir = shadow_norm.as_path();
     if expected_sentinel.len() as u64 > MAX_CONTROL_FILE_BYTES {
         return Err(MigrationError::Validation(format!(
             "migration sentinel exceeds maximum size ({} > {MAX_CONTROL_FILE_BYTES} bytes)",
@@ -3066,42 +3084,6 @@ fn strip_windows_verbatim_trailing_dot_and_sep(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn reject_leaf_symlink(path: &Path, label: &str) -> Result<(), MigrationError> {
-    reject_leaf_symlink_inner(path, label, false)
-}
-
-fn reject_leaf_symlink_or_non_dir(path: &Path, label: &str) -> Result<(), MigrationError> {
-    reject_leaf_symlink_inner(path, label, true)
-}
-
-fn reject_leaf_symlink_inner(
-    path: &Path,
-    label: &str,
-    require_dir: bool,
-) -> Result<(), MigrationError> {
-    #[cfg(windows)]
-    let target_owned = strip_windows_verbatim_trailing_dot_and_sep(path);
-    #[cfg(windows)]
-    let target = target_owned.as_path();
-    #[cfg(not(windows))]
-    let target = path.components().as_path();
-    match fs::symlink_metadata(target) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(MigrationError::Validation(format!(
-            "{label} {} must not be a symlink",
-            path.display()
-        ))),
-        Ok(meta) if require_dir && !meta.file_type().is_dir() => Err(MigrationError::Validation(
-            format!("{label} {} must be a directory", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(MigrationError::Io {
-            context: format!("failed to stat {label} {}", path.display()),
-            source,
-        }),
-    }
-}
-
 fn reject_overlap(
     name_a: &str,
     path_a: &Path,
@@ -3138,8 +3120,8 @@ fn validate_distinct_non_overlapping_paths(
     backup_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, PathBuf), MigrationError> {
     let source_norm = normalize_path(source_dir)?;
-    let shadow_norm = normalize_path(shadow_dir)?;
-    let backup_norm = normalize_path(backup_dir)?;
+    let shadow_norm = normalize_path_with_policy(shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
+    let backup_norm = normalize_path_with_policy(backup_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
     validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     Ok((source_norm, shadow_norm, backup_norm))
 }
@@ -3180,11 +3162,47 @@ impl OwnedPathComponent {
     }
 }
 
-fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
-    normalize_path_inner(path, false)
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum LeafPolicy {
+    FollowAllowDangling,
+    Follow,
+    RejectSymlink,
+    RejectSymlinkOrNonDir,
 }
 
-fn normalize_path_inner(path: &Path, allow_dangling_leaf: bool) -> Result<PathBuf, MigrationError> {
+fn validate_leaf_meta(
+    meta: &fs::Metadata,
+    display_path: &Path,
+    leaf_policy: LeafPolicy,
+) -> Result<(), MigrationError> {
+    if meta.file_type().is_symlink()
+        && matches!(
+            leaf_policy,
+            LeafPolicy::RejectSymlink | LeafPolicy::RejectSymlinkOrNonDir
+        )
+    {
+        return Err(MigrationError::Validation(format!(
+            "path {} must not be a symlink",
+            display_path.display()
+        )));
+    }
+    if !meta.file_type().is_dir() && leaf_policy == LeafPolicy::RejectSymlinkOrNonDir {
+        return Err(MigrationError::Validation(format!(
+            "path {} must be a directory",
+            display_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_path(path: &Path) -> Result<PathBuf, MigrationError> {
+    normalize_path_with_policy(path, LeafPolicy::Follow)
+}
+
+fn normalize_path_with_policy(
+    path: &Path,
+    leaf_policy: LeafPolicy,
+) -> Result<PathBuf, MigrationError> {
     use std::collections::VecDeque;
 
     let abs = if path.is_absolute() {
@@ -3211,7 +3229,34 @@ fn normalize_path_inner(path: &Path, allow_dangling_leaf: bool) -> Result<PathBu
             OwnedPathComponent::ParentDir => {
                 // Resolve symlinks on the accumulated prefix before popping `..`
                 // so `/link/../x` resolves relative to the symlink target.
-                resolve_prefix_if_exists(&mut resolved, &mut queue, &mut hops, false)?;
+                resolve_prefix_if_exists(
+                    &mut resolved,
+                    &mut queue,
+                    &mut hops,
+                    false,
+                    LeafPolicy::Follow,
+                )?;
+                match fs::metadata(resolved.as_path()) {
+                    Ok(meta) if meta.file_type().is_dir() => {}
+                    Ok(_) => {
+                        return Err(MigrationError::Validation(format!(
+                            "parent path component {} must be a directory",
+                            resolved.display()
+                        )));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(MigrationError::Validation(format!(
+                            "parent path component {} does not exist",
+                            resolved.display()
+                        )));
+                    }
+                    Err(source) => {
+                        return Err(MigrationError::Io {
+                            context: format!("failed to stat parent path {}", resolved.display()),
+                            source,
+                        });
+                    }
+                }
                 resolved.pop();
                 continue;
             }
@@ -3225,13 +3270,31 @@ fn normalize_path_inner(path: &Path, allow_dangling_leaf: bool) -> Result<PathBu
         let is_leaf = queue
             .iter()
             .all(|c| matches!(c, OwnedPathComponent::CurDir));
-        resolve_prefix_if_exists(
-            &mut resolved,
-            &mut queue,
-            &mut hops,
-            allow_dangling_leaf && is_leaf,
-        )?;
+        resolve_prefix_if_exists(&mut resolved, &mut queue, &mut hops, is_leaf, leaf_policy)?;
     }
+
+    if matches!(
+        leaf_policy,
+        LeafPolicy::RejectSymlink | LeafPolicy::RejectSymlinkOrNonDir
+    ) {
+        #[cfg(windows)]
+        let check_owned = strip_windows_verbatim_trailing_dot_and_sep(&resolved);
+        #[cfg(windows)]
+        let check_path = check_owned.as_path();
+        #[cfg(not(windows))]
+        let check_path = resolved.as_path();
+        match fs::symlink_metadata(check_path) {
+            Ok(meta) => validate_leaf_meta(&meta, path, leaf_policy)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(MigrationError::Io {
+                    context: format!("failed to stat path {}", path.display()),
+                    source,
+                });
+            }
+        }
+    }
+
     Ok(resolved)
 }
 
@@ -3239,9 +3302,16 @@ fn resolve_prefix_if_exists(
     resolved: &mut PathBuf,
     queue: &mut std::collections::VecDeque<OwnedPathComponent>,
     hops: &mut usize,
-    allow_dangling_leaf: bool,
+    is_leaf: bool,
+    leaf_policy: LeafPolicy,
 ) -> Result<(), MigrationError> {
-    let meta = match fs::symlink_metadata(resolved.as_path()) {
+    #[cfg(windows)]
+    let target_owned = strip_windows_verbatim_trailing_dot_and_sep(resolved.as_path());
+    #[cfg(windows)]
+    let target = target_owned.as_path();
+    #[cfg(not(windows))]
+    let target = resolved.as_path();
+    let meta = match fs::symlink_metadata(target) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(source) => {
@@ -3251,7 +3321,17 @@ fn resolve_prefix_if_exists(
             });
         }
     };
+    if is_leaf {
+        validate_leaf_meta(&meta, resolved.as_path(), leaf_policy)?;
+    }
+    let reject_non_dir_parent = !is_leaf && leaf_policy != LeafPolicy::FollowAllowDangling;
     if !meta.file_type().is_symlink() {
+        if reject_non_dir_parent && !meta.file_type().is_dir() {
+            return Err(MigrationError::Validation(format!(
+                "parent path component {} must be a directory",
+                resolved.display()
+            )));
+        }
         *resolved = fs::canonicalize(resolved.as_path()).map_err(|source| MigrationError::Io {
             context: format!("failed to canonicalize path {}", resolved.display()),
             source,
@@ -3260,6 +3340,18 @@ fn resolve_prefix_if_exists(
     }
     match fs::canonicalize(resolved.as_path()) {
         Ok(canon) => {
+            if reject_non_dir_parent {
+                let target_meta = fs::metadata(&canon).map_err(|source| MigrationError::Io {
+                    context: format!("failed to stat path {}", canon.display()),
+                    source,
+                })?;
+                if !target_meta.file_type().is_dir() {
+                    return Err(MigrationError::Validation(format!(
+                        "parent path component {} must be a directory",
+                        resolved.display()
+                    )));
+                }
+            }
             *resolved = canon;
             Ok(())
         }
@@ -3268,7 +3360,7 @@ fn resolve_prefix_if_exists(
             resolved.display()
         ))),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            if !allow_dangling_leaf {
+            if !(is_leaf && leaf_policy == LeafPolicy::FollowAllowDangling) {
                 return Err(MigrationError::Validation(format!(
                     "path {} is a dangling symlink",
                     resolved.display()
@@ -3773,11 +3865,9 @@ fn atomic_promote(
     backup_dir: &Path,
     manifest_hash: [u8; 32],
 ) -> Result<(), MigrationError> {
-    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
-    reject_leaf_symlink_or_non_dir(backup_dir, "backup dir")?;
     let source_norm = normalize_path(source_dir)?;
-    let shadow_norm = normalize_path(shadow_dir)?;
-    let backup_norm = normalize_path(backup_dir)?;
+    let shadow_norm = normalize_path_with_policy(shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
+    let backup_norm = normalize_path_with_policy(backup_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
     let source_parent = parent_dir_or_dot(&source_norm)?;
     let backup_parent = parent_dir_or_dot(&backup_norm)?;
     let distinct_parents = distinct_parent_dirs(&source_norm, &shadow_norm, &backup_norm)?;

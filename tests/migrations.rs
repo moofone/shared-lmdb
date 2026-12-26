@@ -5846,3 +5846,307 @@ fn recover_interrupted_migration_cleans_up_regular_file_prev_dir() {
     );
     reopened.prepare_for_closing().wait();
 }
+
+#[test]
+fn non_existent_dotdot_and_non_dir_parent_backup_paths_rejected_upfront() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+    let codec = AadRecordingCodec::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let important_file = paths.dir.path().join("important.txt");
+    std::fs::write(&important_file, b"keep-me").expect("write important file");
+
+    for bad_backup in [
+        paths
+            .dir
+            .path()
+            .join("ghost")
+            .join("..")
+            .join("important.txt"),
+        important_file.join("backup"),
+    ] {
+        let store = open_store(&paths.live);
+        let err = MigrationRunner::run_closing_store(
+            &registry,
+            store,
+            &paths.shadow,
+            &bad_backup,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &codec,
+            &auth,
+            None,
+            None,
+            run_policy(),
+        )
+        .expect_err("traversal or non-dir parent backup_dir must be rejected upfront");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for backup_dir={}, got {err:?}",
+            bad_backup.display()
+        );
+        assert!(
+            codec.seen().is_empty(),
+            "bad backup_dir {} must fail before decoding source rows",
+            bad_backup.display()
+        );
+        assert_eq!(
+            std::fs::read(&important_file).expect("important file intact"),
+            b"keep-me"
+        );
+        assert!(!paths.journal().exists());
+    }
+
+    let live = open_store(&paths.live);
+    assert_eq!(
+        live.load_from("auth", 0).expect("load intact live"),
+        vec![(1_u64, b"alice".to_vec())]
+    );
+    live.prepare_for_closing().wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn ghost_dotdot_symlink_backup_and_prev_dir_rejected_without_touching_victim() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+    let codec = AadRecordingCodec::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let victim_dir = paths.dir.path().join("victim_dir");
+    std::fs::create_dir_all(&victim_dir).expect("create victim_dir");
+    std::fs::write(victim_dir.join("secret.txt"), b"victim-secret").expect("write secret");
+    let backup_link = paths.dir.path().join("backup_link");
+    std::os::unix::fs::symlink(&victim_dir, &backup_link).expect("symlink backup_link");
+
+    for bad_backup in [
+        paths
+            .dir
+            .path()
+            .join("ghost")
+            .join("..")
+            .join("backup_link"),
+        backup_link.join("ghost").join(".."),
+    ] {
+        let store = open_store(&paths.live);
+        let err = MigrationRunner::run_closing_store(
+            &registry,
+            store,
+            &paths.shadow,
+            &bad_backup,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &codec,
+            &auth,
+            None,
+            None,
+            run_policy(),
+        )
+        .expect_err("ghost/.. symlink backup_dir must be rejected upfront");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for backup_dir={}, got {err:?}",
+            bad_backup.display()
+        );
+        assert!(
+            codec.seen().is_empty(),
+            "bad backup_dir {} must fail before decoding source rows",
+            bad_backup.display()
+        );
+        assert_eq!(
+            std::fs::read(victim_dir.join("secret.txt")).expect("victim secret intact"),
+            b"victim-secret"
+        );
+        assert!(!paths.journal().exists());
+    }
+
+    // Also verify recovery rejects `ghost/../prev_link` in journal.prev_dir.
+    let report = run_closing(
+        &registry,
+        open_store(&paths.live),
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .expect("promote live");
+    let sibling_dir = paths.dir.path().join("sibling_dir");
+    std::fs::create_dir_all(&sibling_dir).expect("create sibling_dir");
+    std::fs::write(sibling_dir.join("keep.txt"), b"sibling-keep").expect("write keep");
+    let prev_link = paths.dir.path().join("prev_link");
+    std::os::unix::fs::symlink(&sibling_dir, &prev_link).expect("symlink prev_link");
+    let bad_prev = paths.dir.path().join("ghost").join("..").join("prev_link");
+    let journal_path = write_test_journal(
+        &paths,
+        Some(&bad_prev),
+        &report.manifest.manifest_hash_hex(),
+        "",
+    );
+
+    let err =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect_err("recovery must reject ghost/../prev_link");
+    assert!(
+        matches!(err, MigrationError::Validation(_)),
+        "expected Validation for ghost/../prev_link, got {err:?}"
+    );
+    assert!(
+        journal_path.exists(),
+        "journal must remain intact on rejection"
+    );
+    assert_eq!(
+        std::fs::read(sibling_dir.join("keep.txt")).expect("sibling keep intact"),
+        b"sibling-keep"
+    );
+}
+
+#[test]
+fn recover_interrupted_migration_rejects_non_directory_source_dir() {
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let hash_hex = "ab".repeat(32);
+
+    // Regular file at source_dir.
+    {
+        let paths = TestPaths::new();
+        std::fs::write(&paths.live, b"not-a-dir").expect("write regular file at live");
+        let journal_path = write_test_journal(&paths, None, &hash_hex, "");
+
+        let err =
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("recovery must reject regular file source_dir");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for regular file source_dir, got {err:?}"
+        );
+        assert!(journal_path.exists(), "journal must remain intact");
+        assert_eq!(
+            std::fs::read(&paths.live).expect("source file intact"),
+            b"not-a-dir"
+        );
+    }
+
+    // Symlink pointing to a regular file at source_dir.
+    #[cfg(unix)]
+    {
+        let paths = TestPaths::new();
+        let regular_target = paths.dir.path().join("target_file");
+        std::fs::write(&regular_target, b"target-bytes").expect("write target file");
+        let live_link = paths.dir.path().join("live_link");
+        std::os::unix::fs::symlink(&regular_target, &live_link).expect("symlink live_link");
+        let journal_path = paths.dir.path().join(".target_file.migration.journal");
+        std::fs::write(
+            &journal_path,
+            format!(
+                "version=1\nsource_dir={}\nshadow_dir={}\nbackup_dir={}\nprev_dir=\nmanifest_hash={hash_hex}\n",
+                live_link.display(),
+                paths.shadow.display(),
+                paths.backup.display(),
+            ),
+        )
+        .expect("write journal");
+
+        let err =
+            recover_interrupted_migration(&live_link, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("recovery must reject symlink-to-file source_dir");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for symlink-to-file source_dir, got {err:?}"
+        );
+        assert!(journal_path.exists(), "journal must remain intact");
+        assert_eq!(
+            std::fs::read(&regular_target).expect("target file intact"),
+            b"target-bytes"
+        );
+    }
+}
+
+#[test]
+fn dotdot_terminated_shadow_dir_succeeds_for_dry_run_and_commit_with_preflight() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+    let codec = AadRecordingCodec::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let shadow_sub = paths.shadow.join("sub");
+    std::fs::create_dir_all(&shadow_sub).expect("create shadow/sub");
+    std::fs::write(paths.shadow.join("stale.txt"), b"stale").expect("write stale.txt");
+    let dotdot_shadow = shadow_sub.join("..");
+
+    {
+        let store = open_store(&paths.live);
+        let runner = MigrationRunner {
+            registry: &registry,
+            source_env: store.env(),
+            shadow_dir: &dotdot_shadow,
+            backup_dir: &paths.backup,
+            series_keys: &["auth"],
+            source_epoch: 1,
+            target_epoch: 2,
+            codec_in: &codec,
+            codec_out: &codec,
+            manifest_auth: &auth,
+            lossy_consent_verifier: None,
+            progress: None,
+            policies: run_policy(),
+        };
+        let dry_report = runner
+            .dry_run()
+            .expect("dry_run with ..-terminated shadow_dir must succeed");
+        assert_eq!(dry_report.records_out, 1);
+        store.prepare_for_closing().wait();
+    }
+
+    // Re-create sub and stale.txt before commit with validate_with_dry_run_first = true.
+    std::fs::create_dir_all(&shadow_sub).expect("recreate shadow/sub");
+    std::fs::write(paths.shadow.join("stale.txt"), b"stale").expect("rewrite stale.txt");
+    let mut policy = run_policy();
+    policy.validate_with_dry_run_first = true;
+    let commit_report = MigrationRunner::run_closing_store(
+        &registry,
+        open_store(&paths.live),
+        &dotdot_shadow,
+        &paths.backup,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &codec,
+        &auth,
+        None,
+        None,
+        policy,
+    )
+    .expect("commit with preflight and ..-terminated shadow_dir must succeed");
+    assert_eq!(commit_report.records_out, 1);
+
+    let reopened = open_store(&paths.live);
+    assert_eq!(
+        reopened.load_from("auth", 0).expect("load migrated live"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+    reopened.prepare_for_closing().wait();
+}
