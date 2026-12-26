@@ -338,15 +338,26 @@ impl ReplicatedLmdbStore {
         Ok(())
     }
 
+    fn resolve_passive_readiness_txn(
+        &self,
+        rtxn: &heed::RoTxn<'_, heed::WithoutTls>,
+        passive: &PassiveReplicaState,
+    ) -> Result<ReplicaReadiness, LmdbError> {
+        let persisted = self.read_readiness(rtxn)?.as_replica_readiness();
+        if persisted == Some(ReplicaReadiness::OperatorRecoveryRequired)
+            || passive.readiness() == ReplicaReadiness::OperatorRecoveryRequired
+        {
+            return Ok(ReplicaReadiness::OperatorRecoveryRequired);
+        }
+        Ok(persisted.unwrap_or_else(|| passive.readiness()))
+    }
+
     fn ensure_passive_read_eligible_txn(
         &self,
         rtxn: &heed::RoTxn<'_, heed::WithoutTls>,
         passive: &PassiveReplicaState,
     ) -> Result<(), ReplicationStoreError> {
-        let readiness = self
-            .read_readiness(rtxn)?
-            .as_replica_readiness()
-            .unwrap_or_else(|| passive.readiness());
+        let readiness = self.resolve_passive_readiness_txn(rtxn, passive)?;
         if readiness != ReplicaReadiness::FreshReadReplica {
             return Err(ReplicationError::ReplicaNotEligible { readiness }.into());
         }
@@ -462,15 +473,13 @@ impl ReplicatedLmdbStore {
         passive: &PassiveReplicaState,
     ) -> Result<ReplicaReadiness, LmdbError> {
         let rtxn = self.open_read_txn("failed to open effective readiness read txn")?;
-        if let Some(readiness) = self.read_readiness(&rtxn)?.as_replica_readiness() {
-            return Ok(readiness);
-        }
-        if passive.readiness() == ReplicaReadiness::FreshReadReplica
+        let readiness = self.resolve_passive_readiness_txn(&rtxn, passive)?;
+        if readiness == ReplicaReadiness::FreshReadReplica
             && self.read_watermark(&rtxn)? != passive.watermark()
         {
             return Ok(ReplicaReadiness::Stale);
         }
-        Ok(passive.readiness())
+        Ok(readiness)
     }
 
     /// Returns an error if the store carries a sticky persisted readiness error

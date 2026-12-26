@@ -3168,3 +3168,34 @@ fn effective_passive_readiness_returns_stale_on_watermark_mismatch() {
         ReplicaReadiness::Stale
     );
 }
+
+#[test]
+fn in_memory_operator_recovery_required_takes_precedence_over_persisted_diverged() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    store.mark_diverged(None).expect("mark store diverged");
+    passive.mark_operator_recovery_required();
+
+    assert_eq!(
+        store.effective_passive_readiness(&passive).unwrap(),
+        ReplicaReadiness::OperatorRecoveryRequired
+    );
+    assert!(matches!(
+        store.read_as_passive(&passive, KV_DB, b"k"),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::OperatorRecoveryRequired
+            }
+        ))
+    ));
+    assert!(matches!(
+        store.read_transaction_as_passive(&passive, |txn| txn.get(KV_DB, b"k")),
+        Err(ReplicationStoreError::Replication(
+            ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::OperatorRecoveryRequired
+            }
+        ))
+    ));
+}
