@@ -684,8 +684,8 @@ pub fn recover_interrupted_migration(
     codec_out: &dyn Codec,
     manifest_auth: &dyn ManifestAuthenticator,
 ) -> Result<CutoverRecoveryOutcome, MigrationError> {
-    reject_leaf_symlink(shadow_dir, "shadow dir")?;
-    reject_leaf_symlink(backup_dir, "backup dir")?;
+    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
+    reject_leaf_symlink_or_non_dir(backup_dir, "backup dir")?;
     let source_norm = normalize_path_inner(source_dir, true)?;
     let shadow_norm = normalize_path(shadow_dir)?;
     let backup_norm = normalize_path(backup_dir)?;
@@ -1296,8 +1296,8 @@ impl<'a> MigrationRunner<'a> {
         resume_mode: ResumeMode,
     ) -> Result<(MigrationReport, PathBuf, usize, File), MigrationError> {
         let source_path = self.source_env.path().to_path_buf();
-        reject_leaf_symlink(self.shadow_dir, "shadow dir")?;
-        reject_leaf_symlink(self.backup_dir, "backup dir")?;
+        reject_leaf_symlink_or_non_dir(self.shadow_dir, "shadow dir")?;
+        reject_leaf_symlink_or_non_dir(self.backup_dir, "backup dir")?;
         let (source_norm, shadow_norm, backup_norm) = validate_distinct_non_overlapping_paths(
             &source_path,
             self.shadow_dir,
@@ -2980,7 +2980,7 @@ fn prepare_shadow(
     resume_mode: ResumeMode,
     expected_sentinel: &str,
 ) -> Result<bool, MigrationError> {
-    reject_leaf_symlink(shadow_dir, "shadow dir")?;
+    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
     if expected_sentinel.len() as u64 > MAX_CONTROL_FILE_BYTES {
         return Err(MigrationError::Validation(format!(
             "migration sentinel exceeds maximum size ({} > {MAX_CONTROL_FILE_BYTES} bytes)",
@@ -3067,6 +3067,18 @@ fn strip_windows_verbatim_trailing_dot_and_sep(path: &Path) -> PathBuf {
 }
 
 fn reject_leaf_symlink(path: &Path, label: &str) -> Result<(), MigrationError> {
+    reject_leaf_symlink_inner(path, label, false)
+}
+
+fn reject_leaf_symlink_or_non_dir(path: &Path, label: &str) -> Result<(), MigrationError> {
+    reject_leaf_symlink_inner(path, label, true)
+}
+
+fn reject_leaf_symlink_inner(
+    path: &Path,
+    label: &str,
+    require_dir: bool,
+) -> Result<(), MigrationError> {
     #[cfg(windows)]
     let target_owned = strip_windows_verbatim_trailing_dot_and_sep(path);
     #[cfg(windows)]
@@ -3078,6 +3090,9 @@ fn reject_leaf_symlink(path: &Path, label: &str) -> Result<(), MigrationError> {
             "{label} {} must not be a symlink",
             path.display()
         ))),
+        Ok(meta) if require_dir && !meta.file_type().is_dir() => Err(MigrationError::Validation(
+            format!("{label} {} must be a directory", path.display()),
+        )),
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(MigrationError::Io {
@@ -3646,13 +3661,40 @@ fn cleanup_prev_and_journal(
     distinct_parents: &[PathBuf],
 ) -> Result<(), MigrationError> {
     fsync_all_dirs(distinct_parents)?;
-    if let Some(prev) = prev_dir
-        && path_exists(prev, "previous backup dir")?
-    {
-        fs::remove_dir_all(prev).map_err(io_err(|| {
-            format!("failed to remove previous backup {}", prev.display())
-        }))?;
-        fsync_dir(backup_parent)?;
+    if let Some(prev) = prev_dir {
+        #[cfg(windows)]
+        let prev_owned = strip_windows_verbatim_trailing_dot_and_sep(prev);
+        #[cfg(windows)]
+        let prev_target = prev_owned.as_path();
+        #[cfg(not(windows))]
+        let prev_target = prev.components().as_path();
+        match fs::symlink_metadata(prev_target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(MigrationError::Validation(format!(
+                    "previous backup dir {} must not be a symlink",
+                    prev.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                fs::remove_dir_all(prev).map_err(io_err(|| {
+                    format!("failed to remove previous backup {}", prev.display())
+                }))?;
+                fsync_dir(backup_parent)?;
+            }
+            Ok(_) => {
+                fs::remove_file(prev).map_err(io_err(|| {
+                    format!("failed to remove previous backup {}", prev.display())
+                }))?;
+                fsync_dir(backup_parent)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(MigrationError::Io {
+                    context: format!("failed to stat previous backup dir {}", prev.display()),
+                    source,
+                });
+            }
+        }
     }
     remove_file_if_exists(journal_path, "cutover journal")?;
     fsync_dir(source_parent)?;
@@ -3731,8 +3773,8 @@ fn atomic_promote(
     backup_dir: &Path,
     manifest_hash: [u8; 32],
 ) -> Result<(), MigrationError> {
-    reject_leaf_symlink(shadow_dir, "shadow dir")?;
-    reject_leaf_symlink(backup_dir, "backup dir")?;
+    reject_leaf_symlink_or_non_dir(shadow_dir, "shadow dir")?;
+    reject_leaf_symlink_or_non_dir(backup_dir, "backup dir")?;
     let source_norm = normalize_path(source_dir)?;
     let shadow_norm = normalize_path(shadow_dir)?;
     let backup_norm = normalize_path(backup_dir)?;

@@ -1409,9 +1409,12 @@ impl PassiveReplicaState {
         Ok(())
     }
 
-    /// Marks this replica as [`ReplicaReadiness::Diverged`].
+    /// Marks this replica as [`ReplicaReadiness::Diverged`] unless it is already
+    /// in [`ReplicaReadiness::OperatorRecoveryRequired`].
     pub fn mark_diverged(&mut self) {
-        self.readiness = ReplicaReadiness::Diverged;
+        if self.readiness != ReplicaReadiness::OperatorRecoveryRequired {
+            self.readiness = ReplicaReadiness::Diverged;
+        }
     }
 
     /// Marks this replica as [`ReplicaReadiness::OperatorRecoveryRequired`].

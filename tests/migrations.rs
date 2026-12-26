@@ -5679,3 +5679,170 @@ fn fixture_harness_sets_nonzero_source_epoch_metadata() {
     assert_eq!(report.records_in, 2);
     assert_eq!(report.records_out, 2);
 }
+
+#[test]
+fn non_directory_backup_and_shadow_are_rejected_upfront() {
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+
+    // 1. Regular file at backup_dir must fail run_closing_store with Validation
+    //    before touching live or leaving a cutover journal behind.
+    {
+        let paths = TestPaths::new();
+        let codec = AadRecordingCodec::default();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        std::fs::write(&paths.backup, b"not-a-directory").expect("write backup regular file");
+
+        let store = open_store(&paths.live);
+        let err = run_closing(
+            &registry,
+            store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .expect_err("regular file backup_dir must be rejected upfront");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for regular file backup_dir, got {err:?}"
+        );
+        assert!(
+            codec.seen().is_empty(),
+            "regular file backup_dir must fail before decoding source rows"
+        );
+        assert!(
+            !paths.journal().exists(),
+            "cutover journal must not be created when backup_dir is not a directory"
+        );
+        assert_eq!(
+            std::fs::read(&paths.backup).expect("backup file intact"),
+            b"not-a-directory"
+        );
+        let reopened = open_store(&paths.live);
+        assert_eq!(
+            reopened.load_from("auth", 0).expect("reopen live"),
+            vec![(1_u64, b"alice".to_vec())]
+        );
+        reopened.prepare_for_closing().wait();
+
+        let rec_err =
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("recovery must reject regular file backup_dir");
+        assert!(
+            matches!(rec_err, MigrationError::Validation(_)),
+            "expected Validation from recovery for regular file backup_dir, got {rec_err:?}"
+        );
+    }
+
+    // 2. Regular file at shadow_dir must fail dry_run with Validation
+    //    before running any transform/decode pass.
+    {
+        let paths = TestPaths::new();
+        let codec = AadRecordingCodec::default();
+        seed_store_at_epoch(
+            &paths.live,
+            &[("auth", vec![(1_u64, b"alice".as_slice())])],
+            1,
+        );
+        std::fs::write(&paths.shadow, b"not-a-directory").expect("write shadow regular file");
+
+        let store = open_store(&paths.live);
+        let err = make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .dry_run()
+        .expect_err("regular file shadow_dir must be rejected upfront");
+        assert!(
+            matches!(err, MigrationError::Validation(_)),
+            "expected Validation for regular file shadow_dir, got {err:?}"
+        );
+        assert!(
+            codec.seen().is_empty(),
+            "regular file shadow_dir must fail before decoding source rows"
+        );
+        assert!(!paths.journal().exists());
+        assert_eq!(
+            std::fs::read(&paths.shadow).expect("shadow file intact"),
+            b"not-a-directory"
+        );
+
+        let rec_err =
+            recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+                .expect_err("recovery must reject regular file shadow_dir");
+        assert!(
+            matches!(rec_err, MigrationError::Validation(_)),
+            "expected Validation from recovery for regular file shadow_dir, got {rec_err:?}"
+        );
+        store.prepare_for_closing().wait();
+    }
+}
+
+#[test]
+fn recover_interrupted_migration_cleans_up_regular_file_prev_dir() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+    let report = run_closing(
+        &registry,
+        open_store(&paths.live),
+        &paths,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &auth,
+        run_policy(),
+    )
+    .expect("promote live");
+
+    let prev_file = paths.dir.path().join(".live.preupgrade.prev.1.1");
+    std::fs::write(&prev_file, b"stale-prev-file").expect("write regular file prev_dir");
+    let journal_path = write_test_journal(
+        &paths,
+        Some(&prev_file),
+        &report.manifest.manifest_hash_hex(),
+        "",
+    );
+
+    let outcome =
+        recover_interrupted_migration(&paths.live, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect("recovery must clean up regular file prev_dir");
+    assert_eq!(outcome, CutoverRecoveryOutcome::RolledForward);
+    assert!(
+        !prev_file.exists(),
+        "regular file prev_dir must be removed on roll-forward recovery"
+    );
+    assert!(
+        !journal_path.exists(),
+        "cutover journal must be removed after cleanup"
+    );
+
+    let reopened = open_store(&paths.live);
+    assert_eq!(
+        reopened.load_from("auth", 0).expect("load reopened live"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+    reopened.prepare_for_closing().wait();
+}
