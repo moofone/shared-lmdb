@@ -3040,40 +3040,54 @@ fn strip_windows_verbatim_trailing_dot_and_sep(path: &Path) -> PathBuf {
     let Some(raw) = normalized.to_str() else {
         return normalized.to_path_buf();
     };
-    let min_len = if let Some(rest) = raw
-        .as_bytes()
+    let bytes = raw.as_bytes();
+    let root_end_after = |offset: usize, segments: usize| -> Option<usize> {
+        let mut pos = offset;
+        for _ in 0..segments {
+            let seg_len = bytes
+                .get(pos..)?
+                .iter()
+                .position(|&b| matches!(b, b'\\' | b'/'))?;
+            if seg_len == 0 {
+                return None;
+            }
+            pos += seg_len + 1;
+        }
+        Some(pos)
+    };
+    let min_len = if bytes
         .get(..4)
-        .filter(|p| p.eq_ignore_ascii_case(br"\\?\"))
-        .and_then(|_| raw.get(4..))
+        .is_some_and(|p| p.eq_ignore_ascii_case(br"\\?\"))
     {
+        let rest = &bytes[4..];
         if rest
-            .as_bytes()
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
         {
-            8
+            root_end_after(8, 2).unwrap_or(8)
         } else if rest.len() >= 3
-            && rest.as_bytes()[0].is_ascii_alphabetic()
-            && rest.as_bytes()[1] == b':'
-            && matches!(rest.as_bytes()[2], b'\\' | b'/')
+            && rest[0].is_ascii_alphabetic()
+            && rest[1] == b':'
+            && matches!(rest[2], b'\\' | b'/')
         {
             7
         } else {
-            4
+            root_end_after(4, 1).unwrap_or(4)
         }
+    } else if bytes.starts_with(br"\\.\") || bytes.starts_with(br"//./") {
+        root_end_after(4, 1).unwrap_or(4)
+    } else if bytes.starts_with(br"\\") || bytes.starts_with(br"//") {
+        root_end_after(2, 2).unwrap_or(2)
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        3
+    } else if raw.starts_with(['\\', '/']) {
+        1
     } else {
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/')
-        {
-            3
-        } else if raw.starts_with(['\\', '/']) {
-            1
-        } else {
-            0
-        }
+        0
     };
     let mut s = raw;
     loop {
@@ -3392,6 +3406,8 @@ fn resolve_prefix_if_exists(
                 context: format!("failed to read symlink target {}", resolved.display()),
                 source: link_err,
             })?;
+            #[cfg(windows)]
+            let target = strip_windows_verbatim_trailing_dot_and_sep(&target);
             if target.is_absolute() {
                 resolved.clear();
             } else {
@@ -5016,12 +5032,60 @@ mod tests {
             Path::new(r"\\?\C:\dir\日本語")
         );
         assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\"
+            )),
+            Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\."
+            )),
+            Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\."
+            )),
+            Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\"
+            )),
+            Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir")
+        );
+        assert_eq!(
             strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\link\.")),
             Path::new(r"\\?\UNC\srv\share\link")
         );
         assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\link\")),
+            Path::new(r"\\?\UNC\srv\share\link")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\")),
+            Path::new(r"\\?\UNC\srv\share\")
+        );
+        assert_eq!(
             strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\?\UNC\srv\share\.")),
-            Path::new(r"\\?\UNC\srv\share")
+            Path::new(r"\\?\UNC\srv\share\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\srv\share\")),
+            Path::new(r"\\srv\share\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\srv\share\.")),
+            Path::new(r"\\srv\share\")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\srv\share\link\.")),
+            Path::new(r"\\srv\share\link")
+        );
+        assert_eq!(
+            strip_windows_verbatim_trailing_dot_and_sep(Path::new(r"\\srv\share\link\")),
+            Path::new(r"\\srv\share\link")
         );
     }
 
