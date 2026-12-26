@@ -6257,3 +6257,82 @@ fn verbatim_trailing_dot_shadow_symlink_is_rejected_and_real_dir_normalizes() {
             .expect("verbatim trailing-dot real shadow_dir must normalize cleanly");
     assert!(matches!(outcome, CutoverRecoveryOutcome::NoJournal));
 }
+
+#[cfg(windows)]
+#[test]
+fn recover_interrupted_migration_handles_dangling_verbatim_trailing_dot_source_symlink() {
+    let paths = TestPaths::new();
+    let verbatim_live_dot = {
+        let s = paths.live.to_string_lossy();
+        let body = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(format!(r"\\?\{body}\."))
+    };
+    let link_dir = paths.dir.path().join("live_symlink");
+    match std::os::windows::fs::symlink_dir(&verbatim_live_dot, &link_dir) {
+        Ok(()) => {}
+        // ERROR_PRIVILEGE_NOT_HELD on unprivileged local Windows hosts
+        Err(err) if err.raw_os_error() == Some(1314) => return,
+        Err(err) => panic!("symlink_dir failed: {err}"),
+    }
+
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let report = {
+        let store = open_store(&paths.live);
+        let report = make_runner(
+            &registry,
+            &store,
+            &paths,
+            &["auth"],
+            1,
+            2,
+            &codec,
+            &auth,
+            run_policy(),
+        )
+        .dry_run()
+        .expect("build shadow");
+        store.prepare_for_closing().wait();
+        report
+    };
+
+    std::fs::rename(&paths.live, &paths.backup).expect("simulate live -> backup rename");
+    assert!(
+        std::fs::symlink_metadata(&link_dir)
+            .expect("lstat link")
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        !link_dir.exists(),
+        "link_dir should be dangling mid-cutover"
+    );
+    let journal_path = write_test_journal(&paths, None, &report.manifest.manifest_hash_hex(), "");
+
+    assert_eq!(
+        recover_interrupted_migration(&link_dir, &paths.shadow, &paths.backup, &codec, &auth)
+            .expect("recover roll-forward through dangling verbatim trailing-dot symlink"),
+        CutoverRecoveryOutcome::RolledForward
+    );
+    assert!(!journal_path.exists());
+    assert!(
+        std::fs::symlink_metadata(&link_dir)
+            .expect("lstat link after recovery")
+            .file_type()
+            .is_symlink()
+    );
+    let live_store = open_store(&paths.live);
+    assert_eq!(
+        live_store.load_from("auth", 0).expect("live rows"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+    verify_migration_artifacts(live_store.env(), &codec, &auth).expect("verify rolled forward");
+    live_store.prepare_for_closing().wait();
+}
