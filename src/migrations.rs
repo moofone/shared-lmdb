@@ -1224,7 +1224,7 @@ impl<'a> MigrationRunner<'a> {
         resume_mode: ResumeMode,
     ) -> Result<MigrationReport, MigrationError> {
         let close_timeout = policies.close_timeout;
-        let (report, source_path, shadow_norm, snapshot_txn_id, _lock) = {
+        let (report, source_norm, shadow_norm, backup_norm, snapshot_txn_id, _lock) = {
             let runner = MigrationRunner {
                 registry,
                 source_env: store.env(),
@@ -1251,15 +1251,15 @@ impl<'a> MigrationRunner<'a> {
             )));
         }
         // Re-verify after all cloned handles have closed to eliminate the TOCTOU write window.
-        let (verify_env, verify_guard) = open_recovery_env(&source_path)?;
+        let (verify_env, verify_guard) = open_recovery_env(&source_norm)?;
         let post_close_check = ensure_source_unmodified(&verify_env, snapshot_txn_id);
         close_recovery_env(verify_env, verify_guard);
         post_close_check?;
 
         atomic_promote(
-            &source_path,
+            &source_norm,
             &shadow_norm,
-            backup_dir,
+            &backup_norm,
             report.manifest.manifest_hash,
         )?;
         emit_finished(progress, &report);
@@ -1278,14 +1278,14 @@ impl<'a> MigrationRunner<'a> {
             ));
         }
 
-        let (report, source_path, shadow_norm, snapshot_txn_id, _lock) =
+        let (report, source_norm, shadow_norm, backup_norm, snapshot_txn_id, _lock) =
             self.prepare_and_build(mode, resume_mode)?;
         if mode == RunMode::Commit {
             ensure_source_unmodified(self.source_env, snapshot_txn_id)?;
             atomic_promote(
-                &source_path,
+                &source_norm,
                 &shadow_norm,
-                self.backup_dir,
+                &backup_norm,
                 report.manifest.manifest_hash,
             )?;
         }
@@ -1311,7 +1311,7 @@ impl<'a> MigrationRunner<'a> {
         &self,
         mode: RunMode,
         resume_mode: ResumeMode,
-    ) -> Result<(MigrationReport, PathBuf, PathBuf, usize, File), MigrationError> {
+    ) -> Result<(MigrationReport, PathBuf, PathBuf, PathBuf, usize, File), MigrationError> {
         let source_path = self.source_env.path().to_path_buf();
         let (source_norm, shadow_norm, backup_norm) = validate_distinct_non_overlapping_paths(
             &source_path,
@@ -1409,9 +1409,9 @@ impl<'a> MigrationRunner<'a> {
             let dry_shadow_dir = create_unique_staging_dir(&shadow_norm, "dry-run")?;
             let _dry_guard = RemoveDirGuard(dry_shadow_dir.clone());
             let _ = validate_distinct_non_overlapping_paths(
-                &source_path,
+                &source_norm,
                 &dry_shadow_dir,
-                self.backup_dir,
+                &backup_norm,
             )?;
             let mut dry_policies = self.policies.clone();
             dry_policies.validate_with_dry_run_first = false;
@@ -1419,6 +1419,7 @@ impl<'a> MigrationRunner<'a> {
             dry_runner.execute_build(
                 RunMode::DryRun,
                 ResumeMode::Fresh,
+                &source_norm,
                 &plan,
                 &selected_series_keys,
                 &rtxn,
@@ -1434,6 +1435,7 @@ impl<'a> MigrationRunner<'a> {
         let report = normalized_runner.execute_build(
             mode,
             resume_mode,
+            &source_norm,
             &plan,
             &selected_series_keys,
             &rtxn,
@@ -1444,7 +1446,14 @@ impl<'a> MigrationRunner<'a> {
             codec_out_fp,
             &expected_sentinel,
         )?;
-        Ok((report, source_path, shadow_norm, snapshot_txn_id, lock_file))
+        Ok((
+            report,
+            source_norm,
+            shadow_norm,
+            backup_norm,
+            snapshot_txn_id,
+            lock_file,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1452,6 +1461,7 @@ impl<'a> MigrationRunner<'a> {
         &self,
         mode: RunMode,
         resume_mode: ResumeMode,
+        source_norm: &Path,
         plan: &[MigrationStep],
         selected_series_keys: &[&str],
         rtxn: &RoTxn<'_>,
@@ -1629,6 +1639,7 @@ impl<'a> MigrationRunner<'a> {
         let manifest = self.finalize_shadow_manifest(
             shadow_env,
             shadow_guard,
+            source_norm,
             snapshot,
             selected_series_keys,
             codec_in_fp,
@@ -2040,6 +2051,7 @@ impl<'a> MigrationRunner<'a> {
         &self,
         shadow_env: Env<WithoutTls>,
         shadow_guard: OpenEnvHandle,
+        source_norm: &Path,
         snapshot: &SourceSnapshot,
         selected_series_keys: &[&str],
         codec_in_fp: [u8; 32],
@@ -2093,7 +2105,7 @@ impl<'a> MigrationRunner<'a> {
             .force_sync()
             .map_err(heed_err(|| "failed to fsync complete shadow env"))?;
 
-        write_manifest_files_to_shadow(self.source_env.path(), self.shadow_dir, &manifest)?;
+        write_manifest_files_to_shadow(source_norm, self.shadow_dir, &manifest)?;
         clear_checkpoint(&shadow_env)?;
         shadow_env.force_sync().map_err(heed_err(
             || "failed to fsync shadow env after clearing checkpoint",
@@ -3215,6 +3227,8 @@ fn normalize_path_with_policy(
             })?
             .join(path)
     };
+    #[cfg(windows)]
+    let abs = strip_windows_verbatim_trailing_dot_and_sep(&abs);
     let mut queue: VecDeque<OwnedPathComponent> = OwnedPathComponent::from_path(&abs).into();
     let mut resolved = PathBuf::new();
     let mut hops = 0usize;
@@ -3324,7 +3338,8 @@ fn resolve_prefix_if_exists(
     if is_leaf {
         validate_leaf_meta(&meta, resolved.as_path(), leaf_policy)?;
     }
-    let reject_non_dir_parent = !is_leaf && leaf_policy != LeafPolicy::FollowAllowDangling;
+    let reject_non_dir_parent =
+        !is_leaf && (cfg!(windows) || leaf_policy != LeafPolicy::FollowAllowDangling);
     if !meta.file_type().is_symlink() {
         if reject_non_dir_parent && !meta.file_type().is_dir() {
             return Err(MigrationError::Validation(format!(
@@ -3332,13 +3347,13 @@ fn resolve_prefix_if_exists(
                 resolved.display()
             )));
         }
-        *resolved = fs::canonicalize(resolved.as_path()).map_err(|source| MigrationError::Io {
+        *resolved = fs::canonicalize(target).map_err(|source| MigrationError::Io {
             context: format!("failed to canonicalize path {}", resolved.display()),
             source,
         })?;
         return Ok(());
     }
-    match fs::canonicalize(resolved.as_path()) {
+    match fs::canonicalize(target) {
         Ok(canon) => {
             if reject_non_dir_parent {
                 let target_meta = fs::metadata(&canon).map_err(|source| MigrationError::Io {
@@ -3373,11 +3388,10 @@ fn resolve_prefix_if_exists(
                     resolved.display()
                 )));
             }
-            let target =
-                fs::read_link(resolved.as_path()).map_err(|link_err| MigrationError::Io {
-                    context: format!("failed to read symlink target {}", resolved.display()),
-                    source: link_err,
-                })?;
+            let target = fs::read_link(target).map_err(|link_err| MigrationError::Io {
+                context: format!("failed to read symlink target {}", resolved.display()),
+                source: link_err,
+            })?;
             if target.is_absolute() {
                 resolved.clear();
             } else {
@@ -3868,6 +3882,7 @@ fn atomic_promote(
     let source_norm = normalize_path(source_dir)?;
     let shadow_norm = normalize_path_with_policy(shadow_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
     let backup_norm = normalize_path_with_policy(backup_dir, LeafPolicy::RejectSymlinkOrNonDir)?;
+    validate_distinct_non_overlapping_normalized(&source_norm, &shadow_norm, &backup_norm)?;
     let source_parent = parent_dir_or_dot(&source_norm)?;
     let backup_parent = parent_dir_or_dot(&backup_norm)?;
     let distinct_parents = distinct_parent_dirs(&source_norm, &shadow_norm, &backup_norm)?;
