@@ -2841,3 +2841,330 @@ fn read_as_passive_rejects_stale_passive_watermark_after_snapshot_install() {
         "expected WatermarkDiverged(5, 1), got {err_txn:?}"
     );
 }
+
+#[test]
+fn fresh_read_replica_downgrades_to_stale_on_post_validation_apply_failure() {
+    use shared_lmdb::replication::{CommittedBatch, SyncWatermark};
+
+    let src_dir = TempDir::new().unwrap();
+    let src = open_store(src_dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = src
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = src
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let rec2 = src
+        .execute_active_write(&mut active, encode_kv_payload(b"k2", b"v2"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+    let rec3 = src
+        .execute_active_write(&mut active, encode_kv_payload(b"k3", b"v3"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    let helper_make_fresh = |store: &ReplicatedLmdbStore| {
+        let mut passive = store.restore_passive_state(2).unwrap();
+        store
+            .apply_committed_batch_atomic(
+                &mut passive,
+                &CommittedBatch {
+                    records: vec![rec1.clone()],
+                },
+                DurabilityPolicy::LocalOnly,
+                None,
+                |txn, records| {
+                    for r in records {
+                        let (k, v) = decode_kv_payload(&r.payload);
+                        txn.put(KV_DB, k, v)?;
+                    }
+                    Ok(())
+                },
+            )
+            .expect("apply rec1 to reach FreshReadReplica");
+        assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
+        passive
+    };
+
+    // 1. Pre-check failure (invalid proof) leaves FreshReadReplica intact.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = helper_make_fresh(&store);
+        let wm1 = passive.watermark();
+        let mut bad_rec2 = rec2.clone();
+        bad_rec2.proof.ack_replicas.clear();
+        let err = store
+            .apply_committed_batch_atomic(
+                &mut passive,
+                &CommittedBatch {
+                    records: vec![bad_rec2],
+                },
+                DurabilityPolicy::RequirePassiveAcks { min_acks: 1 },
+                None,
+                |_, _| Ok(()),
+            )
+            .expect_err("invalid proof must fail pre-check");
+        assert!(matches!(err, ReplicationStoreError::Replication(_)));
+        assert_eq!(passive.readiness(), ReplicaReadiness::FreshReadReplica);
+        assert_eq!(passive.watermark(), wm1);
+        assert_eq!(
+            store.read_as_passive(&passive, KV_DB, b"k1").unwrap(),
+            Some(b"v1".to_vec())
+        );
+    }
+
+    // 2. apply_committed_batch_atomic post-validation failure downgrades to Stale.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = helper_make_fresh(&store);
+        let wm1 = passive.watermark();
+        let err = store
+            .apply_committed_batch_atomic(
+                &mut passive,
+                &CommittedBatch {
+                    records: vec![rec2.clone()],
+                },
+                DurabilityPolicy::LocalOnly,
+                None,
+                |_, _| Err(LmdbError::Validation("batch domain failure".to_string())),
+            )
+            .expect_err("batch domain error must fail");
+        assert!(matches!(err, ReplicationStoreError::Lmdb(_)));
+        assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+        assert_eq!(passive.watermark(), wm1);
+        let read_err = store
+            .read_as_passive(&passive, KV_DB, b"k1")
+            .expect_err("downgraded Stale replica must reject reads");
+        assert!(matches!(
+            read_err,
+            ReplicationStoreError::Replication(ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::Stale
+            })
+        ));
+    }
+
+    // 3. confirm_staged_committed_atomic post-validation failure downgrades to Stale.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = helper_make_fresh(&store);
+        let wm1 = passive.watermark();
+        let prepared = shared_lmdb::replication::PreparedRecord {
+            leader_epoch: rec2.leader_epoch,
+            index: rec2.index,
+            previous_hash: rec2.previous_hash,
+            record_hash: rec2.record_hash,
+            writer_replica_id: rec2.writer_replica_id,
+            payload: rec2.payload.clone(),
+        };
+        store
+            .stage_prepared_atomic(&passive, &prepared, None)
+            .expect("stage rec2");
+        let err = store
+            .confirm_staged_committed_atomic(
+                &mut passive,
+                &rec2,
+                DurabilityPolicy::LocalOnly,
+                None,
+                |_, _| Err(LmdbError::Validation("confirm domain failure".to_string())),
+            )
+            .expect_err("confirm domain error must fail");
+        assert!(matches!(err, ReplicationStoreError::Lmdb(_)));
+        assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+        assert_eq!(passive.watermark(), wm1);
+        let read_err = store
+            .read_as_passive(&passive, KV_DB, b"k1")
+            .expect_err("downgraded Stale replica must reject reads");
+        assert!(matches!(
+            read_err,
+            ReplicationStoreError::Replication(ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::Stale
+            })
+        ));
+    }
+
+    // 4. install_snapshot_atomic post-validation failure downgrades to Stale.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+        let mut passive = helper_make_fresh(&store);
+        let wm1 = passive.watermark();
+        let snap_wm = SyncWatermark {
+            leader_epoch: rec3.leader_epoch,
+            committed_index: rec3.index,
+            applied_index: rec3.index,
+            last_applied_hash: rec3.record_hash,
+        };
+        let err = store
+            .install_snapshot_atomic(&mut passive, snap_wm, |_| {
+                Err(LmdbError::Validation("snapshot domain failure".to_string()))
+            })
+            .expect_err("snapshot domain error must fail");
+        assert!(matches!(err, ReplicationStoreError::Lmdb(_)));
+        assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+        assert_eq!(passive.watermark(), wm1);
+        let read_err = store
+            .read_as_passive(&passive, KV_DB, b"k1")
+            .expect_err("downgraded Stale replica must reject reads");
+        assert!(matches!(
+            read_err,
+            ReplicationStoreError::Replication(ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::Stale
+            })
+        ));
+    }
+
+    // 5. install_snapshot_from_db_atomic post-validation failure downgrades to Stale.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = open_store_with_snap_db(dir.path());
+        let mut passive = helper_make_fresh(&store);
+        let wm1 = passive.watermark();
+        store
+            .store()
+            .write_transaction(|txn| txn.put(SNAP_DB, b"sk1", b"sv1"))
+            .unwrap();
+        let snap_wm = SyncWatermark {
+            leader_epoch: rec3.leader_epoch,
+            committed_index: rec3.index,
+            applied_index: rec3.index,
+            last_applied_hash: rec3.record_hash,
+        };
+        let err = store
+            .install_snapshot_from_db_atomic(&mut passive, snap_wm, SNAP_DB, &[KV_DB], |_, _, _| {
+                Err(LmdbError::Validation(
+                    "snapshot-from-db apply_row failure".to_string(),
+                ))
+            })
+            .expect_err("snapshot-from-db apply_row error must fail");
+        assert!(matches!(err, ReplicationStoreError::Lmdb(_)));
+        assert_eq!(passive.readiness(), ReplicaReadiness::Stale);
+        assert_eq!(passive.watermark(), wm1);
+        let read_err = store
+            .read_as_passive(&passive, KV_DB, b"k1")
+            .expect_err("downgraded Stale replica must reject reads");
+        assert!(matches!(
+            read_err,
+            ReplicationStoreError::Replication(ReplicationError::ReplicaNotEligible {
+                readiness: ReplicaReadiness::Stale
+            })
+        ));
+    }
+}
+
+#[test]
+fn mark_diverged_rejects_operator_recovery_required() {
+    use shared_lmdb::replication::SyncWatermark;
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive = store.restore_passive_state(2).unwrap();
+
+    store
+        .mark_operator_recovery_required(Some(&mut passive))
+        .expect("mark operator recovery required");
+    assert_eq!(
+        store.persisted_readiness().unwrap(),
+        PersistedReadiness::OperatorRecoveryRequired
+    );
+    assert_eq!(
+        passive.readiness(),
+        ReplicaReadiness::OperatorRecoveryRequired
+    );
+
+    let err = store
+        .mark_diverged(Some(&mut passive))
+        .expect_err("mark_diverged must not downgrade OperatorRecoveryRequired");
+    assert!(matches!(err, LmdbError::Validation(_)));
+    assert_eq!(
+        store.persisted_readiness().unwrap(),
+        PersistedReadiness::OperatorRecoveryRequired
+    );
+    assert_eq!(
+        passive.readiness(),
+        ReplicaReadiness::OperatorRecoveryRequired
+    );
+
+    let snap_wm = SyncWatermark {
+        leader_epoch: 1,
+        committed_index: 5,
+        applied_index: 5,
+        last_applied_hash: [0x44; 32],
+    };
+    let snap_err = store
+        .install_snapshot_atomic(&mut passive, snap_wm, |txn| txn.put(KV_DB, b"k", b"v"))
+        .expect_err("snapshot install must still be blocked by OperatorRecoveryRequired");
+    assert!(matches!(
+        snap_err,
+        ReplicationStoreError::Replication(ReplicationError::ReplicaNotEligible {
+            readiness: ReplicaReadiness::OperatorRecoveryRequired
+        })
+    ));
+}
+
+#[test]
+fn effective_passive_readiness_returns_stale_on_watermark_mismatch() {
+    use shared_lmdb::replication::{CommittedBatch, SyncWatermark};
+
+    let dir_src = TempDir::new().unwrap();
+    let src = open_store(dir_src.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut active = src
+        .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+        .unwrap();
+    let rec1 = src
+        .execute_active_write(&mut active, encode_kv_payload(b"k1", b"v1"), |txn, p| {
+            let (k, v) = decode_kv_payload(&p.payload);
+            txn.put(KV_DB, k, v)
+        })
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let store = open_store(dir.path(), 4 * 1024 * 1024, DurabilityMode::NoSync);
+    let mut passive_a = store.restore_passive_state(2).unwrap();
+    store
+        .apply_committed_batch_atomic(
+            &mut passive_a,
+            &CommittedBatch {
+                records: vec![rec1],
+            },
+            DurabilityPolicy::LocalOnly,
+            None,
+            |txn, records| {
+                for r in records {
+                    let (k, v) = decode_kv_payload(&r.payload);
+                    txn.put(KV_DB, k, v)?;
+                }
+                Ok(())
+            },
+        )
+        .expect("apply record 1 with passive_a");
+    assert_eq!(
+        store.effective_passive_readiness(&passive_a).unwrap(),
+        ReplicaReadiness::FreshReadReplica
+    );
+
+    let mut passive_b = store.restore_passive_state(3).unwrap();
+    let wm5 = SyncWatermark {
+        leader_epoch: 1,
+        committed_index: 5,
+        applied_index: 5,
+        last_applied_hash: [0x55; 32],
+    };
+    store
+        .install_snapshot_atomic(&mut passive_b, wm5, |txn| txn.put(KV_DB, b"k1", b"v5"))
+        .expect("install snapshot wm5 via passive_b");
+
+    assert_eq!(
+        store.effective_passive_readiness(&passive_a).unwrap(),
+        ReplicaReadiness::Stale
+    );
+}

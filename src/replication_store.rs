@@ -454,15 +454,23 @@ impl ReplicatedLmdbStore {
     }
 
     /// Computes effective passive readiness by overlaying any sticky persisted
-    /// error state (`Diverged` / `OperatorRecoveryRequired`) onto `passive`.
+    /// error state (`Diverged` / `OperatorRecoveryRequired`) onto `passive` and
+    /// treating a [`ReplicaReadiness::FreshReadReplica`] whose watermark no
+    /// longer matches the persisted watermark as [`ReplicaReadiness::Stale`].
     pub fn effective_passive_readiness(
         &self,
         passive: &PassiveReplicaState,
     ) -> Result<ReplicaReadiness, LmdbError> {
-        Ok(self
-            .persisted_readiness()?
-            .as_replica_readiness()
-            .unwrap_or_else(|| passive.readiness()))
+        let rtxn = self.open_read_txn("failed to open effective readiness read txn")?;
+        if let Some(readiness) = self.read_readiness(&rtxn)?.as_replica_readiness() {
+            return Ok(readiness);
+        }
+        if passive.readiness() == ReplicaReadiness::FreshReadReplica
+            && self.read_watermark(&rtxn)? != passive.watermark()
+        {
+            return Ok(ReplicaReadiness::Stale);
+        }
+        Ok(passive.readiness())
     }
 
     /// Returns an error if the store carries a sticky persisted readiness error
@@ -502,11 +510,32 @@ impl ReplicatedLmdbStore {
         &self,
         passive: Option<&mut PassiveReplicaState>,
     ) -> Result<(), LmdbError> {
-        self.persist_readiness(PersistedReadiness::Diverged, || {
-            if let Some(state) = passive {
-                state.mark_diverged();
-            }
-        })
+        let mut wtxn = self.env().write_txn().map_err(|source| LmdbError::Heed {
+            context: "failed to open readiness write txn".to_string(),
+            source,
+        })?;
+        if self.read_readiness(&wtxn)? == PersistedReadiness::OperatorRecoveryRequired {
+            return Err(LmdbError::Validation(
+                "cannot mark replica Diverged while persisted readiness is OperatorRecoveryRequired; run clear_persisted_readiness() first".to_string(),
+            ));
+        }
+        if passive
+            .as_ref()
+            .is_some_and(|p| p.readiness() == ReplicaReadiness::OperatorRecoveryRequired)
+        {
+            return Err(LmdbError::Validation(
+                "cannot mark replica Diverged while in-memory readiness is OperatorRecoveryRequired".to_string(),
+            ));
+        }
+        self.write_readiness_rw(&mut wtxn, PersistedReadiness::Diverged)?;
+        wtxn.commit().map_err(|source| LmdbError::Heed {
+            context: "failed to commit readiness update".to_string(),
+            source,
+        })?;
+        if let Some(state) = passive {
+            state.mark_diverged();
+        }
+        self.sync_if_needed()
     }
 
     /// Durably marks this replica as [`PersistedReadiness::OperatorRecoveryRequired`]
@@ -958,12 +987,14 @@ impl ReplicatedLmdbStore {
         }
 
         let mut apply_domain = Some(apply_domain);
+        let mut entered_apply = false;
         let mut applied_new = false;
         let mut needs_sync = false;
         let mut record_is_current_epoch = false;
         let mut meta_wm_after = SyncWatermark::default();
 
-        self.store
+        let result = self
+            .store
             .write_transaction_with_err::<(), ReplicationStoreError, _>(|txn| {
                 let apply_ctx = {
                     let wtxn = self.borrow_wtxn(txn)?;
@@ -1033,6 +1064,7 @@ impl ReplicatedLmdbStore {
                 };
 
                 if let Some((pre_meta, pre_guard)) = apply_ctx {
+                    entered_apply = true;
                     if let Some(f) = apply_domain.take() {
                         f(txn, record)?;
                     }
@@ -1058,7 +1090,13 @@ impl ReplicatedLmdbStore {
                     needs_sync = true;
                 }
                 Ok(())
-            })?;
+            });
+        if let Err(err) = result {
+            if entered_apply && passive.readiness() == ReplicaReadiness::FreshReadReplica {
+                passive.commit_persisted_state(passive.watermark(), ReplicaReadiness::Stale);
+            }
+            return Err(err);
+        }
 
         Self::reconcile_confirm_sync(
             passive,
@@ -1225,7 +1263,8 @@ impl ReplicatedLmdbStore {
         let passive_wm = passive.watermark();
         let first_epoch = batch.records.first().map(|r| r.leader_epoch);
 
-        self.run_repl_write_txn(
+        let mut entered_apply = false;
+        let result = self.run_repl_write_txn(
             |wtxn| {
                 let meta = self.read_meta(wtxn)?;
                 if let Some(readiness) = meta.readiness.as_replica_readiness() {
@@ -1251,7 +1290,10 @@ impl ReplicatedLmdbStore {
                 self.check_batch_against_staged_and_discarded(wtxn, &batch.records)?;
                 Ok(())
             },
-            |txn| apply_domain(txn, &batch.records),
+            |txn| {
+                entered_apply = true;
+                apply_domain(txn, &batch.records)
+            },
             |wtxn, pre_meta| {
                 for (index, encoded) in &encoded_records {
                     let log_key = index.to_be_bytes();
@@ -1279,7 +1321,13 @@ impl ReplicatedLmdbStore {
                 )?;
                 self.write_watermark_rw(wtxn, plan.target_watermark)
             },
-        )?;
+        );
+        if let Err(err) = result {
+            if entered_apply && passive.readiness() == ReplicaReadiness::FreshReadReplica {
+                passive.commit_persisted_state(passive.watermark(), ReplicaReadiness::Stale);
+            }
+            return Err(err);
+        }
 
         self.sync_passive_after_commit(passive, plan.target_watermark)?;
         passive.commit_persisted_state(plan.target_watermark, ReplicaReadiness::FreshReadReplica);
@@ -1366,7 +1414,8 @@ impl ReplicatedLmdbStore {
         passive.validate_install_snapshot(snapshot_watermark)?;
         let passive_is_diverged = passive.readiness() == ReplicaReadiness::Diverged;
 
-        self.run_repl_write_txn(
+        let mut entered_apply = false;
+        let result = self.run_repl_write_txn(
             |wtxn| {
                 self.validate_snapshot_against_meta_rw(
                     wtxn,
@@ -1374,9 +1423,18 @@ impl ReplicatedLmdbStore {
                     passive_is_diverged,
                 )
             },
-            apply_snapshot,
+            |txn| {
+                entered_apply = true;
+                apply_snapshot(txn)
+            },
             |wtxn, _| self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark),
-        )?;
+        );
+        if let Err(err) = result {
+            if entered_apply && passive.readiness() == ReplicaReadiness::FreshReadReplica {
+                passive.commit_persisted_state(passive.watermark(), ReplicaReadiness::Stale);
+            }
+            return Err(err);
+        }
 
         self.sync_passive_after_commit(passive, snapshot_watermark)?;
         passive.commit_persisted_state(snapshot_watermark, ReplicaReadiness::Stale);
@@ -1405,8 +1463,10 @@ impl ReplicatedLmdbStore {
         passive.validate_install_snapshot(snapshot_watermark)?;
         let passive_is_diverged = passive.readiness() == ReplicaReadiness::Diverged;
         let pre_guard = std::cell::Cell::new(None);
+        let mut entered_apply = false;
 
-        self.store
+        let result = self
+            .store
             .install_snapshot_from_db_checked::<(), ReplicationStoreError, _, _, _>(
                 source_db_name,
                 destination_db_names,
@@ -1418,6 +1478,7 @@ impl ReplicatedLmdbStore {
                         passive_is_diverged,
                     )?;
                     pre_guard.set(Some(self.capture_internal_db_guard(wtxn)?));
+                    entered_apply = true;
                     Ok(())
                 },
                 |txn, key, value| apply_row(txn, key, value).map_err(Into::into),
@@ -1434,7 +1495,13 @@ impl ReplicatedLmdbStore {
                     self.finalize_snapshot_meta_rw(wtxn, snapshot_watermark)
                         .map_err(Into::into)
                 },
-            )?;
+            );
+        if let Err(err) = result {
+            if entered_apply && passive.readiness() == ReplicaReadiness::FreshReadReplica {
+                passive.commit_persisted_state(passive.watermark(), ReplicaReadiness::Stale);
+            }
+            return Err(err);
+        }
         self.sync_passive_after_commit(passive, snapshot_watermark)?;
         passive.commit_persisted_state(snapshot_watermark, ReplicaReadiness::Stale);
         Ok(())
@@ -1484,6 +1551,12 @@ impl ReplicatedLmdbStore {
                 .into());
             }
             validate_fetch_next_link(watermark, meta.watermark, &next_record)?;
+        } else if watermark.committed_index < meta.watermark.committed_index {
+            return Err(LmdbError::Validation(format!(
+                "corrupt replication log: missing record at index {start} (committed_index is {})",
+                meta.watermark.committed_index
+            ))
+            .into());
         }
         if max_records == 0 {
             return Ok(FetchOutcome::Batch(CommittedBatch::empty()));
@@ -4553,5 +4626,53 @@ mod tests {
                 "max_records={max_records}: expected Validation containing 'missing tail record', got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn fetch_after_max_records_zero_detects_missing_interior_record() {
+        let dir = TempDir::new().unwrap();
+        let mut config = MultiDbStoreConfig::new(["kv"]).with_durability(DurabilityMode::NoSync);
+        config.max_dbs = 1;
+        let store =
+            ReplicatedLmdbStore::open(dir.path(), config, "missing-interior-record").unwrap();
+        let mut active = store
+            .fence_active(1, 1, DurabilityPolicy::LocalOnly, None)
+            .unwrap();
+        let rec1 = store
+            .execute_active_write(&mut active, vec![1], |txn, _| txn.put("kv", &[1], &[1]))
+            .unwrap();
+        for i in 2_u8..=3 {
+            store
+                .execute_active_write(&mut active, vec![i], |txn, _| txn.put("kv", &[i], &[i]))
+                .unwrap();
+        }
+        let wm1 = SyncWatermark {
+            leader_epoch: rec1.leader_epoch,
+            committed_index: rec1.index,
+            applied_index: rec1.index,
+            last_applied_hash: rec1.record_hash,
+        };
+
+        // Delete interior record 2 from log_db.
+        {
+            let mut wtxn = store.env().write_txn().unwrap();
+            store
+                .log_db
+                .delete(&mut wtxn, &2_u64.to_be_bytes())
+                .unwrap();
+            wtxn.commit().unwrap();
+        }
+
+        let err = store
+            .fetch_after_with_byte_limit(wm1, 0, 64 * 1024)
+            .expect_err("fetch_after(wm1, 0) must fail closed on missing interior record 2");
+        assert!(
+            matches!(
+                &err,
+                ReplicationStoreError::Lmdb(LmdbError::Validation(msg))
+                    if msg.contains("missing record at index 2")
+            ),
+            "expected Validation containing 'missing record at index 2', got {err:?}"
+        );
     }
 }

@@ -1735,3 +1735,18 @@ fn install_snapshot_rejects_same_epoch_conflicting_committed_watermark() {
     assert_eq!(passive.install_snapshot(snap_1c), Ok(()));
     assert_eq!(passive.watermark(), snap_1c);
 }
+
+#[test]
+fn mark_diverged_does_not_downgrade_operator_recovery_required() {
+    let mut passive = PassiveReplicaState::new(2, SyncWatermark::default());
+    passive.mark_operator_recovery_required();
+    assert_eq!(
+        passive.readiness(),
+        ReplicaReadiness::OperatorRecoveryRequired
+    );
+    passive.mark_diverged();
+    assert_eq!(
+        passive.readiness(),
+        ReplicaReadiness::OperatorRecoveryRequired
+    );
+}
