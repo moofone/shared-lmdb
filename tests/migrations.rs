@@ -4552,6 +4552,25 @@ fn journal_gates_propagate_non_not_found_io_errors_and_validate_prev_dir() {
         assert!(matches!(rec_err, MigrationError::Io { .. }), "{rec_err:?}");
     }
 
+    #[cfg(windows)]
+    {
+        let blocker_file = paths.dir.path().join("file_not_dir");
+        std::fs::write(&blocker_file, b"regular-file").expect("write file");
+        let impossible_source = blocker_file.join("live");
+        let rec_err = recover_interrupted_migration(
+            &impossible_source,
+            &paths.shadow,
+            &paths.backup,
+            &codec,
+            &auth,
+        )
+        .expect_err("non-directory parent on journal check must fail closed on Windows");
+        assert!(
+            matches!(rec_err, MigrationError::Validation(_)),
+            "{rec_err:?}"
+        );
+    }
+
     // 2. Cutover journal with `prev_dir` outside `backup_dir`'s parent must fail closed.
     seed_store_at_epoch(
         &paths.live,
@@ -6149,4 +6168,92 @@ fn dotdot_terminated_shadow_dir_succeeds_for_dry_run_and_commit_with_preflight()
         vec![(1_u64, b"v2:alice".to_vec())]
     );
     reopened.prepare_for_closing().wait();
+}
+
+#[test]
+fn run_closing_store_succeeds_when_backup_dir_traverses_deleted_shadow_subdir() {
+    let paths = TestPaths::new();
+    let registry = MigrationRegistry::new().add::<V1ToV2>();
+    let auth = TestManifestAuth::default();
+    let codec = AadRecordingCodec::default();
+    seed_store_at_epoch(
+        &paths.live,
+        &[("auth", vec![(1_u64, b"alice".as_slice())])],
+        1,
+    );
+
+    let shadow_old_sub = paths.shadow.join("old_sub");
+    std::fs::create_dir_all(&shadow_old_sub).expect("create shadow/old_sub");
+    let backup_via_shadow = shadow_old_sub.join("..").join("..").join("backup");
+    let expected_backup = paths.dir.path().join("backup");
+
+    let report = MigrationRunner::run_closing_store(
+        &registry,
+        open_store(&paths.live),
+        &paths.shadow,
+        &backup_via_shadow,
+        &["auth"],
+        1,
+        2,
+        &codec,
+        &codec,
+        &auth,
+        None,
+        None,
+        run_policy(),
+    )
+    .expect("run_closing_store must succeed when backup_dir traverses deleted shadow subdir");
+    assert_eq!(report.records_out, 1);
+    assert!(
+        expected_backup.is_dir(),
+        "promoted backup must exist at {}",
+        expected_backup.display()
+    );
+
+    let reopened = open_store(&paths.live);
+    assert_eq!(
+        reopened.load_from("auth", 0).expect("load migrated live"),
+        vec![(1_u64, b"v2:alice".to_vec())]
+    );
+    reopened.prepare_for_closing().wait();
+}
+
+#[cfg(windows)]
+#[test]
+fn verbatim_trailing_dot_shadow_symlink_is_rejected_and_real_dir_normalizes() {
+    let paths = TestPaths::new();
+    let codec = AadRecordingCodec::default();
+    let auth = TestManifestAuth::default();
+    let real_shadow = paths.dir.path().join("real_shadow");
+    let shadow_link = paths.dir.path().join("shadow_link");
+    std::fs::create_dir_all(&real_shadow).expect("create real_shadow");
+    match std::os::windows::fs::symlink_dir(&real_shadow, &shadow_link) {
+        Ok(()) => {}
+        // ERROR_PRIVILEGE_NOT_HELD on unprivileged local Windows hosts
+        Err(err) if err.raw_os_error() == Some(1314) => return,
+        Err(err) => panic!("symlink_dir failed: {err}"),
+    }
+
+    let verbatim_link = {
+        let s = shadow_link.to_string_lossy();
+        let body = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(format!(r"\\?\{body}\."))
+    };
+    let err =
+        recover_interrupted_migration(&paths.live, &verbatim_link, &paths.backup, &codec, &auth)
+            .expect_err("verbatim trailing-dot symlink shadow_dir must be rejected");
+    assert!(
+        matches!(err, MigrationError::Validation(ref msg) if msg.contains("symlink")),
+        "expected symlink validation error, got {err:?}"
+    );
+
+    let verbatim_real = {
+        let s = real_shadow.to_string_lossy();
+        let body = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(format!(r"\\?\{body}\."))
+    };
+    let outcome =
+        recover_interrupted_migration(&paths.live, &verbatim_real, &paths.backup, &codec, &auth)
+            .expect("verbatim trailing-dot real shadow_dir must normalize cleanly");
+    assert!(matches!(outcome, CutoverRecoveryOutcome::NoJournal));
 }
