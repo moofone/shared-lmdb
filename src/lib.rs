@@ -12,7 +12,10 @@ pub use heed;
 pub mod migrations;
 #[cfg(feature = "postgres-sync")]
 pub mod postgres_sync;
+mod read_view;
 pub mod replication;
+
+pub use read_view::LmdbMultiDbReadView;
 
 pub const DEFAULT_LMDB_MAP_SIZE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 pub const DEFAULT_LMDB_MAX_DBS: u32 = 8;
@@ -465,7 +468,7 @@ impl LmdbMultiDbStore {
         let txn = LmdbMultiDbReadTxn {
             label: &self.label,
             dbs: &self.dbs,
-            rtxn,
+            rtxn: &rtxn,
         };
         f(&txn)
     }
@@ -588,18 +591,19 @@ impl LmdbMultiDbStore {
     }
 }
 
-/// Read-only transaction handed to [`LmdbMultiDbStore::read_transaction`].
+/// Read-only transaction handed to [`LmdbMultiDbStore::read_transaction`], or
+/// borrowed from a [`LmdbMultiDbReadView`].
 pub struct LmdbMultiDbReadTxn<'a> {
     label: &'a str,
     dbs: &'a HashMap<String, heed::Database<Bytes, Bytes>>,
-    rtxn: heed::RoTxn<'a, heed::WithoutTls>,
+    rtxn: &'a heed::RoTxn<'a, heed::WithoutTls>,
 }
 
 impl LmdbMultiDbReadTxn<'_> {
     /// Returns bytes borrowed from this snapshot, without copying them.
     pub fn get_borrowed(&self, db_name: &str, key: &[u8]) -> Result<Option<&[u8]>, LmdbError> {
         self.db(db_name)?
-            .get(&self.rtxn, key)
+            .get(self.rtxn, key)
             .map_err(|source| LmdbError::Heed {
                 context: format!(
                     "failed reading {} db={db_name} key={}",
@@ -630,7 +634,7 @@ impl LmdbMultiDbReadTxn<'_> {
             Bound::<&[u8]>::Unbounded,
         );
         let iter = db
-            .range(&self.rtxn, &range)
+            .range(self.rtxn, &range)
             .map_err(|source| LmdbError::Heed {
                 context: format!("failed to range-iterate {} db={db_name}", self.label),
                 source,
@@ -649,7 +653,7 @@ impl LmdbMultiDbReadTxn<'_> {
 
     pub fn get(&self, db_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, LmdbError> {
         let db = self.db(db_name)?;
-        db.get(&self.rtxn, key)
+        db.get(self.rtxn, key)
             .map(|value| value.map(ToOwned::to_owned))
             .map_err(|source| LmdbError::Heed {
                 context: format!(
@@ -684,7 +688,7 @@ impl LmdbMultiDbReadTxn<'_> {
         let range: (Bound<&[u8]>, Bound<&[u8]>) =
             (Bound::Included(effective_start), Bound::Unbounded);
         let iter = db
-            .range(&self.rtxn, &range)
+            .range(self.rtxn, &range)
             .map_err(|source| LmdbError::Heed {
                 context: format!(
                     "failed to range-walk {} db={db_name} start={}",
