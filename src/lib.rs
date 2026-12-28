@@ -111,6 +111,7 @@ pub struct LmdbMultiDbStore {
     env: heed::Env<heed::WithoutTls>,
     dbs: HashMap<String, heed::Database<Bytes, Bytes>>,
     label: String,
+    when_full: read_view::WhenFull,
 }
 
 impl std::fmt::Debug for LmdbMultiDbStore {
@@ -251,7 +252,12 @@ impl LmdbMultiDbStore {
             source,
         })?;
 
-        Ok(Self { env, dbs, label })
+        Ok(Self {
+            env,
+            dbs,
+            label,
+            when_full: read_view::WhenFull::default(),
+        })
     }
 
     /// Opens an existing multi-database environment without permitting mutation.
@@ -320,7 +326,12 @@ impl LmdbMultiDbStore {
             dbs
         };
 
-        Ok(Self { env, dbs, label })
+        Ok(Self {
+            env,
+            dbs,
+            label,
+            when_full: read_view::WhenFull::default(),
+        })
     }
 
     pub fn read(&self, db_name: &str, key: &[u8]) -> Result<Option<Vec<u8>>, LmdbError> {
@@ -473,10 +484,40 @@ impl LmdbMultiDbStore {
         f(&txn)
     }
 
+    /// Runs `f` inside one write transaction, and commits it if `f` succeeds.
     pub fn write_transaction<T, F>(&self, f: F) -> Result<T, LmdbError>
     where
         F: FnOnce(&mut LmdbMultiDbWriteTxn<'_>) -> Result<T, LmdbError>,
     {
+        self.write_once(f, &mut false)
+    }
+
+    /// Like [`Self::write_transaction`], but `f` may run twice: if the map is
+    /// full and [`Self::when_full`] is set, the transaction is aborted, that
+    /// function runs, and then `f` runs once more in a new transaction.
+    ///
+    /// `Fn` lets no closure compile that changes a variable outside: return
+    /// what `f` finds out. An effect that the compiler cannot see, as a message
+    /// or a `Cell`, must bear a second run too.
+    pub fn write_transaction_with_retry<T, F>(&self, f: F) -> Result<T, LmdbError>
+    where
+        F: Fn(&mut LmdbMultiDbWriteTxn<'_>) -> Result<T, LmdbError>,
+    {
+        let mut broken = false;
+        let result = self.write_once(&f, &mut broken);
+        if broken && self.when_full.run(self) {
+            return self.write_once(&f, &mut broken);
+        }
+        result
+    }
+
+    /// `broken` tells whether LMDB gave the transaction up, as it does when it
+    /// finds no page, whatever `f` made of that error.
+    fn write_once<T>(
+        &self,
+        f: impl FnOnce(&mut LmdbMultiDbWriteTxn<'_>) -> Result<T, LmdbError>,
+        broken: &mut bool,
+    ) -> Result<T, LmdbError> {
         let wtxn = self.env.write_txn().map_err(|source| LmdbError::Heed {
             context: format!("failed to open {} multi-db write txn", self.label),
             source,
@@ -487,10 +528,16 @@ impl LmdbMultiDbStore {
             dbs: &self.dbs,
             wtxn,
         };
-        let out = f(&mut txn)?;
-        txn.wtxn.commit().map_err(|source| LmdbError::Heed {
-            context: format!("failed to commit {} multi-db write txn", self.label),
-            source,
+        let out = f(&mut txn).inspect_err(|_| *broken = txn.is_broken())?;
+        txn.wtxn.commit().map_err(|source| {
+            *broken = matches!(
+                source,
+                heed::Error::Mdb(heed::MdbError::MapFull | heed::MdbError::BadTxn)
+            );
+            LmdbError::Heed {
+                context: format!("failed to commit {} multi-db write txn", self.label),
+                source,
+            }
         })?;
         Ok(out)
     }
@@ -726,6 +773,12 @@ pub struct LmdbMultiDbWriteTxn<'a> {
 }
 
 impl<'env> LmdbMultiDbWriteTxn<'env> {
+    fn is_broken(&self) -> bool {
+        let get = |db: &heed::Database<Bytes, Bytes>| db.get(&self.wtxn, b"any");
+        let error = self.dbs.values().next().and_then(|db| get(db).err());
+        matches!(error, Some(heed::Error::Mdb(heed::MdbError::BadTxn)))
+    }
+
     /// Borrow the current write transaction for domain code that uses heed.
     /// The enclosing multi-database operation owns commit and rollback.
     /// Returns None if the domain belongs to a different environment.
